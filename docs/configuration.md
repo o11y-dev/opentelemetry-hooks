@@ -23,6 +23,10 @@ Every configuration uses the same capture and logging path. Omitting
 `IDE_OTEL_ENABLE_LOGS=true` alias enables policy-filtered hook logs, not full
 content capture.
 
+Optional log export uses the SDK's logging handler when available, otherwise the
+separate bridge installed by `opentelemetry-hooks[logs]`. Install that extra with
+the package manager that owns `otel-hook`, then enable `logs.enabled` explicitly.
+
 ## Capture policy
 
 ```json

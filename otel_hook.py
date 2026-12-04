@@ -932,12 +932,14 @@ def _init_sdk_logger_provider(resource_attrs: dict, disable_batch: bool) -> bool
     """Configure the OTel SDK LoggerProvider with OTLP log exporter."""
     global _OTEL_LOG_HANDLER, _LOGS_INITIALIZED
     try:
-        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+        from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, SimpleLogRecordProcessor
         from opentelemetry.sdk.resources import Resource
         from opentelemetry._logs import set_logger_provider
+        from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+        LoggingHandler = get_logging_handler()
     except ImportError as exc:
-        _LOGGER.warning("OTel Logs SDK not importable: %s", exc)
+        _LOGGER.warning("OTel log export unavailable; install opentelemetry-hooks[logs] (%s)", type(exc).__name__)
         return False
 
     protocol = (os.getenv("OTEL_EXPORTER_OTLP_PROTOCOL") or "grpc").lower()
@@ -979,8 +981,6 @@ def _init_sdk_logger_provider(resource_attrs: dict, disable_batch: bool) -> bool
     set_logger_provider(logger_provider)
 
     # Retain original observation/event times, including sub-microsecond precision.
-    from otel_hooks.serialization import CallbackLogTimeMixin
-
     class CallbackLoggingHandler(CallbackLogTimeMixin, LoggingHandler):
         def emit(self, record):
             logger_provider.get_logger(record.name, _hook_distro_attributes().get('telemetry.distro.version')).emit(self._translate(record))

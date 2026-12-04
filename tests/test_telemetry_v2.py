@@ -583,15 +583,19 @@ def test_streaming_parallel_async_scopes_and_retry(runtime, monkeypatch):
 
 
 def test_decoded_otlp_log_body_type_timestamp_status_and_native_context(runtime, monkeypatch):
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
     from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
     tracer, _ = runtime
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     logger = logging.Logger('callback-test')
-    logger.addHandler(LoggingHandler(logger_provider=provider))
+    logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     with tracer.start_as_current_span('failure') as span:
@@ -657,7 +661,7 @@ def test_oversized_log_body_omission_happens_before_persistence(tmp_path, monkey
     monkeypatch.setattr(hook, '_maybe_bind_session_to_upstream_context', lambda *args: {})
     monkeypatch.setattr(hook, '_maybe_enrich_session_context', lambda *args: {})
     monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
-    def buffer(key, event, data, ide):
+    def buffer(key, event, data, ide, **kwargs):
         captured.append(data)
         return hook.BufferedEventDecision('g', data)
     monkeypatch.setattr(hook, '_buffer_session_event', buffer)
@@ -676,10 +680,10 @@ def test_oversized_log_body_omission_happens_before_persistence(tmp_path, monkey
 
 
 def test_log_bridge_preserves_original_nanosecond_times(runtime, monkeypatch):
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
-    from otel_hooks.serialization import CallbackLogTimeMixin
-    class Handler(CallbackLogTimeMixin, LoggingHandler):
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
         pass
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
@@ -694,6 +698,113 @@ def test_log_bridge_preserves_original_nanosecond_times(runtime, monkeypatch):
     assert record.timestamp == 1_771_234_567_891_234_567
     assert record.observed_timestamp == 1_771_234_568_000_000_001
     provider.shutdown()
+
+
+@pytest.mark.parametrize('legacy,optional', [(True, True), (False, True), (False, False)])
+def test_log_handler_selection_is_lazy_and_prefers_legacy(monkeypatch, legacy, optional):
+    import builtins
+    from types import SimpleNamespace
+    from otel_hooks.serialization import get_logging_handler
+
+    old_handler, new_handler = object(), object()
+    imports = []
+    original_import = builtins.__import__
+
+    def select(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == 'opentelemetry.sdk._logs':
+            imports.append(name)
+            if legacy:
+                return SimpleNamespace(LoggingHandler=old_handler)
+            raise ImportError('SDK handler unavailable')
+        if name == 'opentelemetry.instrumentation.logging.handler':
+            imports.append(name)
+            if optional:
+                return SimpleNamespace(LoggingHandler=new_handler)
+            raise ImportError('Optional handler unavailable')
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, '__import__', select)
+    if legacy or optional:
+        assert get_logging_handler() is (old_handler if legacy else new_handler)
+    else:
+        with pytest.raises(ImportError, match='Optional handler unavailable'):
+            get_logging_handler()
+    assert imports == ['opentelemetry.sdk._logs'] + ([] if legacy else [
+        'opentelemetry.instrumentation.logging.handler',
+    ])
+
+
+@pytest.mark.parametrize('body', [
+    {'nested': [1, False, None, {'unicode': 'é'}]}, [0, 'text', True],
+    None, False, 0, 1.25, b'bytes',
+])
+def test_log_bridge_keeps_structured_body_and_exact_times(body):
+    from opentelemetry.sdk._logs import LoggerProvider
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
+
+    provider = LoggerProvider(shutdown_on_exit=False)
+    handler = Handler(logger_provider=provider)
+    record = logging.LogRecord('bridge-test', logging.INFO, 'fixture.py', 1, body, (), None)
+    record.__dict__.update({'o11y.time.event_ns': 1_771_234_567_891_234_567,
+                            'o11y.time.observed_ns': 1_771_234_568_000_000_001})
+    translated = handler._translate(record)
+    assert translated.body == body and type(translated.body) is type(body)
+    assert translated.timestamp == 1_771_234_567_891_234_567
+    assert translated.observed_timestamp == 1_771_234_568_000_000_001
+    provider.shutdown()
+
+
+@pytest.mark.parametrize('kind', ['formatter', 'arguments', 'object'])
+def test_log_bridge_preserves_formatted_and_nonexportable_messages(kind):
+    from opentelemetry.sdk._logs import LoggerProvider
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
+
+    provider = LoggerProvider(shutdown_on_exit=False)
+    handler = Handler(logger_provider=provider)
+    body = object() if kind == 'object' else {'zero': 0}
+    record = logging.LogRecord('bridge-test', logging.INFO, 'fixture.py', 1,
+                               '%s' if kind == 'arguments' else body,
+                               (body,) if kind == 'arguments' else (), None)
+    if kind == 'formatter':
+        handler.setFormatter(logging.Formatter('%(message)s'))
+    assert handler._translate(record).body == str(body)
+    provider.shutdown()
+
+
+def test_default_tracing_never_loads_optional_log_bridge(monkeypatch):
+    from otel_hooks import serialization
+
+    def forbidden():
+        pytest.fail('Span-only initialization must not load the optional log bridge')
+
+    monkeypatch.setattr(serialization, 'get_logging_handler', forbidden)
+    monkeypatch.setattr(hook, '_TRACING_INITIALIZED', False)
+    monkeypatch.setattr(hook, '_init_sdk_tracer_provider', lambda *args: True)
+    monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'false')
+    monkeypatch.setenv('OTEL_RESOURCE_ATTRIBUTES', '')
+    assert hook._init_tracing('claude') is True
+
+
+def test_missing_optional_log_bridge_is_reported_without_disabling_spans(runtime, monkeypatch, caplog):
+    from otel_hooks import serialization
+
+    def unavailable():
+        raise ImportError('Optional bridge unavailable')
+
+    monkeypatch.setattr(serialization, 'get_logging_handler', unavailable)
+    with caplog.at_level(logging.WARNING):
+        assert hook._init_sdk_logger_provider({}, True) is False
+    assert 'opentelemetry-hooks[logs]' in caplog.text
+    tracer, exporter = runtime
+    with tracer.start_as_current_span('still-recording'):
+        pass
+    assert exporter.get_finished_spans()[-1].name == 'still-recording'
 
 
 def test_small_preview_limit_never_shortens_identity_or_fingerprint(runtime, monkeypatch):

@@ -27,6 +27,7 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Support the optional OpenTelemetry logging bridge after SDK handler removal, preserving typed JSON bodies and nanosecond observation times.
 - Preserve native subagent ownership, resumed-session observations and repeated terminal callbacks across lifecycle transitions; retain immutable retry identities and fence delivery acknowledgments against newer state.
 - Correlate native Codex launches and Gemini tools without conflating concurrent invocations or truncating nested tool durations.
 - Support current Antigravity hook registration, native payloads and passive responses, including tools that continue after a non-idle Stop.

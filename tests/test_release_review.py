@@ -221,8 +221,12 @@ def test_native_claude_message_identity_survives_streaming_retry(runtime, monkey
 @pytest.mark.parametrize('masked', [False, True])
 def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkeypatch, masked):
     import logging
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
 
     _, exporter, send, root = runtime
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=masked))
@@ -231,7 +235,7 @@ def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkey
     log_provider = LoggerProvider()
     log_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
     logger = logging.Logger('native-blocked-command', level=logging.INFO)
-    handler = LoggingHandler(logger_provider=log_provider)
+    handler = Handler(logger_provider=log_provider)
     logger.addHandler(handler)
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)

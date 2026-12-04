@@ -4,14 +4,14 @@ import logging
 from pathlib import Path
 
 import pytest
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 import otel_hook as hook
 from otel_hooks.capture import CapturePolicy
-from otel_hooks.serialization import CallbackLogTimeMixin
+from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
 from otel_hooks.timing import PersistedIdGenerator
 from tests import test_release_review as sdk_contracts
 
@@ -21,7 +21,7 @@ runtime = sdk_contracts.runtime
 
 @pytest.fixture
 def event_logs(runtime, monkeypatch):
-    class Handler(CallbackLogTimeMixin, LoggingHandler):
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
         pass
 
     exporter = InMemoryLogRecordExporter()

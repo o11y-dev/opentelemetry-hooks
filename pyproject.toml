@@ -28,6 +28,9 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http",
 ]
 
+[project.optional-dependencies]
+logs = ["opentelemetry-instrumentation-logging>=0.66b0,<0.68"]
+
 [project.urls]
 Homepage = "https://github.com/o11y-dev/opentelemetry-hooks"
 Repository = "https://github.com/o11y-dev/opentelemetry-hooks"

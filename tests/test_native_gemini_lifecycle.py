@@ -149,12 +149,12 @@ def test_idless_gemini_invocation_identity_survives_export_retry(runtime, monkey
 @pytest.fixture
 def native_gemini_logs(runtime, monkeypatch):
     import logging
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
     from otel_hooks.capture import CapturePolicy
-    from otel_hooks.serialization import CallbackLogTimeMixin
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
 
-    class Handler(CallbackLogTimeMixin, LoggingHandler):
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
         pass
 
     exporter = InMemoryLogRecordExporter()

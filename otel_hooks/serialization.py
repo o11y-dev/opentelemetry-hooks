@@ -1,6 +1,7 @@
 """JSON serialization for diagnostic logs and exported spans; no SDK setup."""
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 
 
@@ -88,10 +89,22 @@ def _span_to_dict(span) -> dict:
     }
 
 
+def get_logging_handler():
+    """Load a log bridge only when optional hook logging is requested."""
+    try:
+        from opentelemetry.sdk._logs import LoggingHandler
+    except ImportError:
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    return LoggingHandler
+
+
 class CallbackLogTimeMixin:
-    """Preserve nanosecond hook observation times across the Python log bridge."""
+    """Preserve typed hook bodies and nanosecond times across log bridges."""
     def _translate(self, record):
         translated = super()._translate(record)
+        if (not self.formatter and not record.args and not isinstance(record.msg, str)
+                and isinstance(record.msg, (type(None), bool, bytes, int, float, Sequence, Mapping))):
+            translated.body = record.msg
         for key, target in (('o11y.time.event_ns', 'timestamp'), ('o11y.time.observed_ns', 'observed_timestamp')):
             value = record.__dict__.get(key)
             if type(value) is int:

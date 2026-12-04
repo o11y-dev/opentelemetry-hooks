@@ -130,6 +130,10 @@ through OpenTelemetry, never printed to protocol stdout. This replaces separate
 shell, MCP, tool and conversation log records. All configurations use this same
 path; omitting `capture.mode` selects `metadata_only`, and logs default off.
 
+Install the optional `logs` extra (`opentelemetry-hooks[logs]`) with the package
+manager that owns `otel-hook` before enabling log export on SDKs that require
+the separate logging bridge. Span export keeps its existing dependencies.
+
 Full capture can contain prompts, code, paths, tool output, personal information
 and credentials. It is an explicit choice, not a redaction guarantee. Logs do not
 use the span extraction limits, so full payloads may exceed backend log limits.

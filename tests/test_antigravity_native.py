@@ -264,8 +264,12 @@ def test_malformed_native_event_cannot_break_passive_policy_failure(native_runti
     ('full', False, ('tool_call.args', 'error'), False),
 ])
 def test_native_sdk_log_masking_and_exclusions_precede_persistence(native_runtime, monkeypatch, mode, mask, exclude, expected):
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
+
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
 
     _, exporter, send, root = native_runtime
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode=mode, mask=mask, exclude=exclude))
@@ -273,7 +277,7 @@ def test_native_sdk_log_masking_and_exclusions_precede_persistence(native_runtim
     log_provider = LoggerProvider()
     log_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
     logger = logging.Logger('native-antigravity', level=logging.INFO)
-    handler = LoggingHandler(logger_provider=log_provider)
+    handler = Handler(logger_provider=log_provider)
     logger.addHandler(handler)
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)

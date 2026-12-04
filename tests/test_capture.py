@@ -215,16 +215,20 @@ def test_cursor_and_opencode_preserve_real_invocation_ids():
 
 
 def test_sdk_exports_raw_json_body_with_active_span_context(monkeypatch):
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry import trace
+    from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
     import logging
+
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
 
     exporter = InMemoryLogRecordExporter()
     logs = LoggerProvider()
     logs.add_log_record_processor(SimpleLogRecordProcessor(exporter))
-    handler = LoggingHandler(logger_provider=logs)
+    handler = Handler(logger_provider=logs)
     logger = logging.Logger("capture-test", level=logging.INFO)
     logger.addHandler(handler)
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)

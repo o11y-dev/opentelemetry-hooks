@@ -5,12 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 import otel_hook as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.session_ownership import NativeSessionOwners
+from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
 from tests import test_release_review as sdk_contracts
 
 
@@ -26,6 +27,9 @@ TRANSPORT = '44444444-4444-4444-8444-444444444444'
 
 @pytest.fixture
 def copilot(runtime, monkeypatch, capsys):
+    class Handler(CallbackLogTimeMixin, get_logging_handler()):
+        pass
+
     tracer, exporter, _, directory = runtime
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'copilot')
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', logs_enabled=True))
@@ -34,7 +38,7 @@ def copilot(runtime, monkeypatch, capsys):
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
     logger = logging.Logger('copilot-lifecycle', level=logging.DEBUG)
-    logger.addHandler(LoggingHandler(logger_provider=provider))
+    logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
     observed = []
