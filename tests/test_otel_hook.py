@@ -2358,6 +2358,8 @@ class TestMainFlow:
         monkeypatch.setattr(otel_hook, "_load_config", lambda: {})
         monkeypatch.setattr(otel_hook, "_init_tracing", lambda ide, **kwargs: True)
         monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda tracer: None)
+        monkeypatch.setattr(otel_hook, "_queue_standalone_observation", lambda *args: None)
+        monkeypatch.setattr(otel_hook, "_drain_closed_session_observations", lambda *args: None)
         monkeypatch.setattr(otel_hook, "_force_flush_provider", lambda **kw: None)
         mock_span_cm = mock.MagicMock()
         mock_span_cm.__enter__ = mock.MagicMock(return_value=mock_span_cm)
@@ -2371,14 +2373,15 @@ class TestMainFlow:
         monkeypatch.setattr(
             otel_hook,
             "_enable_file_exporter",
-            lambda path, expected_session_key=None: calls.append((path, expected_session_key)),
+            lambda path, expected_session_key=None, *, standalone_only=False:
+                calls.append((path, expected_session_key, standalone_only)),
         )
         captured = []
         monkeypatch.setattr("builtins.print", lambda *a, **kw: captured.append(a[0] if a else ""))
         result = otel_hook.main()
         assert result == 0
-        assert len(calls) == 1 and calls[0][0].endswith(".jsonl")
-        assert calls[0][1] is None
+        assert calls
+        assert set(calls) == {(otel_hook._local_span_path(None), None, True)}
 
     def test_empty_input(self, monkeypatch):
         """Empty stdin should not crash."""

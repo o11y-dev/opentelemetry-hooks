@@ -312,7 +312,7 @@ deadline. See [provider contracts](hook-coverage.md) for first-party sources.
 ### Schema persistence and retry settings
 
 `batch.max_export_attempts` is a positive integer (default 3). It bounds automatic
-application-level export attempts per buffered generation or streaming record.
+application-level export attempts per buffered generation or persisted record.
 Exhausted records are retained in policy-local `*.quarantine.json` files with
 original IDs/timestamps and an `export_attempts_exhausted` reason. Changing this
 setting, the log-body limit, effective masking, user-identity capture or log

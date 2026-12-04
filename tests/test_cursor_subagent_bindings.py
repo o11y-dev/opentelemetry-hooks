@@ -78,6 +78,63 @@ def test_completion_is_recorded_once_and_initial_result_replay_cannot_reopen(reg
     assert registry.read('child', 21) == record
 
 
+def test_parent_sampling_flags_and_state_are_preserved_exactly(registry):
+    fields = {'parent_trace_flags': '00', 'parent_tracestate': 'tenant=synthetic,other=value'}
+    assert registry.register(relation(**fields), 10)
+    record = registry.read('child', 10)
+    assert all(record[key] == value for key, value in fields.items())
+    persisted = json.loads(next(registry.directory.glob('*.json')).read_text())
+    assert all(persisted[key] == value for key, value in fields.items())
+    assert registry.register(relation(**fields, completed_at_ns=20, background=False, status='success'), 20)
+
+
+@pytest.mark.parametrize('flags', [None, 0, True, '', '0', '000', '0A', 'gg'])
+def test_malformed_parent_trace_flags_fail_closed(registry, flags):
+    assert not registry.register(relation(parent_trace_flags=flags), 10)
+    assert not registry.directory.exists()
+
+
+@pytest.mark.parametrize('state', [None, [], {}, '\u00e9', 'a' * 8193,
+                                 'tenant=value\rnext=value', 'tenant=value\nnext=value',
+                                 'tenant=\x00value', 'tenant=\x1fvalue', 'tenant=\x7fvalue'])
+def test_invalid_or_oversized_parent_state_fails_closed(registry, state):
+    assert not registry.register(relation(parent_tracestate=state), 10)
+    assert not registry.directory.exists()
+
+
+def test_parent_state_header_limit_is_inclusive(registry):
+    state = 'tenant=' + 'a' * 8185
+    assert len(state) == 8192
+    assert registry.register(relation(parent_tracestate=state), 10)
+    assert registry.read('child', 10)['parent_tracestate'] == state
+
+
+@pytest.mark.parametrize('fields', [{'parent_trace_flags': '00'}, {'parent_tracestate': 'tenant=changed'}])
+def test_parent_trace_context_cannot_change_on_an_existing_binding(registry, fields):
+    assert registry.register(relation(), 10)
+    original = registry.read('child', 10)
+    assert not registry.register(relation(**fields), 20)
+    assert registry.read('child', 20) == original
+
+
+def test_legacy_records_have_effective_parent_context_defaults(registry):
+    assert registry.register(relation(), 10)
+    path = next(registry.directory.glob('*.json'))
+    stored = json.loads(path.read_text())
+    stored.pop('parent_trace_flags')
+    stored.pop('parent_tracestate')
+    path.write_text(json.dumps(stored))
+    record = registry.read('child', 10)
+    assert record['parent_trace_flags'] == '01'
+    assert record['parent_tracestate'] == ''
+    assert registry.register(relation(), 20)
+    assert not registry.register(relation(parent_trace_flags='00'), 20)
+    assert not registry.register(relation(parent_tracestate='tenant=changed'), 20)
+    assert registry.claim_child('child', '7' * 16, 2, 20)
+    stored = json.loads(path.read_text())
+    assert stored['parent_trace_flags'] == '01' and stored['parent_tracestate'] == ''
+
+
 def test_child_execution_claim_is_immutable_and_native_id_reuse_fails_closed(registry):
     assert registry.register(relation(), 10)
     assert registry.claim_child('child', '7' * 16, 2, 10)

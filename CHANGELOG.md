@@ -27,6 +27,8 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Preserve parent sampling and trace state across reconstructed callbacks, child sessions and delegation links.
+- Retry ended sessions during bounded maintenance so resumed tool operations receive fresh scopes after recovery.
 - Retain callbacks without session ownership across exporter failures, including stable identities, timestamps and isolated local files; report pending callback records in doctor.
 - Link explicit Cursor Subagent result identities to child sessions, deliver completed child invocations with inferred boundaries, and preserve background work and committed trace identities.
 - Preserve each operation's model attribution across later observations, nested work and export retries; leave unavailable identity absent.

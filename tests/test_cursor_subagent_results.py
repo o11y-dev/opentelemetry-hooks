@@ -2,8 +2,13 @@
 import json
 
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 
 import otel_hook as hook
+from otel_hooks.timing import PersistedIdGenerator
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.parsers.cursor import CursorEventAdapter
 from tests import test_release_review as sdk_contracts
@@ -70,6 +75,109 @@ def test_exact_completed_results_deliver_nested_child_sessions(runtime, monkeypa
     assert 'SubagentStart' not in events and 'SubagentStop' not in events
     assert all(hook._load_session_context(session) is None for session in ('root', 'worker', 'leaf'))
     assert not list(root.rglob('*.jsonl')) and not list(root.rglob('*.identity.json'))
+
+
+@pytest.mark.parametrize('flags', ['00', '01'])
+def test_nested_children_preserve_parent_sampling_and_tracestate(runtime, monkeypatch, flags):
+    _, exporter, send, _ = cursor(runtime, monkeypatch)
+    send('root', 'sessionStart', 10, traceparent=f'00-{"a" * 32}-{"b" * 16}-{flags}',
+         tracestate='synthetic=retained')
+    send('root', 'preToolUse', 20, tool_name='Subagent', tool_use_id='root-launch')
+    send('worker', 'preToolUse', 30, tool_name='Subagent', tool_use_id='worker-launch')
+    send('leaf', 'preToolUse', 40, tool_name='Shell', tool_use_id='shell')
+    send('leaf', 'postToolUse', 50, tool_name='Shell', tool_use_id='shell')
+    send('worker', 'postToolUse', 60, tool_name='Subagent', tool_use_id='worker-launch', tool_output=result('leaf'))
+    send('root', 'postToolUse', 70, tool_name='Subagent', tool_use_id='root-launch', tool_output=result('worker'))
+    send('root', 'sessionEnd', 80)
+    spans = exporter.get_finished_spans()
+    if flags == '00':
+        assert not spans
+    else:
+        assert sdk_contracts.by_role(exporter, 'subagent')
+        assert all(span.context.trace_state.get('synthetic') == 'retained' for span in spans)
+    for child in ('worker', 'leaf'):
+        binding = hook._cursor_subagent_bindings().read(child, hook.time.time_ns())
+        assert binding['parent_trace_flags'] == flags
+        assert binding['parent_tracestate'] == 'synthetic=retained'
+
+
+@pytest.mark.parametrize('sample_launch', [False, True])
+def test_binding_uses_actual_sdk_launch_context(runtime, monkeypatch, sample_launch):
+    _, exporter, send, _ = cursor(runtime, monkeypatch)
+
+    class LaunchSampler(Sampler):
+        def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
+            parent = trace.get_current_span(parent_context).get_span_context()
+            state = parent.trace_state
+            sampled = parent.trace_flags.sampled if parent.is_valid else True
+            if name == 'execute_tool Subagent':
+                sampled = sample_launch
+                state = state.add('launch', 'actual')
+            return SamplingResult(Decision.RECORD_AND_SAMPLE if sampled else Decision.DROP, trace_state=state)
+
+        def get_description(self):
+            return 'synthetic launch context sampler'
+
+    provider = TracerProvider(id_generator=PersistedIdGenerator(), sampler=LaunchSampler())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer('synthetic-launch-context')
+    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    try:
+        send('root', 'sessionStart', 10, traceparent=f'00-{"a" * 32}-{"b" * 16}-01',
+             tracestate='synthetic=retained')
+        send('root', 'preToolUse', 20, tool_name='Subagent', tool_use_id='launch')
+        send('child', 'preToolUse', 30, tool_name='Shell', tool_use_id='shell')
+        send('child', 'postToolUse', 40, tool_name='Shell', tool_use_id='shell')
+        send('root', 'postToolUse', 50, tool_name='Subagent', tool_use_id='launch', tool_output=result('child'))
+        send('root', 'sessionEnd', 60)
+        binding = hook._cursor_subagent_bindings().read('child', hook.time.time_ns())
+        assert binding['parent_trace_flags'] == ('01' if sample_launch else '00')
+        assert 'launch=actual' in binding['parent_tracestate']
+        children = [span for span in exporter.get_finished_spans()
+                    if span.attributes.get('o11y.client.session_id') == 'child']
+        if sample_launch:
+            assert children
+            assert all(span.context.trace_state.get('launch') == 'actual' for span in children)
+        else:
+            assert not children
+    finally:
+        provider.shutdown()
+
+
+def test_committed_child_keeps_stronger_context_and_links_actual_parent_context(runtime, monkeypatch):
+    _, exporter, send, _ = cursor(runtime, monkeypatch, batch=False)
+    send('root', 'sessionStart', 10, traceparent=f'00-{"a" * 32}-{"b" * 16}-00',
+         tracestate='parent=retained')
+    send('root', 'preToolUse', 20, tool_name='Subagent', tool_use_id='launch')
+    send('child', 'preToolUse', 30, tool_name='Shell', tool_use_id='shell',
+         traceparent=f'00-{"c" * 32}-{"d" * 16}-01', tracestate='child=stronger')
+    send('child', 'postToolUse', 40, tool_name='Shell', tool_use_id='shell')
+    attempted = {span.context.span_id: (span.context.trace_id, span.parent, span.start_time, span.end_time,
+                                        span.context.trace_flags, span.context.trace_state)
+                 for span in exporter.get_finished_spans()}
+    send('root', 'postToolUse', 50, tool_name='Subagent', tool_use_id='launch', tool_output=result('child'))
+    send('root', 'sessionEnd', 60)
+    child = sdk_contracts.by_role(exporter, 'subagent')[0]
+    assert child.context.trace_id == int('c' * 32, 16)
+    assert child.context.trace_flags.sampled and child.context.trace_state.get('child') == 'stronger'
+    assert len(child.links) == 1
+    assert not child.links[0].context.trace_flags.sampled
+    assert child.links[0].context.trace_state.get('parent') == 'retained'
+    for span in exporter.get_finished_spans():
+        if span.context.span_id in attempted:
+            assert attempted[span.context.span_id] == (span.context.trace_id, span.parent, span.start_time, span.end_time,
+                                                       span.context.trace_flags, span.context.trace_state)
+
+
+@pytest.mark.parametrize('flags', ['00', '01'])
+def test_existing_agent_delegation_links_keep_saved_trace_context(runtime, flags):
+    links = hook._agent_relationship_links({'_canonical_event_name': 'SubagentStop', 'agent_id': 'child'}, {
+        'agent_invocations': [{'agent_id': 'child', 'start_trace_id': 'a' * 32, 'start_span_id': 'b' * 16,
+                               'start_trace_flags': flags, 'start_tracestate': 'synthetic=retained'}],
+    })
+    assert len(links) == 1
+    assert int(links[0].context.trace_flags) == int(flags, 16)
+    assert links[0].context.trace_state.get('synthetic') == 'retained'
 
 
 def test_child_model_state_does_not_inherit_its_parent_model(runtime, monkeypatch):

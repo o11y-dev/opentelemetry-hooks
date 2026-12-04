@@ -16,9 +16,10 @@ _REQUIRED = {
     'parent_execution_epoch', 'parent_trace_id', 'parent_span_id',
     'observed_at_ns', 'completed_at_ns', 'background', 'status',
 }
-_OPTIONAL = {'provider', 'child_session_span_id', 'child_execution_epoch'}
+_OPTIONAL = {'provider', 'child_session_span_id', 'child_execution_epoch',
+             'parent_trace_flags', 'parent_tracestate'}
 _PARENT = ('parent_session_id', 'parent_session_span_id', 'parent_execution_epoch',
-           'parent_trace_id', 'parent_span_id')
+           'parent_trace_id', 'parent_span_id', 'parent_trace_flags', 'parent_tracestate')
 _MAX_RECORD_BYTES = 32768
 
 
@@ -33,6 +34,15 @@ def _hex(value, length):
 
 def _integer(value, *, positive=False):
     return type(value) is int and value >= (1 if positive else 0)
+
+
+def _trace_flags(value):
+    return isinstance(value, str) and bool(re.fullmatch('[0-9a-f]{2}', value))
+
+
+def _tracestate(value):
+    return (isinstance(value, str) and len(value) <= 8192 and value.isascii()
+            and all(character == '\t' or ' ' <= character <= '~' for character in value))
 
 
 class CursorSubagentBindings:
@@ -60,6 +70,8 @@ class CursorSubagentBindings:
                 or not _hex(record.get('parent_trace_id'), 32)
                 or not _hex(record.get('parent_span_id'), 16)
                 or not _hex(record.get('parent_session_span_id'), 16)
+                or not _trace_flags(record.get('parent_trace_flags', '01'))
+                or not _tracestate(record.get('parent_tracestate', ''))
                 or not _integer(record.get('parent_execution_epoch'))
                 or not _integer(record.get('observed_at_ns'), positive=True)
                 or (record.get('completed_at_ns') is not None
@@ -77,7 +89,11 @@ class CursorSubagentBindings:
             if path.is_symlink() or path.stat().st_size > _MAX_RECORD_BYTES:
                 return None
             record = json.loads(path.read_text(encoding='utf-8'))
-            return record if self._valid(record) else None
+            if not self._valid(record):
+                return None
+            record.setdefault('parent_trace_flags', '01')
+            record.setdefault('parent_tracestate', '')
+            return record
         except (OSError, ValueError, TypeError, RecursionError):
             return None
 
@@ -136,7 +152,7 @@ class CursorSubagentBindings:
         """Register under the caller's binding lock; preserve the first owner."""
         if not isinstance(record, dict) or not _integer(now_ns, positive=True):
             return False
-        proposed = {'provider': 'cursor', **record}
+        proposed = {'provider': 'cursor', 'parent_trace_flags': '01', 'parent_tracestate': '', **record}
         if not self._valid(proposed) or not self._fresh(proposed, now_ns):
             return False
         try:
