@@ -219,6 +219,20 @@ def _infer_genai_provider(data: dict) -> Optional[str]:
     return None
 
 
+def effective_model_provider(data: dict, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None):
+    """Resolve one model/provider pair for sampling, enrichment and accounting."""
+    candidates = (
+        ('provider', _first_present(data, ('request_model', 'model', 'model_name'))),
+        ('session', (session_ctx or {}).get('last_known_model')),
+        ('generation', batch_model),
+        ('configuration', os.getenv('CLAUDE_MODEL') or os.getenv('ANTHROPIC_MODEL')),
+    )
+    basis, model = next(((basis, model) for basis, model in candidates if text(model)), (None, None))
+    explicit = _first_present(data, ('provider_name', 'provider', 'model_provider', 'vendor'))
+    provider = _infer_genai_provider({'provider': explicit, 'model': model or data.get('response_model')})
+    return model, provider, basis
+
+
 def _mcp_identity(data: dict) -> Tuple[Optional[str], Optional[str]]:
     """Return the already-normalized MCP server and tool identity."""
     return data.get("mcp_server"), data.get("mcp_tool")
@@ -381,7 +395,7 @@ def _genai_messages(
 
 
 def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, span_role: str = 'callback') -> None:
-    provider = _infer_genai_provider(data)
+    model, provider, model_basis = effective_model_provider(data, session_ctx, batch_model)
     if provider is not None:
         span.set_attribute("gen_ai.provider.name", provider)
     for key, value in operation_attributes(span_role, event_name, data).items():
@@ -399,19 +413,7 @@ def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ct
     _set_if_present(span, "gen_ai.agent.version", text(data.get("agent_version")))
     _set_if_present(span, "gen_ai.agent.description", text(data.get("agent_description")))
 
-    # Model attribution with fallback chain (Fix A, B, C)
-    model = _first_present(data, ("request_model", "model", "model_name"))
-    if not model and session_ctx:
-        model = session_ctx.get("last_known_model")
-    if not model:
-        model = batch_model
-    if not model:
-        model = os.getenv("CLAUDE_MODEL") or os.getenv("ANTHROPIC_MODEL")
-
     if model:
-        model_basis = ('provider' if _first_present(data, ('request_model', 'model', 'model_name'))
-                       else 'session' if session_ctx and session_ctx.get('last_known_model')
-                       else 'generation' if batch_model else 'configuration')
         span.set_attribute('o11y.model.basis', model_basis)
     _set_if_present(span, "gen_ai.request.model", text(model))
     _set_if_present(span, "gen_ai.response.model", text(data.get("response_model")))
@@ -463,7 +465,9 @@ def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ct
             result_key = next((key for key in ('tool_response', 'tool_output', 'mcp_output', 'result_json') if data.get(key) is not None), None)
             result = data.get(result_key)
             failed = data.get('_hook_failure_observed') or event_name == 'PostToolUseFailure' or data.get('error') is not None or data.get('error_length') or str(data.get('status', '')).lower() in {'error', 'failed', 'failure'}
-            if result is not None and not failed and not data.get('tool_response_truncated') and not data.get('_canonical_dropped_fields'):
+            if result is not None and not failed and not any(data.get(key) for key in (
+                'tool_response_truncated', '_canonical_dropped_fields', 'is_partial', 'truncated',
+            )):
                 _set_if_present(span, 'gen_ai.tool.call.result', object_attribute(result))
         system_instructions = _first_present(data, ("system_instructions", "system_prompt"))
         if system_instructions is not None:

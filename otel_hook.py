@@ -1949,7 +1949,7 @@ def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation
         with export_identity(record['trace_id'], record['span_id']):
             span = tracer.start_span(record['name'], context=parent, start_time=record['start'],
                                      kind=SpanKind.INTERNAL,
-                                     attributes=_initial_span_attributes(role, record['event'], record['data']),
+                                     attributes=_initial_span_attributes(role, record['event'], record['data'], session_ctx=current),
                                      links=_event_span_links(record['data'], current))
         span.set_attribute('o11y.timing.basis', record['basis'])
         span.set_attribute('o11y.timing.inferred', record['basis'] != 'matching_callback')
@@ -2296,11 +2296,10 @@ def _remember_agent_span_context(
 # ---------------------------------------------------------------------------
 # Span population
 # ---------------------------------------------------------------------------
-def _initial_span_attributes(role, event, data, model=None):
+def _initial_span_attributes(role, event, data, model=None, *, session_ctx=None):
     """Make known semantic identity available when the SDK samples a span."""
     attrs = operation_attributes(role, event, data)
-    model = _first_present(data, ('request_model', 'model', 'model_name')) or model
-    provider = enrichment._infer_genai_provider(data if not model else {**data, 'request_model': model})
+    model, provider, _basis = enrichment.effective_model_provider(data, session_ctx, model)
     if provider:
         attrs['gen_ai.provider.name'] = provider
     if isinstance(model, str) and model:
@@ -2381,7 +2380,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
     with export_identity(identity['trace_id'], identity['span_id']):
         gen_span = tracer.start_span(
             operation_span_name('generation', 'UserPromptSubmit', first_event_data), kind=span_kind,
-            attributes=_initial_span_attributes('generation', 'UserPromptSubmit', first_event_data, batch_model),
+            attributes=_initial_span_attributes('generation', 'UserPromptSubmit', first_event_data, batch_model, session_ctx=session_ctx),
             context=parent_ctx, start_time=first_ts,
         )
     gen_ctx = trace.set_span_in_context(gen_span)
@@ -2403,7 +2402,6 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
         _set_if_present(gen_span, "o11y.client.agent_id", (session_ctx or {}).get("root_agent_id"))
         _set_if_present(gen_span, "gen_ai.conversation.id", first_event_data.get('conversation_id') or
                         (session_ctx or {}).get('conversation_id') or _session_key(first_event_data) or (session_ctx or {}).get("session_id"))
-        _set_if_present(gen_span, "gen_ai.request.model", batch_model)
         _apply_memory_summary_attrs(gen_span, "o11y.client.memory", memory_summary)
         _set_client_identity_attributes(gen_span, ide, data=first_event_data, session_ctx=session_ctx)
         _apply_enrichment_attributes(gen_span, first_event_data, session_ctx=session_ctx)
@@ -2431,7 +2429,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                 role = ('callback' if evt_data.get('_mcp_correlated_evidence') else scope_role(evt))
                 span = tracer.start_span(
                     operation_span_name(role, evt, evt_data), kind=span_kind,
-                    attributes=_initial_span_attributes(role, evt, evt_data, batch_model),
+                    attributes=_initial_span_attributes(role, evt, evt_data, batch_model, session_ctx=session_ctx),
                     context=callback_parent, start_time=ts,
                     links=_event_span_links(evt_data, session_ctx),
                 )

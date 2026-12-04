@@ -48,6 +48,99 @@ def test_usage_inclusive_cache_and_reasoning_with_real_zeros():
                              'cache_read_input_tokens': 600}, 'openai')['o11y.usage.total_tokens'] == 1200
 
 
+@pytest.mark.parametrize('source,expected_provider,expected_input,expected_total', [
+    ('event', 'anthropic', 1000, 1200),
+    ('session', 'anthropic', 1000, 1200),
+    ('generation', 'anthropic', 1000, 1200),
+    ('CLAUDE_MODEL', 'anthropic', 1000, 1200),
+    ('ANTHROPIC_MODEL', 'anthropic', 1000, 1200),
+    ('explicit', 'openai', 300, 500),
+    ('unknown', None, 300, 500),
+])
+def test_usage_provider_uses_effective_model_fallback(runtime, monkeypatch, source, expected_provider,
+                                                    expected_input, expected_total):
+    tracer, exporter = runtime
+    monkeypatch.delenv('CLAUDE_MODEL', raising=False)
+    monkeypatch.delenv('ANTHROPIC_MODEL', raising=False)
+    data = {'usage': {'input_tokens': 300, 'cache_read_input_tokens': 600,
+                      'cache_creation_input_tokens': 100, 'output_tokens': 200}}
+    session, batch_model = {}, None
+    if source in {'event', 'explicit'}:
+        data['model'] = 'claude-sonnet-4'
+    elif source == 'session':
+        session['last_known_model'] = 'claude-sonnet-4'
+    elif source == 'generation':
+        batch_model = 'claude-sonnet-4'
+    elif source != 'unknown':
+        monkeypatch.setenv(source, 'claude-sonnet-4')
+    if source == 'explicit':
+        data['provider_name'] = 'openai'
+    with tracer.start_as_current_span('callback') as span:
+        hook._populate_span(span, 'Stop', data, 'claude', session_ctx=session, batch_model=batch_model)
+    encoded = encode_spans(exporter.get_finished_spans())
+    decoded = type(encoded).FromString(encoded.SerializeToString())
+    attrs = {a.key: a.value for a in decoded.resource_spans[0].scope_spans[0].spans[0].attributes}
+    assert attrs['gen_ai.usage.input_tokens'].int_value == expected_input
+    assert attrs['o11y.usage.total_tokens'].int_value == expected_total
+    if expected_provider:
+        assert attrs['gen_ai.provider.name'].string_value == expected_provider
+        assert attrs['gen_ai.request.model'].string_value == 'claude-sonnet-4'
+        assert attrs['o11y.model.basis'].string_value == ('provider' if source in {'event', 'explicit'} else
+                                                       source if source in {'session', 'generation'} else 'configuration')
+    else:
+        assert 'gen_ai.provider.name' not in attrs
+        assert 'gen_ai.request.model' not in attrs
+
+
+def test_streaming_sampling_and_enrichment_share_session_model(runtime, monkeypatch):
+    tracer, exporter = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    hook._update_session_context('s', lambda state: state.__setitem__('last_known_model', 'claude-sonnet-4'))
+    sampled = []
+    original = tracer.sampler
+
+    class Sampler:
+        def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
+            sampled.append(dict(attributes or {}))
+            return original.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
+
+    monkeypatch.setattr(tracer, 'sampler', Sampler())
+    assert hook._emit_streaming_event(tracer, 's', 'UserPromptSubmit', {
+        'session_id': 's', '_hook_event_time_ns': 10, '_hook_observed_time_ns': 10}, 'claude', 'g')
+    assert sampled[0]['gen_ai.provider.name'] == 'anthropic'
+    assert sampled[0]['gen_ai.request.model'] == 'claude-sonnet-4'
+    span = exporter.get_finished_spans()[0]
+    assert span.context.trace_id == int(context['trace_id'], 16)
+    assert span.attributes['gen_ai.provider.name'] == sampled[0]['gen_ai.provider.name']
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize('limitation', ['array', 'partial', 'truncated'])
+def test_incomplete_terminal_result_is_not_emitted_as_a_complete_tool_result(runtime, monkeypatch,
+                                                                           streaming, limitation):
+    from otel_hooks.capture import bound_runtime_payload
+    tracer, exporter = runtime
+    policy = CapturePolicy(mode='full', max_array_length=2)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    result = {'items': [1, 2, 3]} if limitation == 'array' else {'ok': True}
+    start = {'session_id': 's', 'tool_use_id': 'call', 'tool_name': 'read', 'tool_input': {'path': '/fixture'}}
+    terminal = {**start, 'tool_response': result,
+                **({'is_partial': True} if limitation == 'partial' else {'truncated': True} if limitation == 'truncated' else {})}
+    for index, (event, payload) in enumerate([('PreToolUse', start), ('PostToolUse', terminal)]):
+        data = bound_runtime_payload(payload, policy)
+        data.update(_hook_event_time_ns=10 + index * 10, _hook_observed_time_ns=10 + index * 10)
+        if streaming:
+            assert hook._emit_streaming_event(tracer, 's', event, data, 'claude', 'g')
+        else:
+            hook._append_batch_event('g', event, data)
+    if not streaming:
+        assert hook._flush_generation(tracer, 'g', context, 'claude')
+    scopes = [span for span in exporter.get_finished_spans() if span.attributes.get('o11y.span.role') == 'tool']
+    assert len(scopes) == 1
+    assert 'gen_ai.tool.call.result' not in scopes[0].attributes
+
+
 @pytest.mark.parametrize('details', [
     {'input_tokens': 1000, 'output_tokens': 200,
      'input_tokens_details': {'cached_tokens': 600},

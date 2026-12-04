@@ -90,6 +90,9 @@ def completed_data(start, end, event):
         'mcp_output', 'result_json', 'tool_response_truncated', 'is_partial', 'truncated',
     ) if key in end}}
     result['_payload_facts'] = {**start.get('_payload_facts', {}), **end.get('_payload_facts', {})}
+    dropped = (start.get('_canonical_dropped_fields') or 0) + (end.get('_canonical_dropped_fields') or 0)
+    if dropped:
+        result['_canonical_dropped_fields'] = dropped
     if event in {'PostToolUseFailure', 'StopFailure'}:
         result['_hook_failure_observed'] = True
     if event == 'Interrupt':
