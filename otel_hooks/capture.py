@@ -9,6 +9,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from .redaction import REDACTION_REVISION, REDACTED, mask_text, sensitive_key
 
 
 def attribute_name(value: str) -> str:
@@ -51,6 +52,23 @@ top_p top_k max_tokens frequency_penalty presence_penalty seed
 """.split())
 _BOOLEAN = {"is_partial", "truncated", "is_interrupt", "stop_hook_active", "final", "is_first_compaction", "prompt_cache_warm"}
 _MISSING = object()
+_NATIVE_METADATA = {'tool_info.mcp_server_name', 'tool_info.mcp_tool_name', 'llm_request.model'}
+_IDENTITIES = set('''
+session_id conversation_id generation_id turn_id trajectory_id execution_id event_id
+hook_event_id callback_id tool_id tool_use_id tool_call_id call_id subagent_id
+agent_id parent_agent_id parent_conversation_id parent_tool_call_id permission_request_id
+elicitation_id task_id response_id message_id model model_id model_name request_model
+response_model provider_name provider model_provider vendor tool_name tool_type mcp_server
+mcp_server_name mcp_tool mcp_tool_name server_name tool agent_type subagent_type agent_engine
+client_name client_version agent_name agent_version agent_resource_id trace_id span_id
+parent_span_id trace_flags traceparent tracestate native_trace_id native_span_id native_parent_span_id native_source
+'''.split())
+
+
+def _identity_path(path):
+    parts = path.split('.')
+    return (path in _NATIVE_METADATA or len(parts) == 1 and parts[0] in _IDENTITIES
+            or len(parts) == 2 and parts[0] in {'metadata', 'model_params'} and parts[1] in _IDENTITIES)
 
 
 def _matches(path: str, patterns: tuple[str, ...]) -> bool:
@@ -135,7 +153,37 @@ class CapturePolicy:
 
     @property
     def fingerprint(self) -> str:
-        return hashlib.sha256(json.dumps({'schema_version': 3, **self.__dict__}, sort_keys=True).encode()).hexdigest()[:16]
+        return hashlib.sha256(json.dumps({'schema_version': 3, 'redaction_revision': REDACTION_REVISION,
+                                         **self.__dict__}, sort_keys=True).encode()).hexdigest()[:16]
+
+    def redact(self, payload: dict) -> dict:
+        """Redact selected values before parsing, truncation or persistence.
+
+        Known identities bypass the broad long-token heuristic. Recognized
+        credentials in an identity are omitted rather than inventing an ID.
+        """
+        if not self.mask:
+            return payload
+
+        def visit(value, path):
+            if isinstance(value, dict):
+                result = {}
+                for key, child in value.items():
+                    child_path = f'{path}.{attribute_name(key)}' if path else attribute_name(key)
+                    item = REDACTED if sensitive_key(key) else visit(child, child_path)
+                    if item is not _MISSING:
+                        result[mask_text(key, generic_tokens=False)] = item
+                return result
+            if isinstance(value, list):
+                return [None if (item := visit(child, f'{path}.{i}')) is _MISSING else item
+                        for i, child in enumerate(value)]
+            if isinstance(value, str):
+                identity = _identity_path(path) or (path.endswith('sha256') and bool(re.fullmatch('[0-9a-f]{64}', value)))
+                masked = mask_text(value, generic_tokens=not identity)
+                return _MISSING if identity and masked != value else masked
+            return value
+
+        return visit(payload, '')
 
     def filter(self, payload: dict, *, span_only: bool = False) -> dict:
         """Select permitted payload fields, or strictly select extra span fields."""
@@ -178,7 +226,7 @@ class CapturePolicy:
             token_details = {"prompt_tokens_details", "completion_tokens_details", "input_tokens_details", "output_tokens_details"}
             permitted = len(parts) == 1 or (len(parts) == 2 and parts[0] in {"usage", "metadata", "model_params", *token_details}) or (len(parts) == 3 and parts[0] == "usage" and parts[1] in token_details)
             name = parts[-1]
-            if not permitted or name not in _METADATA:
+            if path not in _NATIVE_METADATA and (not permitted or name not in _METADATA):
                 return _MISSING
             if name in _NUMERIC:
                 return value if type(value) in (int, float) and math.isfinite(value) else _MISSING
@@ -187,7 +235,7 @@ class CapturePolicy:
             return value if isinstance(value, (str, bool, int, float)) or value is None else _MISSING
 
         result = visit(payload, "")
-        return result if isinstance(result, dict) else {}
+        return self.redact(result) if isinstance(result, dict) else {}
 
     def attributes(self, payload: dict) -> dict:
         """Flatten without serializing objects; canonical runtime fields win later.
@@ -198,6 +246,7 @@ class CapturePolicy:
         """
         if self.span_include == ():
             return {}
+        payload = self.redact(payload)
         if self.span_include is not None:
             payload = self.filter(payload, span_only=True)
         result, collisions = {}, set()
@@ -283,14 +332,16 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
     Observation fingerprints are computed before this operation. JSON structures
     remain valid; omitted fields and shortened previews are separately marked.
     """
-    from .parsers.common import _mask_text, _safe_bool
+    from .parsers.common import _safe_bool
+    from dataclasses import replace
     import os
 
     facts = data.get('_payload_facts') or payload_facts(data)
     used, dropped = 0, 0
     masked = policy.mask or _safe_bool(os.getenv('IDE_OTEL_MASK_PROMPTS', ''))
+    redactor = policy if policy.mask else replace(policy, mask=masked)
 
-    def visit(value, depth):
+    def visit(value, depth, path=''):
         nonlocal used, dropped
         if depth > policy.max_depth:
             dropped += 1
@@ -305,7 +356,8 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
                     dropped += 1
                     continue
                 used += len(key.encode('utf-8'))
-                if isinstance(child, str) and (key.endswith(('id', 'sha256')) or key.startswith('_hook_') or key == '_canonical_event_name'):
+                child_path = f'{path}.{key}' if path else key
+                if isinstance(child, str) and (_identity_path(child_path) or key.endswith(('id', 'sha256')) or key.startswith('_hook_') or key == '_canonical_event_name'):
                     size = len(child.encode('utf-8'))
                     if used + size <= policy.max_attribute_bytes:
                         result[key] = child
@@ -313,17 +365,15 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
                     else:
                         dropped += 1
                 else:
-                    result[key] = visit(child, depth + 1)
+                    result[key] = visit(child, depth + 1, child_path)
             return result
         if isinstance(value, list):
             dropped += max(0, len(value) - policy.max_array_length)
-            return [visit(item, depth + 1) for item in value[:policy.max_array_length]]
+            return [visit(item, depth + 1, f'{path}.{i}') for i, item in enumerate(value[:policy.max_array_length])]
         if isinstance(value, str):
             if len(value) > policy.max_string_length:
                 dropped += 1
             value = value[:policy.max_string_length]
-            if masked:
-                value = _mask_text(value)
             # Bound by remaining UTF-8 bytes without splitting a code point.
             value = value.encode('utf-8')[:max(0, policy.max_attribute_bytes - used)].decode('utf-8', errors='ignore')
             used += len(value.encode('utf-8'))
@@ -332,15 +382,24 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
         return value
 
     exempt = {'_hook_log_body', '_hook_attributes', '_conversation_records', '_payload_facts'}
-    result = visit({key: value for key, value in data.items() if key not in exempt}, 0)
-    result.update({key: data[key] for key in exempt if key in data and key != '_conversation_records'})
+    selected = {key: value for key, value in data.items() if key not in exempt}
+    # Runtime-generated identifiers are trusted facts, never generic secret tokens.
+    internal = {key: selected.pop(key) for key in list(selected) if key.startswith('_hook_') or key == '_canonical_event_name'}
+    selected = redactor.redact(selected)
+    result = visit({**selected, **internal}, 0)
+    for key in ('_hook_log_body', '_hook_attributes'):
+        if key in data:
+            # Source attributes were sanitized before extraction; reinterpreting
+            # flattened identity values as free text would corrupt correlations.
+            result[key] = redactor.redact(data[key]) if key == '_hook_log_body' else data[key]
     # Conversation facts are always retained; only the preview consumes a budget.
     if '_conversation_records' in data:
         result['_conversation_records'] = []
         for record in data['_conversation_records']:
             item = {key: value for key, value in record.items() if key != 'text'}
             if 'text' in record:
-                item['text'] = visit(record['text'], 1)
+                text = mask_text(record['text']) if masked else record['text']
+                item['text'] = visit(text, 1)
                 item['preview_truncated'] = item['text'] != record['text']
             result['_conversation_records'].append(item)
     result['_payload_facts'] = facts

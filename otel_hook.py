@@ -2665,10 +2665,18 @@ def main() -> int:
     else:
         data['_hook_event_time_ns'] = observed_time_ns
     data['_payload_facts'] = {**data.get('_payload_facts', {}), **observed.to_lifecycle_data().get('_payload_facts', {})}
+    for label, facts in data['_payload_facts'].items():
+        data[f'{label}_length'] = facts['length']
+        data[f'{label}_sha256'] = facts['sha256']
     records = data.setdefault("_conversation_records", [])
-    retained = {record["kind"] for record in records}
-    records.extend({"kind": record.kind, "role": record.role, "length": record.length, "bytes": record.bytes, "sha256": record.sha256}
-                   for record in observed.conversation if record.kind not in retained)
+    retained = {record['kind']: record for record in records}
+    for record in observed.conversation:
+        facts = {'kind': record.kind, 'role': record.role, 'length': record.length,
+                 'bytes': record.bytes, 'sha256': record.sha256}
+        if record.kind in retained:
+            retained[record.kind].update(facts)
+        else:
+            records.append(facts)
     data["_hook_attributes"] = _CAPTURE_POLICY.attributes(captured_payload)
     if _safe_bool(os.getenv("IDE_OTEL_ENABLE_LOGS", "false")):
         log_size = len(json.dumps(captured_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))

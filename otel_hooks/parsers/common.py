@@ -3,23 +3,15 @@ from typing import Optional
 from typing import Tuple
 import os
 import json
-import re
 import hashlib
+from ..redaction import (
+    _EMAIL_RE as _EMAIL_RE, _TOKEN_RE as _TOKEN_RE, _HOME_RE as _HOME_RE,
+    _WINDOWS_HOME_RE as _WINDOWS_HOME_RE, mask_text,
+)
 from .events import (
     _INPUT_ALIASES,
     _MCP_EVENTS,
 )
-
-
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-
-
-_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{24,}\b")
-
-
-_HOME_RE = re.compile(r"/Users/[^/\s]+")
-
-_WINDOWS_HOME_RE = re.compile(r"([A-Za-z]:[\\/]Users[\\/])[^\\/\r\n]+", re.IGNORECASE)
 
 
 def _safe_bool(value: str) -> bool:
@@ -80,11 +72,7 @@ def _hash_text(text: str) -> str:
 
 
 def _mask_text(text: str) -> str:
-    text = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
-    text = _TOKEN_RE.sub("[REDACTED_TOKEN]", text)
-    text = _HOME_RE.sub("/Users/[REDACTED]", text)
-    text = _WINDOWS_HOME_RE.sub(lambda match: match[1] + "[REDACTED]", text)
-    return text
+    return mask_text(text)
 
 
 def _text_max_chars() -> int:

@@ -220,9 +220,10 @@ Logs are best effort. A retained trace batch can replay its log on retry, so use
 
 Operational diagnostics use `diagnostics.level`, `diagnostics.file`,
 `diagnostics.events` and `diagnostics.console`. They are separate from hook payload
-logs. Full capture is not a masking feature: `capture.mask` only masks canonical
-text fields, not the original JSON log or recursive extracted fields.
-Use explicit exclusions or metadata/selected capture to control those fields.
+logs. With `capture.mask=true`, recognized credentials are redacted from all
+permitted values before persistence, including canonical previews, recursive
+source attributes and JSON log bodies. Full capture with masking disabled
+retains permitted original content.
 
 ## Runtime settings
 
@@ -233,7 +234,7 @@ Use explicit exclusions or metadata/selected capture to control those fields.
 | `local_spans` | `IDE_OTEL_LOCAL_SPANS` | Save exported spans for local consumers |
 | `logs.enabled` | `IDE_OTEL_ENABLE_LOGS` | Enable the OTLP log signal |
 | `capture.user_identity` | `IDE_OTEL_CAPTURE_USER_IDENTITY` | Canonical user identity attributes |
-| `capture.mask` | `IDE_OTEL_MASK_PROMPTS` | Canonical text masking |
+| `capture.mask` | `IDE_OTEL_MASK_PROMPTS` | Mask permitted captured content |
 | `diagnostics.level` | `IDE_OTEL_LOG_LEVEL` | Diagnostic severity |
 | `diagnostics.file` | `IDE_OTEL_LOG_FILE` | Diagnostic file destination |
 | `state.ttl_seconds` | `IDE_OTEL_STATE_TTL_SECONDS` | Expire old active-policy state |
@@ -314,9 +315,13 @@ enablement changes the policy fingerprint and isolates queues. The telemetry
 schema version is part of the fingerprint, so schema 3 isolates earlier records.
 Quarantined files require operator review and are not removed by stale cleanup.
 
-`capture.mask` masks canonical text previews before persistence and on spans.
-It does **not** alter policy-permitted original JSON log bodies or recursive
-`hook.*` source evidence. Use `capture.exclude`, `span_include`, metadata-only
-mode, or disable logs when those fields must not be retained. Exclusions apply to
-both canonical/source capture and raw logs; size/hash facts remain permitted.
-Never use preview masking as a substitute for a raw-content exclusion policy.
+`capture.mask` (default `false`) redacts recognized credentials before preview
+truncation, source attribute extraction, buffering and log export. Patterns cover
+curl basic authentication, Authorization headers, sensitive environment
+assignments and structured fields, AWS/GitHub tokens, emails and home paths.
+Masking is best effort, not a universal secret detector. Use `capture.exclude`,
+metadata-only capture, or disable logs for data that must never be retained.
+Exclusions apply to canonical/source capture and logs. Original size/hash facts
+and valid correlation IDs are preserved; unsafe semantic identity values are
+omitted instead of replaced with misleading identities. A redaction revision in
+the policy fingerprint isolates queues written under the previous behavior.
