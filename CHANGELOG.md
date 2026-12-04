@@ -27,6 +27,8 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Retain callbacks without session ownership across exporter failures, including stable identities, timestamps and isolated local files; report pending callback records in doctor.
+- Link explicit Cursor Subagent result identities to child sessions, deliver completed child invocations with inferred boundaries, and preserve background work and committed trace identities.
 - Preserve each operation's model attribution across later observations, nested work and export retries; leave unavailable identity absent.
 - Handle equal Cursor session/generation IDs without lock collisions, correlate dedicated Shell callbacks with their generic invocation, and retain resolved model identity when Auto/default placeholders follow it.
 - Support the optional OpenTelemetry logging bridge after SDK handler removal, preserving typed JSON bodies and nanosecond observation times.

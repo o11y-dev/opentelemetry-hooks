@@ -592,6 +592,13 @@ class ToolInvocationCorrelator:
         if (self.ide == "codex" and invocation.get("provider") == "codex"
                 and invocation.get("tool_name") == "spawn_agent" and data.get("_hook_spawned_agent_id")):
             invocation.setdefault("spawned_agent_id", data["_hook_spawned_agent_id"])
+        if (self.ide == 'cursor' and invocation.get('tool_name') == 'Subagent'
+                and isinstance(data.get('_hook_cursor_child_result'), dict)):
+            invocation['cursor_child_result'] = {
+                **data['_hook_cursor_child_result'],
+                'completed_at_ns': data.get('_hook_event_time_ns') or self.now_ns,
+                'observed_at_ns': data.get('_hook_observed_time_ns') or self.now_ns,
+            }
         invocation["state"] = "closed"
         invocation["updated_at_ns"] = self.now_ns
         if event_name == "PostToolUseFailure":

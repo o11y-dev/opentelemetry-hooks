@@ -89,6 +89,7 @@ def completed_data(start, end, event):
         'is_interrupt', '_hook_failure_observed', 'tool_response', 'tool_output',
         'mcp_output', 'result_json', 'tool_response_truncated', 'is_partial', 'truncated',
         'response_model',
+        '_hook_cursor_child_result',
     ) if key in end}}
     # Matching native model facts can resolve a previously unknown/fallback
     # request identity; a directly observed start model remains authoritative.

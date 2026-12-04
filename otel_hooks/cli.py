@@ -802,12 +802,14 @@ def _pending_state_summary(runtime) -> dict:
 
     sessions = files(runtime._SESSION_DIR, "*.json")
     batches = files(runtime._BATCH_DIR, "*.jsonl")
+    callbacks = files(os.path.join(os.path.dirname(runtime._SESSION_DIR), 'closed-events'), '*.json')
     locks = files(runtime._LOCK_DIR, "*.lock") + files(os.path.join(runtime._LOCK_DIR, "batches"), "*.lock")
-    mtimes = [os.path.getmtime(path) for path in sessions + batches if os.path.exists(path)]
+    mtimes = [os.path.getmtime(path) for path in sessions + batches + callbacks if os.path.exists(path)]
     oldest_age = max(0, int(time.time() - min(mtimes))) if mtimes else 0
     return {
         "sessions": len(sessions),
         "batches": len(batches),
+        "callbacks": len(callbacks),
         "locks": len(locks),
         "oldest_pending_age_seconds": oldest_age,
         "state_directory_writable": os.access(runtime._STATE_DIR, os.W_OK) if os.path.exists(runtime._STATE_DIR) else os.access(runtime._HOOK_DIR, os.W_OK),
@@ -1015,7 +1017,7 @@ def _doctor_human_lines(report: dict) -> list[str]:
     state = report.get("state") or {}
     lines.append(
         f"  state: {state.get('sessions', 0)} sessions, "
-        f"{state.get('batches', 0)} batches"
+        f"{state.get('batches', 0)} batches, {state.get('callbacks', 0)} callbacks"
     )
     for warning in report.get("warnings") or []:
         lines.append(f"  warning: {warning}")

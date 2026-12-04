@@ -11,6 +11,7 @@ Usage:
     echo '{"hook_event_name":"sessionStart","session_id":"abc"}' | python3 otel_hook.py
 """
 import contextlib
+import contextvars
 import importlib
 import importlib.util
 import importlib.metadata
@@ -30,6 +31,7 @@ from typing import Optional
 
 from otel_hooks import bootstrap, enrichment
 from otel_hooks.session_ownership import NativeSessionOwners
+from otel_hooks.cursor_subagents import CursorSubagentBindings
 from otel_hooks.streaming import plan as plan_streaming, active_agent_scope, batch_delivery_scope, defer_batch_scopes
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
 from otel_hooks.timing import (
@@ -264,6 +266,7 @@ _LOGS_INITIALIZED = False
 _EXPORT_DEADLINE: Optional[float] = None
 _EXPORT_FAILURES: set[str] = set()
 _FILE_EXPORTER_PATHS: set[str] = set()   # paths that already have a FileSpanExporter attached
+_STANDALONE_FILE_IDENTITY = contextvars.ContextVar('standalone_file_identity', default=None)
 _CONSOLE_EXPORTER_REGISTERED = False  # True once a ConsoleSpanExporter has been attached
 _OTEL_LOG_HANDLER = None  # OTel LoggingHandler for OTLP log export
 _LOGGER = logging.getLogger("otel_hook")
@@ -1028,9 +1031,10 @@ def _enable_console_log_exporter() -> None:
 class _FileSpanExporter:
     """OTel SpanExporter that appends spans as JSONL to a file."""
 
-    def __init__(self, path: str, expected_session_key: Optional[str] = None) -> None:
+    def __init__(self, path: str, expected_session_key: Optional[str] = None, *, standalone_only: bool = False) -> None:
         self._path = path
         self._expected_session_key = expected_session_key
+        self._standalone_only = standalone_only
         lock_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(path))
         self._lock_path = os.path.join(_LOCK_DIR, f"file_exporter_{lock_name}.lock")
 
@@ -1042,7 +1046,13 @@ class _FileSpanExporter:
             with _acquire_lock(self._lock_path):
                 with open(self._path, "a", encoding="utf-8") as fh:
                     for span in spans:
+                        standalone = _STANDALONE_FILE_IDENTITY.get()
+                        if self._standalone_only and standalone != (
+                                self._path, span.context.trace_id, span.context.span_id):
+                            continue
                         if self._expected_session_key is not None:
+                            if standalone and standalone[1:] == (span.context.trace_id, span.context.span_id):
+                                continue
                             attributes = dict(span.attributes or {})
                             if attributes.get("o11y.client.session_id") != self._expected_session_key:
                                 continue
@@ -1059,7 +1069,7 @@ class _FileSpanExporter:
         return True
 
 
-def _enable_file_exporter(path: str, expected_session_key: Optional[str] = None) -> None:
+def _enable_file_exporter(path: str, expected_session_key: Optional[str] = None, *, standalone_only: bool = False) -> None:
     """Add a file span exporter to the TracerProvider for local span persistence."""
     if path in _FILE_EXPORTER_PATHS:
         return
@@ -1073,7 +1083,7 @@ def _enable_file_exporter(path: str, expected_session_key: Optional[str] = None)
     if isinstance(provider, TracerProvider):
         provider.add_span_processor(
             SimpleSpanProcessor(
-                _FileSpanExporter(path, expected_session_key=expected_session_key),
+                _FileSpanExporter(path, expected_session_key=expected_session_key, standalone_only=standalone_only),
             )
         )
         _FILE_EXPORTER_PATHS.add(path)
@@ -1435,6 +1445,7 @@ def _closed_root_identity(context):
         'root_agent_id', 'root_agent_id_source', 'conversation_id', 'ide',
         'agent_engine', 'agent_engine_confirmed', 'execution_epoch',
         'start_time_ns', 'end_time_ns',
+        'cursor_subagent', 'cursor_subagent_link_only',
     ) if key in context}
 
 
@@ -1469,6 +1480,24 @@ def _remember_closed_session(session_key, context):
 def _queue_closed_session_observation(session_key, ide, context, event, data):
     record = {'context': _closed_root_identity(context), 'session_id': session_key,
               'ide': ide, 'event': event, 'data': data, 'span_id': new_span_id(),
+              'timestamp_ns': data['_hook_event_time_ns']}
+    path = os.path.join(os.path.dirname(_SESSION_DIR), 'closed-events', record['span_id'] + '.json')
+    _atomic_write_json(path, record)
+
+
+def _queue_standalone_observation(ide, event, data):
+    """Persist a callback without assigning a session or inferred parent."""
+    upstream = _resolve_upstream_trace_context(data)
+    context = {'trace_id': upstream['trace_id'] if upstream else uuid.uuid4().hex}
+    if upstream:
+        context.update(upstream_parent_span_id=upstream['parent_span_id'],
+                       trace_flags=upstream.get('trace_flags', '01'))
+        if upstream.get('tracestate'):
+            context['tracestate'] = upstream['tracestate']
+    frozen = enrichment.freeze_model_identity(data, capture_policy=_CAPTURE_POLICY)
+    frozen['_hook_model_exported'] = True
+    record = {'kind': 'standalone', 'context': context, 'ide': ide,
+              'event': event, 'data': frozen, 'span_id': new_span_id(),
               'timestamp_ns': data['_hook_event_time_ns']}
     path = os.path.join(os.path.dirname(_SESSION_DIR), 'closed-events', record['span_id'] + '.json')
     _atomic_write_json(path, record)
@@ -1642,6 +1671,134 @@ def _maybe_bind_session_to_upstream_context(session_key: Optional[str], session_
 
     latest, _result = _update_session_context(session_key, mutate)
     return latest if latest and _execution_owner(latest) == _execution_owner(session_ctx) else session_ctx
+
+
+def _cursor_subagent_bindings():
+    return CursorSubagentBindings(os.path.join(os.path.dirname(_SESSION_DIR), 'cursor-subagents'),
+                                  ttl_seconds=_state_ttl_seconds())
+
+
+def _apply_cursor_subagent_binding(session_key, session_ctx):
+    """Adopt exact native delegation before export; preserve committed traces."""
+    if not session_ctx or session_ctx.get('ide') != 'cursor':
+        return session_ctx
+    with _acquire_lock(os.path.join(_LOCK_DIR, 'cursor-subagents.lock')):
+        bindings = _cursor_subagent_bindings()
+        binding = bindings.read(session_key, time.time_ns())
+        if not binding:
+            return session_ctx
+
+        def bind(latest):
+            if (_execution_owner(latest) != _execution_owner(session_ctx)
+                    or latest.get('session_id') != session_key or latest.get('ide') != 'cursor'):
+                return
+            if latest.get('root_export_file') and not latest.get('cursor_subagent'):
+                return  # An already attempted root keeps its name and ancestry.
+            if not bindings.claim_child(session_key, latest['session_span_id'],
+                                        latest.get('execution_epoch', 0), time.time_ns()):
+                return
+            latest['cursor_subagent'] = binding
+            same_parent = (latest.get('trace_id') == binding['parent_trace_id']
+                           and latest.get('upstream_parent_span_id') == binding['parent_span_id'])
+            if same_parent:
+                latest['cursor_subagent_link_only'] = False
+            elif latest.get('identity_committed') or latest.get('context_origin') == 'upstream':
+                latest['cursor_subagent_link_only'] = True
+            else:
+                latest['trace_id'] = binding['parent_trace_id']
+                latest['upstream_parent_span_id'] = binding['parent_span_id']
+                latest['context_origin'] = 'native_subagent_result'
+                if latest.get('root_agent_id_source') != 'provider':
+                    latest['root_agent_id'] = session_key
+                    latest['root_agent_id_source'] = 'provider'
+                latest['cursor_subagent_link_only'] = False
+
+        current, _ = _update_session_context(session_key, bind)
+    return current if current and _execution_owner(current) == _execution_owner(session_ctx) else session_ctx
+
+
+def _register_cursor_subagent_result(session_ctx, data, span_id, trace_id):
+    """Persist the native child relationship independently of its parent's ACK."""
+    if (not session_ctx or session_ctx.get('ide') != 'cursor' or data.get('tool_name') != 'Subagent'
+            or not isinstance(data.get('_hook_cursor_child_result'), dict)):
+        return
+    owner = session_ctx.get('session_id')
+    invocation_id = data.get('tool_use_id')
+    latest = _load_session_context(owner) if owner else None
+    if (not latest or latest.get('ide') != 'cursor' or latest.get('session_id') != owner
+            or _execution_owner(latest) != _execution_owner(session_ctx) or latest.get('trace_id') != trace_id):
+        return
+    invocations = [item for item in latest.get('tool_invocations', [])
+                   if item.get('provider') == 'cursor' and item.get('tool_name') == 'Subagent'
+                   and item.get('tool_use_id') == invocation_id
+                   and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))]
+    if len(invocations) != 1:
+        return
+    result = invocations[0].get('cursor_child_result')
+    if not isinstance(result, dict) or result.get('session_id') != data['_hook_cursor_child_result'].get('session_id'):
+        return
+    record = {'child_session_id': result['session_id'], 'parent_session_id': owner,
+              'parent_session_span_id': latest['session_span_id'],
+              'parent_execution_epoch': latest.get('execution_epoch', 0),
+              'parent_trace_id': trace_id, 'parent_span_id': span_id,
+              'observed_at_ns': result['observed_at_ns'],
+              'completed_at_ns': result['completed_at_ns']
+              if result.get('status') == 'success' and result.get('background') is False else None,
+              'background': result['background'], 'status': result['status']}
+    with _acquire_lock(os.path.join(_LOCK_DIR, 'cursor-subagents.lock')):
+        registered = _cursor_subagent_bindings().register(record, time.time_ns())
+    if registered:
+        _apply_cursor_subagent_binding(result['session_id'], _load_session_context(result['session_id']))
+
+
+def _finalize_cursor_subagents(tracer, session_key, session_ctx, *, flush):
+    """Close only children whose exact native launch result proves completion."""
+    if (session_ctx or {}).get('ide') != 'cursor':
+        return True
+    for invocation in session_ctx.get('tool_invocations', []):
+        result = invocation.get('cursor_child_result')
+        if not isinstance(result, dict) or invocation.get('cursor_child_delivered'):
+            continue
+        child_key = result.get('session_id')
+        with _acquire_lock(os.path.join(_LOCK_DIR, 'cursor-subagents.lock')):
+            binding = _cursor_subagent_bindings().read(child_key, time.time_ns())
+        if (not binding or binding['parent_session_id'] != session_key
+                or binding['parent_session_span_id'] != session_ctx.get('session_span_id')
+                or binding['parent_execution_epoch'] != session_ctx.get('execution_epoch', 0)):
+            continue
+        completed = binding.get('completed_at_ns')
+        if completed is None or binding.get('background'):
+            continue
+        child = _apply_cursor_subagent_binding(child_key, _load_session_context(child_key))
+        if (not child or child.get('ide') != 'cursor' or child.get('session_id') != child_key
+                or not isinstance(child.get('cursor_subagent'), dict)
+                or child['cursor_subagent'].get('child_session_id') != child_key
+                or child['cursor_subagent'].get('parent_session_span_id') != session_ctx.get('session_span_id')):
+            continue
+        if child.get('last_event_time_ns', child.get('start_time_ns', 0)) > completed:
+            continue  # Later native work requires its own terminal or idle maintenance.
+
+        def close(latest):
+            if _execution_owner(latest) == _execution_owner(child):
+                latest.setdefault('end_time_ns', completed)
+                latest.setdefault('end_reason', 'native_tool_result')
+
+        current, _ = _update_session_context(child_key, close)
+        if current and _execution_owner(current) == _execution_owner(child):
+            if not _finalize_session(tracer, child_key, current, 'cursor', flush=flush):
+                return False
+
+            def delivered(latest):
+                if _execution_owner(latest) == _execution_owner(session_ctx):
+                    for item in latest.get('tool_invocations', []):
+                        if (item.get('provider') == 'cursor' and item.get('tool_use_id') == invocation.get('tool_use_id')
+                                and item.get('agent_id') == invocation.get('agent_id')
+                                and item.get('generation_key') == invocation.get('generation_key')
+                                and (item.get('cursor_child_result') or {}).get('session_id') == child_key):
+                            item['cursor_child_delivered'] = True
+
+            _update_session_context(session_key, delivered)
+    return True
 
 
 def _clear_session_context(session_key: Optional[str]) -> None:
@@ -2274,6 +2431,8 @@ def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation
         if record['end'] < record['start']:
             span.set_attribute('o11y.timing.end_before_start', True)
         span.end(end_time=record['end'])
+        if role == 'tool':
+            _register_cursor_subagent_result(current, record['data'], record['span_id'], record['trace_id'])
     success = _force_flush_provider(authoritative_signal='traces')
     if success:
         exported = {record['span_id'] for record in records}
@@ -2313,6 +2472,7 @@ def _complete_generation_state(session_key: str, gen_key: str, memory: Optional[
             session_ctx["tool_invocations"] = [
                 item for item in invocations if item.get("generation_key") != gen_key or item.get("state") == "open"
                 or item.get("spawned_agent_id") and not item.get("invoked_agent_id")
+                or item.get('cursor_child_result') and not item.get('cursor_child_delivered')
             ]
         agents = session_ctx.get("agent_invocations")
         if isinstance(agents, list):
@@ -2801,6 +2961,8 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                 )
             span.set_attribute('o11y.span.role', role)
             span.end(end_time=next_ts)
+            if role == 'tool':
+                _register_cursor_subagent_result(session_ctx, scope_data, entry['span_id'], identity['trace_id'])
 
         terminal = next((entry for entry in reversed(batch) if entry.get('event') in {'Stop', 'StopFailure', 'Interrupt'}
                          and not (entry.get('data') or {}).get('_hook_generation_pending')
@@ -2864,6 +3026,8 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
         key=lambda e: e.get("timestamp_ns") or 0,
     )
     first_event_data = session_batch[0].get("data") if session_batch else {}
+    child = session_ctx.get('cursor_subagent') if ide == 'cursor' else None
+    role = 'subagent' if child else 'session'
 
     parent_ctx = _session_trace_context(session_ctx)
 
@@ -2875,8 +3039,14 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
                   if session_ctx.get('upstream_parent_span_id') else None)
     with export_identity(session_ctx['trace_id'], session_ctx.get('session_span_id') or new_span_id()):
         session_span = tracer.start_span(
-            "o11y.client.session", kind=span_kind,
+            'invoke_agent' if child else "o11y.client.session", kind=span_kind,
             context=parent_ctx, start_time=start_ns,
+            attributes=_initial_span_attributes(role, '', first_event_data, session_ctx=session_ctx) if child else None,
+            links=([Link(SpanContext(trace_id=int(child['parent_trace_id'], 16),
+                                     span_id=int(child['parent_span_id'], 16), is_remote=False,
+                                     trace_flags=TraceFlags(1), trace_state=TraceState()),
+                         attributes={'o11y.client.link.type': 'delegation'})]
+                   if child and session_ctx.get('cursor_subagent_link_only') else []),
         )
     with _span_context(session_span):
         for entry in session_batch:
@@ -2892,9 +3062,14 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
             with _span_context(hook_span):
                 _populate_span(hook_span, event, data, ide, session_ctx=session_ctx)
             hook_span.end(end_time=timestamp)
-        session_span.set_attribute("o11y.span.role", "session")
+        session_span.set_attribute("o11y.span.role", role)
         session_span.set_attribute("o11y.client.session_id", session_key)
         _set_if_present(session_span, "o11y.client.agent_id", session_ctx.get("root_agent_id"))
+        if child:
+            if session_ctx.get('root_agent_id_source') != 'provider':
+                session_span.set_attribute('o11y.client.agent_id', child['child_session_id'])
+            session_span.set_attribute('o11y.client.parent_session_id', child['parent_session_id'])
+            session_span.set_attribute('o11y.client.parent_agent_id_source', 'native_tool_result')
         session_span.set_attribute("gen_ai.conversation.id", session_ctx.get("conversation_id") or session_ctx.get("session_id") or session_key)
         _set_if_present(
             session_span,
@@ -2905,10 +3080,11 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
         session_span.set_attribute("o11y.client.generation_count", session_ctx.get("generation_count", 0))
         session_span.set_attribute("o11y.client.session.duration_ms", (end_ns - start_ns) // 1_000_000)
         reason = session_ctx.get('end_reason')
-        basis = 'maintenance_timeout' if reason == 'timeout' else 'matching_callback' if reason == 'session_end' else 'observation'
+        basis = ('maintenance_timeout' if reason == 'timeout' else 'matching_callback' if reason == 'session_end'
+                 else 'native_tool_result' if reason == 'native_tool_result' else 'observation')
         session_span.set_attribute('o11y.timing.basis', basis)
         session_span.set_attribute('o11y.timing.inferred', reason != 'session_end')
-        if reason == 'timeout':
+        if reason in {'timeout', 'native_tool_result'}:
             session_span.set_attribute('o11y.timing.missing_end', True)
         _apply_enrichment_attributes(session_span, first_event_data, session_ctx=session_ctx)
         _apply_memory_summary_attrs(session_span, "o11y.client.memory", session_ctx.get("memory", {}))
@@ -2922,7 +3098,7 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
 
 
 def _drain_closed_session_observations(tracer, ide):
-    """Retry late callbacks under the accepted root, without exporting it again."""
+    """Retry persisted callbacks with their original parent or standalone identity."""
     directory = os.path.join(os.path.dirname(_SESSION_DIR), 'closed-events')
     if not os.path.isdir(directory):
         return
@@ -2942,15 +3118,23 @@ def _drain_closed_session_observations(tracer, ide):
                 if record['ide'] != ide:
                     continue
                 context, data = record.get('context'), record.get('data')
+                standalone = record.get('kind') == 'standalone'
                 if (not isinstance(context, dict) or not isinstance(data, dict)
-                        or not isinstance(record.get('session_id'), str)
+                        or record.get('kind') not in (None, 'standalone')
                         or not ProviderEventAdapter._native_trace_id(context.get('trace_id'))
-                        or not ProviderEventAdapter._native_span_id(context.get('session_span_id'))
                         or not ProviderEventAdapter._native_span_id(record.get('span_id'))
                         or not isinstance(record.get('event'), str) or not record['event']
                         or type(record.get('timestamp_ns')) is not int or record['timestamp_ns'] <= 0
                         or type(record.get('attempts', 0)) is not int or record.get('attempts', 0) < 0):
                     raise ValueError('invalid callback record')
+                if standalone:
+                    if (record.get('session_id') is not None or context.get('session_span_id') is not None
+                            or (context.get('upstream_parent_span_id') is not None
+                                and not ProviderEventAdapter._native_span_id(context['upstream_parent_span_id']))):
+                        raise ValueError('invalid standalone callback record')
+                elif (not isinstance(record.get('session_id'), str)
+                      or not ProviderEventAdapter._native_span_id(context.get('session_span_id'))):
+                    raise ValueError('invalid session callback record')
             except (ValueError, TypeError, RecursionError):
                 os.replace(path, path + '.invalid')
                 _LOGGER.error('Invalid late callback record retained separately')
@@ -2959,18 +3143,36 @@ def _drain_closed_session_observations(tracer, ide):
                 break
             matched += 1
             if _local_spans_enabled():
-                _enable_file_exporter(_local_span_path(record['session_id']),
-                                      expected_session_key=record['session_id'])
-            with export_identity(context['trace_id'], record['span_id']):
-                span = tracer.start_span('o11y.client.hook.' + record['event'],
-                                         context=_session_trace_context(context),
-                                         start_time=record['timestamp_ns'], kind=SpanKind.INTERNAL,
-                                         attributes=_initial_span_attributes('callback', record['event'], data, session_ctx=context),
-                                         links=_event_span_links(data, context))
-            with _span_context(span):
-                _populate_span(span, record['event'], data, record['ide'], session_ctx=context)
-            span.end(end_time=record['timestamp_ns'])
-            if _force_flush_provider(authoritative_signal='traces'):
+                _enable_file_exporter(_local_span_path(record.get('session_id')),
+                                      expected_session_key=record.get('session_id'), standalone_only=standalone)
+            if standalone:
+                from opentelemetry.context import Context
+                parent = (_make_trace_context(context['trace_id'], context['upstream_parent_span_id'],
+                                              context.get('trace_flags', '01'), context.get('tracestate'))
+                          if context.get('upstream_parent_span_id') else Context())
+            else:
+                parent = _session_trace_context(context)
+            with contextlib.ExitStack() as identities:
+                if standalone:
+                    token = _STANDALONE_FILE_IDENTITY.set((
+                        _local_span_path(None), int(context['trace_id'], 16), int(record['span_id'], 16),
+                    ))
+                    identities.callback(_STANDALONE_FILE_IDENTITY.reset, token)
+                with export_identity(context['trace_id'], record['span_id']):
+                    span = tracer.start_span('o11y.client.hook.' + record['event'],
+                                             context=parent,
+                                             start_time=record['timestamp_ns'], kind=SpanKind.INTERNAL,
+                                             attributes=_initial_span_attributes('callback', record['event'], data,
+                                                                                 session_ctx=None if standalone else context),
+                                             links=_event_span_links(data, None if standalone else context))
+                with _span_context(span):
+                    _populate_span(span, record['event'], data, record['ide'], session_ctx=None if standalone else context)
+                if standalone:
+                    span.set_attribute('o11y.timing.basis', 'observation')
+                    span.set_attribute('o11y.timing.inferred', True)
+                span.end(end_time=record['timestamp_ns'])
+                success = _force_flush_provider(authoritative_signal='traces')
+            if success:
                 os.remove(path)
             else:
                 record['attempts'] = record.get('attempts', 0) + 1
@@ -3152,6 +3354,8 @@ def _finalize_session(
         session_ctx = _load_session_context(session_key) or session_ctx
         if _execution_signature(session_ctx) != expected_execution:
             return False
+        if not _finalize_cursor_subagents(tracer, session_key, session_ctx, flush=flush):
+            return False
         if any(session_ctx.get(key) for key in ('stream_scopes', 'stream_outbox', 'stream_generations')):
             # Maintenance closes missing scope callbacks, without fabricating a
             # callback log or changing the original observed timestamps.
@@ -3262,6 +3466,8 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
         data['_hook_generation_pending'] = True
     if observed.to_lifecycle_data().get('_hook_spawned_agent_id'):
         data['_hook_spawned_agent_id'] = observed.to_lifecycle_data()['_hook_spawned_agent_id']
+    if observed.to_lifecycle_data().get('_hook_cursor_child_result'):
+        data['_hook_cursor_child_result'] = observed.to_lifecycle_data()['_hook_cursor_child_result']
     if canonical_event.event_id_source != "provider":
         # Content equality is not callback identity. Generate once at observation,
         # then persist it with the record for replay.
@@ -3323,6 +3529,8 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
         session_ctx = _resume_session_context(sk, data, ide, event_name, expected_context=session_ctx)
     if sk and session_ctx is None and event_name not in _SESSION_START_EVENTS:
         session_ctx = _create_session_context(sk, data, ide)
+    if sk and ide == 'cursor' and not closed_observation:
+        session_ctx = _apply_cursor_subagent_binding(sk, session_ctx)
     observation_owner = dict(session_ctx) if session_ctx else None
     if sk and event_name in _SESSION_START_EVENTS and not closed_observation:
         session_ctx, start_observation = _observe_session_start(sk, data, ide, expected_context=observation_owner)
@@ -3334,6 +3542,8 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
             if observation_owner and _execution_owner(latest) != _execution_owner(observation_owner):
                 return
             latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+            if ide == 'cursor':
+                latest['last_event_time_ns'] = max(latest.get('last_event_time_ns', 0), data['_hook_event_time_ns'])
             enrichment.prune_model_observations(latest, observed_time_ns, _state_ttl_seconds())
             if agent_engine and agent_engine != ide:
                 latest["agent_engine"] = agent_engine
@@ -3360,9 +3570,17 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
             event_name, raw_event, ide, sys.executable,
         )
 
+    if sk is None:
+        try:
+            _queue_standalone_observation(ide, event_name, data)
+        except OSError as exc:
+            _LOGGER.warning('Callback persistence failed (%s)', type(exc).__name__)
+            _emit_stdout_response(event_name, ide, data)
+            return 0
+
     # Fast path for buffered batch events (no span emission yet):
     # avoid loading OpenTelemetry SDK for events that only append to batch files.
-    if _batch_enabled() and not closed_observation:
+    if _batch_enabled() and not closed_observation and sk:
         if event_name in _SESSION_START_EVENTS:
             _emit_stdout_response(event_name, ide, data)
             return 0
@@ -3406,10 +3624,14 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
         _enable_file_exporter(
             _local_span_path(sk),
             expected_session_key=sk,
+            standalone_only=sk is None,
         )
 
     try:
         _drain_closed_session_observations(tracer, ide)
+        if sk is None:
+            _emit_stdout_response(event_name, ide, data)
+            return 0
         if closed_observation:
             _emit_stdout_response(event_name, ide, data)
             return 0
@@ -3448,23 +3670,10 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
                 _emit_stdout_response(event_name, ide, data)
                 return 0
 
-            # Sessionless runners cannot use the persisted batch lifecycle.
-            parent_ctx = _event_parent_trace_context(data, session_ctx)
-            with tracer.start_as_current_span(
-                f"o11y.client.hook.{event_name}", kind=SpanKind.INTERNAL,
-                context=parent_ctx,
-                attributes=_initial_span_attributes('callback', event_name, data, session_ctx=session_ctx),
-                links=_event_span_links(data, session_ctx),
-            ) as span:
-                _populate_span(span, event_name, data, ide, session_ctx=session_ctx)
-                _remember_agent_span_context(sk, session_ctx, event_name, data, span)
-
             _emit_stdout_response(event_name, ide, data)
             return 0
 
         # ── Streaming mode: emit spans immediately ──
-        parent_ctx = _event_parent_trace_context(data, session_ctx)
-
         # Create session context on SessionStart even in streaming mode
         if event_name in _SESSION_START_EVENTS and sk:
             # The observed callback is durably journaled even when a prompt
@@ -3512,15 +3721,6 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
                                          streaming_decision.generation_key if streaming_decision else None):
                 _emit_stdout_response(event_name, ide, data)
                 return 0
-        else:
-            with tracer.start_as_current_span(
-                f"o11y.client.hook.{event_name}", kind=SpanKind.INTERNAL,
-                context=parent_ctx, links=_event_span_links(data, session_ctx),
-                attributes=_initial_span_attributes('callback', event_name, data, session_ctx=session_ctx),
-            ) as span:
-                span.set_attribute('o11y.timing.basis', 'hook_execution')
-                _populate_span(span, event_name, data, ide, session_ctx=session_ctx)
-
         if (
             generation_terminal
             and sk

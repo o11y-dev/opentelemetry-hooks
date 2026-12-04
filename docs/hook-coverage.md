@@ -48,6 +48,13 @@ mappings remain separate from this native contract.
 
 ## Cursor native export and hooks
 
+Typed `Subagent` tool results can link an exact native child session ID to its
+launching tool. A successful foreground result can close the reconstructed
+child invocation with inferred boundaries. Background launch acknowledgments
+establish ownership; completion requires a terminal observation or idle
+maintenance. Already committed child traces keep their identities and use
+delegation links when the relationship arrives later.
+
 [Cursor Enterprise export](https://cursor.com/docs/enterprise/opentelemetry-export)
 provides metrics and logs alongside our hook traces. It is configured separately;
 this package does not ingest it or enable its content-export settings.

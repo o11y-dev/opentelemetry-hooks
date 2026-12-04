@@ -1,4 +1,7 @@
 """Cursor hook parsing; independent of the telemetry runtime."""
+import json
+import math
+
 from .events import _CANONICAL_EVENT
 from .base import BaseParser
 
@@ -12,6 +15,7 @@ class CursorEventAdapter(BaseParser):
     }
 
     def _normalize_provider_fields(self, event_name: str, data: dict) -> None:
+        data.pop('_hook_cursor_child_result', None)
         if data.get("subagent_id") and not data.get("agent_id"):
             data["agent_id"] = data["subagent_id"]
         super()._normalize_provider_fields(event_name, data)
@@ -27,3 +31,23 @@ class CursorEventAdapter(BaseParser):
             # Cursor's resolved identity is stronger than the selection or
             # client-specific variant; the native fields remain available.
             data["request_model"] = model_id
+        if (event_name == 'PostToolUse' and data.get('tool_name') == 'Subagent'
+                and isinstance(data.get('tool_output'), str)):
+            try:
+                result = json.loads(data['tool_output'])
+            except (ValueError, TypeError, RecursionError):
+                return
+            if (not isinstance(result, dict) or not isinstance(result.get('agentId'), str)
+                    or not result['agentId'] or type(result.get('isBackground')) is not bool
+                    or not isinstance(result.get('status'), str)
+                    or result['status'] not in {'success', 'error', 'cancelled'}):
+                return
+            child = self.capture_policy.redact({'agent_id': result['agentId']}).get('agent_id')
+            if not child:
+                return
+            facts = {'session_id': child, 'background': result['isBackground'], 'status': result['status']}
+            duration = result.get('durationMs')
+            if (type(duration) is int and duration >= 0
+                    or type(duration) is float and math.isfinite(duration) and duration >= 0):
+                facts['duration_ms'] = duration
+            data['_hook_cursor_child_result'] = facts

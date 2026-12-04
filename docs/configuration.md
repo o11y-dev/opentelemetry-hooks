@@ -319,6 +319,9 @@ setting, the log-body limit, effective masking, user-identity capture or log
 enablement changes the policy fingerprint and isolates queues. The telemetry
 schema version is part of the fingerprint, so schema 3 isolates earlier records.
 Quarantined files require operator review and are not removed by stale cleanup.
+Callbacks without resolved session ownership also retain their export identities
+and original times in the active policy's queue. Doctor includes pending callback
+records in `state.callbacks` and pending-age reporting.
 
 `capture.mask` (default `false`) redacts recognized credentials before preview
 truncation, source attribute extraction, buffering and log export. Patterns cover
