@@ -2794,13 +2794,16 @@ def main() -> int:
         data['_hook_event_time_ns'] = event_ns
     else:
         data['_hook_event_time_ns'] = observed_time_ns
-    data['_payload_facts'] = {**data.get('_payload_facts', {}), **observed.to_lifecycle_data().get('_payload_facts', {})}
+    selected_facts = data.get('_payload_facts', {})
+    data['_payload_facts'] = {**selected_facts, **observed.to_lifecycle_data().get('_payload_facts', {})}
     if _CAPTURE_POLICY.content_enabled and (_CAPTURE_POLICY.exclude or _CAPTURE_POLICY.mode == 'selected_content'):
         # Compare selection before masking; redaction is a permitted transform,
         # whereas an excluded argument/result must not claim to be complete.
-        selected = replace(_CAPTURE_POLICY, mask=False).filter(input_data)
-        selected = adapter.parse(raw_event, {key: value for key, value in selected.items() if not key.startswith('_')},
-                                 session_ctx=initial_session_ctx).to_lifecycle_data().get('_payload_facts', {})
+        selected = selected_facts
+        if _CAPTURE_POLICY.mask and not input_unchanged:
+            selected = replace(_CAPTURE_POLICY, mask=False).filter(input_data)
+            selected = adapter.parse(raw_event, {key: value for key, value in selected.items() if not key.startswith('_')},
+                                     session_ctx=initial_session_ctx).to_lifecycle_data().get('_payload_facts', {})
         omitted = [label for label, facts in data['_payload_facts'].items()
                    if facts.get('fingerprint.sha256') != selected.get(label, {}).get('fingerprint.sha256')]
         if omitted:
