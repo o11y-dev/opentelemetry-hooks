@@ -624,7 +624,8 @@ class TestProcessDiscoveryExamples:
 
         plugin_text = _opencode_plugin_text(str(tmp_path), global_install=True, config_dir=config_dir)
         assert "IDE_OTEL_IDE_NAME" not in plugin_text
-        assert "await $`otel-hook`" in plugin_text
+        with open(PLUGIN_SRC, encoding="utf-8") as source:
+            assert plugin_text == source.read()
 
     def test_copilot_example_uses_plain_hook_command(self):
         with open(COPILOT_EXAMPLE) as f:
