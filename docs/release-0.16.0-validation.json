@@ -250,9 +250,637 @@
   },
   "limits": [
     "Synthetic CLI inputs and loopback receivers are not authenticated live vendor sessions.",
-    "Callback maxima are diagnostic samples, not p95 or a latency SLA.",
-    "One unmasked Copilot/gRPC callback took 4.089 seconds; verify live terminal latency before distribution.",
-    "Final-head Windows/macOS CI and the documented live canary remain release gates.",
-    "Published 0.16.0 install and rollback verification require published artifacts."
-  ]
+    "Callback measurements are diagnostic samples, not a whole-callback p95 or latency SLA.",
+    "The prior 4.089-second Copilot/gRPC outlier was not reproduced in 208 follow-up callbacks; its cause is not established.",
+    "Both six-job CI runs passed at 8d5a3b6; subsequent PR commits require their own required checks.",
+    "The intended Reflect environment and its vault-backed key are not verified: the selected machine reports no bindings and OPENAI_API_KEY is absent.",
+    "Accessible model queries, first successful live inference, and native Claude/Cursor canaries remain blocked.",
+    "Native nested/async completion after root completion, long generations, capture controls and receiver failure/rejection checks remain live canary gates.",
+    "Published 0.16.0 installation, artifact verification, upgrade and rollback require merge/release and published artifacts."
+  ],
+  "followup_validation": {
+    "date": "2026-12-04",
+    "source_commit": "8d5a3b6834becd56ef8f26f3369819647fc0e554",
+    "candidate_wheel_sha256": "9285a2b3147f0a5da231a9599dabd02fb228e5beb869b2462ee877608b1975e9",
+    "environment_preflight": {
+      "intended_reflect_environment_verified": false,
+      "secret_bindings_reported": 0,
+      "openai_api_key_present": false,
+      "openai_api_host_in_enforced_allowlist": false,
+      "model_query_attempted": false,
+      "inference_attempted": false,
+      "native_live_canary_passed": false,
+      "credential_values_printed_or_persisted": false,
+      "internal_codex_credentials_used": false
+    },
+    "remote": {
+      "verified_at_utc": "2026-12-04 08:14:48 UTC",
+      "head_sha": "8d5a3b6834becd56ef8f26f3369819647fc0e554",
+      "state": "open",
+      "merged": false,
+      "mergeable_state": "clean",
+      "ci": [
+        {
+          "id": 47248637697,
+          "event": "pull_request",
+          "head_sha": "8d5a3b6834becd56ef8f26f3369819647fc0e554",
+          "conclusion": "success",
+          "jobs_passed": [
+            "plugin-test",
+            "test (3.12)",
+            "lint",
+            "windows",
+            "macos-managed",
+            "build"
+          ]
+        },
+        {
+          "id": 47248629038,
+          "event": "push",
+          "head_sha": "8d5a3b6834becd56ef8f26f3369819647fc0e554",
+          "conclusion": "success",
+          "jobs_passed": [
+            "lint",
+            "windows",
+            "plugin-test",
+            "macos-managed",
+            "test (3.12)",
+            "build"
+          ]
+        }
+      ],
+      "latest_published_release": "v0.15.0"
+    },
+    "isolated_candidate": {
+      "version": "0.16.0",
+      "wheel": "passed",
+      "sdist": "passed",
+      "twine": "passed",
+      "ruff": "passed",
+      "focused_tests": {
+        "passed": 122,
+        "seconds": 15.04,
+        "files": [
+          "test_contracts.py",
+          "test_release_capture.py",
+          "test_release_review.py",
+          "test_timing_index.py",
+          "test_release_workflow.py",
+          "test_update_readme_release_refs.py"
+        ]
+      },
+      "full_suite_rerun": false
+    },
+    "claude_setup": {
+      "version": "2.1.336 (Claude Code)",
+      "setup_exit": 0,
+      "project_hook_count": 31,
+      "auth_status_exit": 1,
+      "authenticated": false,
+      "live_canary": "blocked_managed_openai_key_absent",
+      "inference_attempted": false,
+      "global_settings_modified": false
+    },
+    "litellm": {
+      "version": "1.112.1",
+      "isolated_install": "passed",
+      "live_inference": "blocked_managed_key_absent",
+      "model_access": "not_queried",
+      "proxy_model_configuration": "pending_verified_model_access"
+    },
+    "copilot_grpc_repeat": {
+      "kind": "synthetic-installed-candidate-copilot-grpc-repeat",
+      "source_commit": "8d5a3b6834becd56ef8f26f3369819647fc0e554",
+      "seconds": {
+        "min": 0.24601169999999684,
+        "median": 0.321301175500011,
+        "p95_diagnostic": 0.5545212560000152,
+        "max": 1.193955915999993
+      },
+      "callback_count": 208,
+      "stderr_nonempty_count": 0,
+      "pending_files": [],
+      "quarantines": [],
+      "receiver_rejected_records": 0,
+      "receiver_policy": "loopback test receiver returns full success for every parsed record; no production backend compatibility asserted",
+      "inspection": {
+        "stdout_values": [
+          "{\"continue\": true, \"local_spans\": true}\n"
+        ],
+        "span_count": 234,
+        "log_count": 208,
+        "unique_span_identities": 234,
+        "unknown_parent_count": 0,
+        "unknown_log_context_count": 0,
+        "negative_span_duration_count": 0,
+        "span_roles": {
+          "callback": 130,
+          "tool": 78,
+          "generation": 13,
+          "session": 13
+        }
+      },
+      "runtime_versions": {
+        "opentelemetry-hooks": "0.16.0",
+        "opentelemetry-sdk": "1.45.3",
+        "opentelemetry-exporter-otlp-proto-grpc": "1.45.3",
+        "grpcio": "1.86.0"
+      }
+    },
+    "copilot_grpc_sessions": {
+      "unmasked": 10,
+      "masked": 3,
+      "all_exit_codes_zero": true,
+      "outlier_4_089_seconds_reproduced": false,
+      "prior_outlier_cause": "not_established",
+      "native_live": false
+    },
+    "adapter_status": {
+      "all_eight_source_contract_fixtures": "passed",
+      "successful_native_live_inferences": 0,
+      "scope": "Installation/version/help and contract fixtures only; no vendor login or inference attempted.",
+      "providers": [
+        {
+          "adapter": "claude",
+          "cli_version": "2.1.336",
+          "version_help": "passed",
+          "native_live_inference": false,
+          "remaining_gate": "Managed OpenAI credential absent; model access and LiteLLM protocol compatibility unverified."
+        },
+        {
+          "adapter": "codex",
+          "cli_version": "0.174.0",
+          "version_help": "passed",
+          "native_live_inference": false,
+          "remaining_gate": "Managed-key live provider/protocol and hook-delivery canary."
+        },
+        {
+          "adapter": "cursor",
+          "native_installed": false,
+          "native_live_inference": false,
+          "remaining_gate": "Official installer endpoint https://cursor.com/install denied CONNECT 403.; Cursor account/subscription authentication not established; OpenAI key alone is not native authentication proof."
+        },
+        {
+          "adapter": "gemini",
+          "cli_version": "0.72.0",
+          "version_help": "passed",
+          "native_live_inference": false,
+          "remaining_gate": "Managed-key live provider/protocol and hook-delivery canary."
+        },
+        {
+          "adapter": "copilot",
+          "cli_version": "1.0.120",
+          "version_help": "passed",
+          "native_live_inference": false,
+          "remaining_gate": "Managed-key live provider/protocol and hook-delivery canary."
+        },
+        {
+          "adapter": "opencode",
+          "cli_version": "1.19.6",
+          "version_help": "passed",
+          "native_live_inference": false,
+          "remaining_gate": "Managed-key live provider/protocol and hook-delivery canary."
+        },
+        {
+          "adapter": "windsurf",
+          "native_installed": false,
+          "native_live_inference": false,
+          "remaining_gate": "No Windsurf/Devin binary.; Current Devin docs redirected from historic Cascade hooks reference to .devin/hooks.v1.json; target native version must be established before claiming compatibility.; https://cli.devin.ai/install.sh denied CONNECT 403."
+        },
+        {
+          "adapter": "antigravity",
+          "native_installed": false,
+          "native_live_inference": false,
+          "remaining_gate": "No Antigravity/agy binary.; Repository supports historic manual Before*/After* compatible-runner adapter, not a verified native registration contract.; Current native hooks documented at https://antigravity.google/docs/hooks/ differ; no speculative adapter changes made.; https://antigravity.google/cli/install.sh denied CONNECT 403."
+        }
+      ],
+      "preservation": "Project registrations and supported per-CLI config directories; no global hook or Reflect reconfiguration."
+    },
+    "copilot_grpc_failure_diagnostic": {
+      "kind": "synthetic-installed-copilot-grpc-failure-diagnostic",
+      "source_commit": "8d5a3b6834becd56ef8f26f3369819647fc0e554",
+      "configuration": {
+        "export_timeout_seconds": 0.1,
+        "max_export_attempts": 2,
+        "capture": {
+          "mode": "full",
+          "mask": true
+        },
+        "logs": true,
+        "batch_on_stop": true,
+        "disable_batch_processor": true
+      },
+      "collector_rejected_records": {
+        "traces": 8,
+        "logs": 6
+      },
+      "recovery_generation_identity_preserved": true,
+      "observed_partial_success_behavior": "SDK returns SUCCESS for gRPC response with rejected_spans/rejected_log_records; hook acknowledges batch and records success. Backend acceptance requires collector-side inspection as documented.",
+      "runtime_versions": {
+        "opentelemetry-hooks": "0.16.0",
+        "opentelemetry-sdk": "1.45.3",
+        "opentelemetry-exporter-otlp-proto-grpc": "1.45.3",
+        "grpcio": "1.86.0"
+      },
+      "callback_count": 19,
+      "max_callback_seconds": 0.48896054599998706,
+      "all_callback_exit_codes_zero": true,
+      "stderr_nonempty_count": 0,
+      "fake_credentials_absent_from_persisted_state": true,
+      "quarantine": {
+        "attempts": 2,
+        "reason": "export_attempts_exhausted",
+        "masked_events_ids_and_timestamps_retained": true
+      }
+    }
+  },
+  "streaming_identity_fix": {
+    "source_commit": "1de135d1371694c55883d3a15fbc84c3537c303d",
+    "candidate_wheel_sha256": "5d251b7c77a4f68f9fc66e280bb2f08d31dec143585faf71d7ba05e7c8271805",
+    "candidate_sdist_sha256": "c815d1caf8c8d4af0cce974bc4c0fcb8277ee7e5a0b8e2399cba2e9989c83595",
+    "problem": "Internal streaming generation key was treated as native Cursor payload evidence, misattributing Claude/Gemini generation spans.",
+    "fix": "Keep scope key separate from provider data and retain original native identity precedence/provenance.",
+    "new_sdk_regressions": 9,
+    "baseline_failures_reproduced": 4,
+    "schema_version": 3,
+    "sdk_startup_and_dependency_validation": "unchanged",
+    "prior_unpublished_candidate_state": "Preserved unchanged; existing pending records may retain old attribution on replay. Published 0.15.0 has no streaming planner state.",
+    "ruff": "passed",
+    "wheel": "passed",
+    "sdist": "passed",
+    "twine": "passed",
+    "installed_http_replays": [
+      {
+        "coverage": "fixture replay; no native agent invocation or inference",
+        "source_commit": "1de135d1371694c55883d3a15fbc84c3537c303d",
+        "candidate_wheel_sha256": "5d251b7c77a4f68f9fc66e280bb2f08d31dec143585faf71d7ba05e7c8271805",
+        "aggregate": {
+          "span_count": 10,
+          "log_count": 8,
+          "max_callback_seconds": 0.616,
+          "all_exit_zero": true,
+          "all_stderr_empty": true
+        },
+        "cases": [
+          {
+            "provider": "antigravity",
+            "span_count": 1,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "claude",
+            "span_count": 2,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "codex",
+            "span_count": 1,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "copilot",
+            "span_count": 1,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "cursor",
+            "span_count": 1,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "gemini",
+            "span_count": 2,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "opencode",
+            "span_count": 1,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "windsurf",
+            "span_count": 1,
+            "log_count": 1,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          }
+        ]
+      },
+      {
+        "coverage": "fixture replay; no native agent invocation or inference",
+        "source_commit": "1de135d1371694c55883d3a15fbc84c3537c303d",
+        "candidate_wheel_sha256": "5d251b7c77a4f68f9fc66e280bb2f08d31dec143585faf71d7ba05e7c8271805",
+        "aggregate": {
+          "span_count": 8,
+          "log_count": 6,
+          "max_callback_seconds": 0.491,
+          "all_exit_zero": true,
+          "all_stderr_empty": true
+        },
+        "cases": [
+          {
+            "provider": "claude",
+            "span_count": 4,
+            "log_count": 3,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          },
+          {
+            "provider": "gemini",
+            "span_count": 4,
+            "log_count": 3,
+            "all_span_identities_verified": true,
+            "authentication_verified": true,
+            "collector_rejected_spans": 0,
+            "collector_rejected_logs": 0
+          }
+        ]
+      }
+    ],
+    "native_live_inference": false,
+    "receiver_upgrade": {
+      "baseline_version": "0.15.0",
+      "candidate_version": "0.16.0",
+      "candidate_wheel_sha256": "5d251b7c77a4f68f9fc66e280bb2f08d31dec143585faf71d7ba05e7c8271805",
+      "baseline_wheel_sha256": "316711ae34d4236ad2d2f28b31b24692042eedcd6adfebc610aac3ecba1e392c",
+      "controller_checkout_sha": "1de135d1371694c55883d3a15fbc84c3537c303d",
+      "config_preserved_on_install": true,
+      "registrations_preserved_on_install": true,
+      "setup_idempotent": true,
+      "unrelated_settings_preserved": true,
+      "cases": [
+        {
+          "case": "baseline-full-http",
+          "spans": 16,
+          "logs": 12,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.402,
+          "trace_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "quoted_password",
+            "assignment",
+            "header"
+          ],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-upgraded-http/protobuf-mask-False",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.477,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-upgraded-http/protobuf-mask-True",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.408,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-full-http/protobuf-mask-True",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.416,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-unmasked-http/protobuf",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.408,
+          "trace_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ],
+          "log_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ]
+        },
+        {
+          "case": "candidate-excluded-http/protobuf-mask-True",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.429,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-copilot-masked-http/protobuf",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.506,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-copilot-unmasked-http/protobuf",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.496,
+          "trace_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ],
+          "log_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ]
+        },
+        {
+          "case": "candidate-upgraded-grpc-mask-False",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.45,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-upgraded-grpc-mask-True",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.368,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-full-grpc-mask-True",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.373,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-unmasked-grpc",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.365,
+          "trace_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ],
+          "log_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ]
+        },
+        {
+          "case": "candidate-excluded-grpc-mask-True",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.385,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-copilot-masked-grpc",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.407,
+          "trace_credential_fixture_names": [],
+          "log_credential_fixture_names": []
+        },
+        {
+          "case": "candidate-copilot-unmasked-grpc",
+          "spans": 18,
+          "logs": 16,
+          "authentication_preserved": true,
+          "max_hook_seconds": 0.384,
+          "trace_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ],
+          "log_credential_fixture_names": [
+            "password",
+            "github_token",
+            "aws_key_id",
+            "api_key",
+            "structured_password",
+            "quoted_password",
+            "assignment",
+            "header"
+          ]
+        }
+      ],
+      "case_count": 15
+    },
+    "ci": [
+      {
+        "id": 47297229820,
+        "event": "pull_request",
+        "conclusion": "success",
+        "jobs_passed": 6
+      },
+      {
+        "id": 47297219427,
+        "event": "push",
+        "conclusion": "success",
+        "jobs_passed": 6
+      }
+    ],
+    "linux": {
+      "passed": 821,
+      "skipped": 3,
+      "warnings": 3,
+      "warning_kind": "OpenTelemetry SDK LoggingHandler deprecation",
+      "seconds": 339.8,
+      "python": "3.12.14",
+      "mode": "serial, installed fixed candidate CLI on PATH, real filesystem, clean isolated temporary root",
+      "prior_attempt": "interrupted after temporary project-root marker contamination; not counted as completed validation"
+    }
+  }
 }
