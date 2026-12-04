@@ -983,7 +983,7 @@ def _init_sdk_logger_provider(resource_attrs: dict, disable_batch: bool) -> bool
     # Retain original observation/event times, including sub-microsecond precision.
     class CallbackLoggingHandler(CallbackLogTimeMixin, LoggingHandler):
         def emit(self, record):
-            logger_provider.get_logger(record.name, _hook_distro_attributes().get('telemetry.distro.version')).emit(self._translate(record))
+            logger_provider.get_logger(record.name, version=_hook_distro_attributes().get('telemetry.distro.version')).emit(self._translate(record))
 
     _OTEL_LOG_HANDLER = CallbackLoggingHandler(level=logging.DEBUG, logger_provider=logger_provider)
     _LOGS_INITIALIZED = True

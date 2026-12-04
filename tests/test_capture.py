@@ -251,7 +251,10 @@ from otel_hooks import cli as hook_cli
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.sdk.trace.export import SpanExportResult
-from opentelemetry.sdk._logs.export import LogExportResult
+try:
+    from opentelemetry.sdk.logs.export import LogRecordExportResult as LogExportResult
+except ImportError:
+    from opentelemetry.sdk._logs.export import LogExportResult
 def traces(self, spans):
     return SpanExportResult.SUCCESS
 def logs(self, records):

@@ -807,6 +807,56 @@ def test_missing_optional_log_bridge_is_reported_without_disabling_spans(runtime
     assert exporter.get_finished_spans()[-1].name == 'still-recording'
 
 
+def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, monkeypatch, tmp_path):
+    import importlib.metadata
+    import opentelemetry._logs as api_logs
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+    from opentelemetry.exporter.otlp.proto.http import _log_exporter
+    from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
+
+    exporter = InMemoryLogRecordExporter()
+    providers = []
+    monkeypatch.setattr(_log_exporter, 'OTLPLogExporter', lambda **kwargs: exporter)
+    monkeypatch.setattr(api_logs, 'set_logger_provider', providers.append)
+    monkeypatch.setattr(hook, '_OTEL_LOG_HANDLER', None)
+    monkeypatch.setattr(hook, '_EXPORT_DEADLINE', None)
+    monkeypatch.setattr(hook, '_DELIVERY_HEALTH_PATH', str(tmp_path / 'delivery.json'))
+    monkeypatch.setenv('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf')
+    monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://collector.example.test/v1/traces')
+    assert hook._init_sdk_logger_provider({}, True) is True
+    logger = logging.Logger('real-bridge', level=logging.INFO)
+    logger.addHandler(hook._OTEL_LOG_HANDLER)
+    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    body = {'zero': 0, 'nullable': None, 'flag': False, 'nested': {'items': [1, 'é', True]}}
+    event_time, observed_time = 1_771_234_567_891_234_567, 1_771_234_568_000_000_001
+    tracer, _ = runtime
+    try:
+        with tracer.start_as_current_span('real-hook') as span:
+            hook._emit_event_log('Stop', {'_hook_log_body': body, '_hook_event_time_ns': event_time,
+                                        '_hook_observed_time_ns': observed_time})
+        record, = exporter.get_finished_logs()
+        expected_version = importlib.metadata.version('opentelemetry-hooks')
+        assert record.instrumentation_scope.name == 'otel_hook.hooks'
+        assert record.instrumentation_scope.version == expected_version
+        assert record.log_record.body == body
+        assert record.log_record.trace_id == span.context.trace_id
+        assert record.log_record.span_id == span.context.span_id
+        assert (record.log_record.timestamp, record.log_record.observed_timestamp) == (event_time, observed_time)
+        encoded = encode_logs([record])
+        decoded = type(encoded).FromString(encoded.SerializeToString())
+        scope = decoded.resource_logs[0].scope_logs[0]
+        assert scope.scope.version == expected_version
+        wire, = scope.log_records
+        assert (wire.time_unix_nano, wire.observed_time_unix_nano) == (event_time, observed_time)
+        fields = {item.key: item.value for item in wire.body.kvlist_value.values}
+        assert fields['zero'].WhichOneof('value') == 'int_value' and fields['zero'].int_value == 0
+        assert fields['nullable'].WhichOneof('value') is None
+        assert fields['flag'].WhichOneof('value') == 'bool_value' and fields['flag'].bool_value is False
+        assert fields['nested'].WhichOneof('value') == 'kvlist_value'
+    finally:
+        providers[0].shutdown()
+
+
 def test_small_preview_limit_never_shortens_identity_or_fingerprint(runtime, monkeypatch):
     from otel_hooks.capture import bound_runtime_payload
     tracer, _ = runtime
