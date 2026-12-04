@@ -178,6 +178,17 @@ class CapturePolicy:
                 return [None if (item := visit(child, f'{path}.{i}')) is _MISSING else item
                         for i, child in enumerate(value)]
             if isinstance(value, str):
+                # Copilot and compatible runners serialize arguments as JSON.
+                # Work on decoded values so escaped shell quotes cannot hide
+                # credentials or turn the source string into malformed JSON.
+                if value.lstrip().startswith(('{', '[')):
+                    try:
+                        parsed = json.loads(value)
+                    except (ValueError, RecursionError):
+                        pass
+                    else:
+                        redacted = visit(parsed, path)
+                        return value if redacted == parsed else json.dumps(redacted, ensure_ascii=False)
                 identity = _identity_path(path) or (path.endswith('sha256') and bool(re.fullmatch('[0-9a-f]{64}', value)))
                 masked = mask_text(value, generic_tokens=not identity)
                 return _MISSING if identity and masked != value else masked
@@ -312,7 +323,7 @@ def payload_facts(data: dict) -> dict:
     """Measure original canonical payloads without retaining their content."""
     from .parsers.common import _hash_text, _stringify
     facts = {}
-    for label in ('tool_input', 'tool_output', 'tool_response', 'mcp_input', 'mcp_output'):
+    for label in ('tool_input', 'tool_output', 'tool_response', 'mcp_input', 'mcp_output', 'result_json', 'output'):
         if data.get(label) is not None:
             text = _stringify(data[label])
             facts[label] = {'length': len(text), 'bytes': len(text.encode('utf-8')),
@@ -338,13 +349,22 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
 
     facts = data.get('_payload_facts') or payload_facts(data)
     used, dropped = 0, 0
+    incomplete = set(data.get('_canonical_incomplete_payloads', []))
+    payloads = {'tool_input', 'mcp_input', 'tool_response', 'tool_output', 'mcp_output', 'result_json', 'output'}
     masked = policy.mask or _safe_bool(os.getenv('IDE_OTEL_MASK_PROMPTS', ''))
     redactor = policy if policy.mask else replace(policy, mask=masked)
+
+    def drop(path, count=1):
+        nonlocal dropped
+        dropped += count
+        root = path.split('.')[0]
+        if count and root in payloads:
+            incomplete.add(root)
 
     def visit(value, depth, path=''):
         nonlocal used, dropped
         if depth > policy.max_depth:
-            dropped += 1
+            drop(path)
             return None
         if isinstance(value, dict):
             result = {}
@@ -352,36 +372,39 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
             items = sorted(value.items(), key=lambda item: (
                 0 if type(item[1]) in (int, float, bool) or item[0].endswith(('id', 'sha256', 'length', 'bytes')) else 1))
             for key, child in items:
+                child_path = f'{path}.{key}' if path else key
                 if used >= policy.max_attribute_bytes:
-                    dropped += 1
+                    drop(child_path)
                     continue
                 used += len(key.encode('utf-8'))
-                child_path = f'{path}.{key}' if path else key
                 if isinstance(child, str) and (_identity_path(child_path) or key.endswith(('id', 'sha256')) or key.startswith('_hook_') or key == '_canonical_event_name'):
                     size = len(child.encode('utf-8'))
                     if used + size <= policy.max_attribute_bytes:
                         result[key] = child
                         used += size
                     else:
-                        dropped += 1
+                        drop(child_path)
                 else:
                     result[key] = visit(child, depth + 1, child_path)
             return result
         if isinstance(value, list):
-            dropped += max(0, len(value) - policy.max_array_length)
+            drop(path, max(0, len(value) - policy.max_array_length))
             return [visit(item, depth + 1, f'{path}.{i}') for i, item in enumerate(value[:policy.max_array_length])]
         if isinstance(value, str):
             if len(value) > policy.max_string_length:
-                dropped += 1
+                drop(path)
             value = value[:policy.max_string_length]
             # Bound by remaining UTF-8 bytes without splitting a code point.
-            value = value.encode('utf-8')[:max(0, policy.max_attribute_bytes - used)].decode('utf-8', errors='ignore')
+            encoded = value.encode('utf-8')
+            value = encoded[:max(0, policy.max_attribute_bytes - used)].decode('utf-8', errors='ignore')
+            if len(value.encode('utf-8')) < len(encoded):
+                drop(path)
             used += len(value.encode('utf-8'))
         else:
             used += len(json.dumps(value).encode('utf-8'))
         return value
 
-    exempt = {'_hook_log_body', '_hook_attributes', '_conversation_records', '_payload_facts'}
+    exempt = {'_hook_log_body', '_hook_attributes', '_conversation_records', '_payload_facts', '_canonical_incomplete_payloads'}
     selected = {key: value for key, value in data.items() if key not in exempt}
     # Runtime-generated identifiers are trusted facts, never generic secret tokens.
     internal = {key: selected.pop(key) for key in list(selected) if key.startswith('_hook_') or key == '_canonical_event_name'}
@@ -403,6 +426,7 @@ def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
                 item['preview_truncated'] = item['text'] != record['text']
             result['_conversation_records'].append(item)
     result['_payload_facts'] = facts
+    result['_canonical_incomplete_payloads'] = sorted(incomplete)
     if dropped:
         result['_canonical_dropped_fields'] = dropped
     return result

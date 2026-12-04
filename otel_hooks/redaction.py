@@ -5,7 +5,7 @@ opt-in way to retain original observability data.
 """
 import re
 
-REDACTION_REVISION = 1
+REDACTION_REVISION = 2
 REDACTED = '[REDACTED]'
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{24,}\b")

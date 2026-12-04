@@ -219,7 +219,7 @@ def _infer_genai_provider(data: dict) -> Optional[str]:
     return None
 
 
-def effective_model_provider(data: dict, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None):
+def effective_model_provider(data: dict, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy=None):
     """Resolve one model/provider pair for sampling, enrichment and accounting."""
     candidates = (
         ('provider', _first_present(data, ('request_model', 'model', 'model_name'))),
@@ -229,7 +229,13 @@ def effective_model_provider(data: dict, session_ctx: Optional[dict] = None, bat
     )
     basis, model = next(((basis, model) for basis, model in candidates if text(model)), (None, None))
     explicit = _first_present(data, ('provider_name', 'provider', 'model_provider', 'vendor'))
-    provider = _infer_genai_provider({'provider': explicit, 'model': model or data.get('response_model')})
+    policy = capture_policy or CapturePolicy(mask=_safe_bool(os.getenv('IDE_OTEL_MASK_PROMPTS', '')))
+    identities = policy.redact({'request_model': model, 'response_model': data.get('response_model'), 'provider': explicit})
+    model = identities.get('request_model')
+    # An observed response is stronger provider evidence than a remembered or
+    # configured request model; an explicit provider remains authoritative.
+    provider = _infer_genai_provider({'provider': identities.get('provider'),
+                                      'model': identities.get('response_model') or model})
     return model, provider, basis
 
 
@@ -276,11 +282,13 @@ def _mcp_observability_attributes(event_name: str, data: dict, *, capture_policy
         if data.get("error_sha256") is not None:
             attrs["o11y.client.error.sha256"] = data["error_sha256"]
 
-    result = _first_present(data, ("result_json", "mcp_output", "tool_output", "output"))
+    result_key = next((key for key in ('result_json', 'mcp_output', 'tool_output', 'output') if data.get(key) is not None), None)
+    result = data.get(result_key)
+    facts = (data.get('_payload_facts') or {}).get(result_key, {})
     if result is not None:
         text = _stringify(result)
-        attrs["o11y.client.mcp.output.length"] = len(text)
-        attrs["o11y.client.mcp.output.sha256"] = _hash_text(text)
+        attrs["o11y.client.mcp.output.length"] = facts.get('length', len(text))
+        attrs["o11y.client.mcp.output.sha256"] = facts.get('sha256') or _hash_text(text)
     else:
         if data.get("mcp_result_length") is not None:
             attrs["o11y.client.mcp.output.length"] = data["mcp_result_length"]
@@ -395,7 +403,7 @@ def _genai_messages(
 
 
 def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, span_role: str = 'callback') -> None:
-    model, provider, model_basis = effective_model_provider(data, session_ctx, batch_model)
+    model, provider, model_basis = effective_model_provider(data, session_ctx, batch_model, capture_policy=capture_policy)
     if provider is not None:
         span.set_attribute("gen_ai.provider.name", provider)
     for key, value in operation_attributes(span_role, event_name, data).items():
@@ -459,14 +467,20 @@ def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ct
 
     if capture_policy.content_enabled:
         if event_name in TOOL_EVENTS:
+            def complete(key):
+                if '_canonical_incomplete_payloads' in data:
+                    return key not in data['_canonical_incomplete_payloads']
+                return not data.get('_canonical_dropped_fields')
+
+            argument_key = next((key for key in ('tool_input', 'mcp_input') if data.get(key) is not None), None)
             arguments = _first_present(data, ('tool_input', 'mcp_input'))
-            if arguments is not None and not data.get('_canonical_dropped_fields'):
+            if arguments is not None and complete(argument_key):
                 _set_if_present(span, 'gen_ai.tool.call.arguments', object_attribute(arguments))
             result_key = next((key for key in ('tool_response', 'tool_output', 'mcp_output', 'result_json') if data.get(key) is not None), None)
             result = data.get(result_key)
             failed = data.get('_hook_failure_observed') or event_name == 'PostToolUseFailure' or data.get('error') is not None or data.get('error_length') or str(data.get('status', '')).lower() in {'error', 'failed', 'failure'}
-            if result is not None and not failed and not any(data.get(key) for key in (
-                'tool_response_truncated', '_canonical_dropped_fields', 'is_partial', 'truncated',
+            if result is not None and not failed and complete(result_key) and not any(data.get(key) for key in (
+                'tool_response_truncated', 'is_partial', 'truncated',
             )):
                 _set_if_present(span, 'gen_ai.tool.call.result', object_attribute(result))
         system_instructions = _first_present(data, ("system_instructions", "system_prompt"))

@@ -80,7 +80,10 @@ class AttributeBudget:
             shortened = False
             protected_string = key.endswith(('_id', '.id', '.sha256')) or key.startswith('o11y.client.hook.') or key in {
                 'o11y.capture.policy_id', 'o11y.capture.mode', 'gen_ai.operation.name', 'gen_ai.provider.name',
-                'gen_ai.request.model', 'gen_ai.response.model', 'gen_ai.tool.name', 'gen_ai.tool.type', 'gen_ai.agent.name'}
+                'gen_ai.request.model', 'gen_ai.response.model', 'gen_ai.tool.name', 'gen_ai.tool.type',
+                'gen_ai.agent.name', 'gen_ai.agent.version', 'o11y.client.mcp_server', 'o11y.client.mcp_tool',
+                'o11y.client.tool_name', 'o11y.client.tool_type', 'o11y.client.agent_name', 'o11y.client.agent_type',
+                'o11y.client.subagent_type', 'error.type'}
             if isinstance(value, str) and key in {'gen_ai.input.messages', 'gen_ai.output.messages', 'gen_ai.tool.definitions',
                                                  'gen_ai.system_instructions', 'gen_ai.tool.call.arguments', 'gen_ai.tool.call.result'} and len(value) > self.policy.max_string_length:
                 dropped += 1

@@ -180,7 +180,9 @@ remove custom mappings into reserved `gen_ai.*`, `o11y.*`, `error.*` or `otel.*`
 namespaces before upgrading. Invalid mappings disable telemetry while allowing
 the agent to continue. See the [migration checklist](docs/upgrades.md#upgrading-from-0150-to-0160).
 
-Capture defaults remain metadata-only with hook logs off. With `capture.mask=true`
+The candidate defaults to metadata-only capture with hook logs off; this changes
+the defaults in the published 0.15.0 package. Explicit supported settings are
+preserved across installation. With `capture.mask=true`
 (or `IDE_OTEL_MASK_PROMPTS=true`), recognized credentials are redacted from
 permitted previews, source attributes and JSON log bodies before persistence.
 Masking is best effort; use exclusions for content that must never be retained.

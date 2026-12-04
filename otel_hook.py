@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from otel_hooks import bootstrap, enrichment
-from otel_hooks.streaming import plan as plan_streaming, active_agent_scope, defer_batch_scopes
+from otel_hooks.streaming import plan as plan_streaming, active_agent_scope, batch_delivery_scope, defer_batch_scopes
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
 from otel_hooks.timing import (
     PersistedIdGenerator, export_identity, new_span_id, batch_timing, branch as event_branch,
@@ -1764,6 +1764,71 @@ def _append_batch_event(key: str, event_name: str, data: dict) -> None:
             fh.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
+def _batch_record_key(record):
+    if record.get('span_id'):
+        return record['span_id']
+    return _hash_text(json.dumps(record, sort_keys=True))
+
+
+def _ack_batch_snapshot(key, consumed, *, retire=False):
+    """Never unlink callbacks appended after the loaded snapshot.
+
+    With new observations, keep the snapshot for an at-least-once retry. When
+    quarantining it, retire only those records and retain unattempted callbacks.
+    No session lock is acquired while this file lock is held.
+    """
+    safe_key = re.sub(r'[^A-Za-z0-9_.-]+', '_', key)
+    with _acquire_lock(os.path.join(_LOCK_DIR, f'{safe_key}.lock')):
+        current = _load_batch_events(key)
+        remaining = [record for record in current if _batch_record_key(record) not in consumed]
+        if remaining and not retire:
+            return False
+        if remaining:
+            text = ''.join(json.dumps(record, ensure_ascii=True) + '\n' for record in remaining)
+            path = _batch_path(key)
+            temporary = path + '.ack.tmp'
+            with open(temporary, 'w', encoding='utf-8') as fh:
+                fh.write(text)
+            os.replace(temporary, path)
+        else:
+            _clear_batch_events(key)
+        return not remaining
+
+
+def _snapshot_generation(gen_key, session_ctx):
+    """Publish handoff ownership under the same lock used by callback append."""
+    def snapshot(latest):
+        batch = sorted(_load_batch_events(gen_key), key=lambda entry: entry.get('timestamp_ns') or 0)
+        if batch:
+            latest.setdefault('batch_handoffs', {}).setdefault(gen_key, {'installed': False, 'pending': []})
+        return batch
+    owner = (session_ctx or {}).get('session_id')
+    if owner:
+        current, batch = _update_session_context(owner, snapshot)
+        if current is not None:
+            session_ctx.update(current)
+            return batch
+    return sorted(_load_batch_events(gen_key), key=lambda entry: entry.get('timestamp_ns') or 0)
+
+
+def _batch_generation_owner(state, event, data):
+    scope = batch_delivery_scope(state, event, data)
+    if scope:
+        return scope.get('generation_key')
+    agent = data.get('parent_agent_id') if event == 'SubagentStart' else data.get('agent_id') or data.get('subagent_id')
+    handoffs = state.get('batch_handoffs', {})
+    return next((invocation.get('generation_key') for invocation in reversed(state.get('agent_invocations', []))
+                 if agent and invocation.get('agent_id') == agent and invocation.get('generation_key') in handoffs), None)
+
+
+def _install_batch_handoff(state, gen_key, deferred, now, identity):
+    defer_batch_scopes(state, gen_key, deferred, now)
+    handoff = state.setdefault('batch_handoffs', {}).setdefault(gen_key, {})
+    handoff.update(installed=True, span_id=identity['span_id'], trace_id=identity['trace_id'])
+    for record in handoff.pop('pending', []):
+        plan_streaming(state, record['event'], record['data'], gen_key)
+
+
 def _load_batch_events(key: str) -> list:
     path = _batch_path(key)
     if not os.path.exists(path):
@@ -1800,9 +1865,9 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
         if session_ctx.get("finalizing"):
             return BufferedEventDecision(None, data, duplicate=True)
         explicit_gen = _generation_key_from_data(data)
-        async_scope = active_agent_scope(session_ctx, event_name, data)
-        if async_scope and async_scope.get('batch_scope'):
-            gen_key = async_scope['generation_key']
+        async_generation = _batch_generation_owner(session_ctx, event_name, data)
+        if async_generation:
+            gen_key = async_generation
         elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (
@@ -1825,7 +1890,9 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
             gen_key = _remember_pending_generation(session_ctx, explicit_gen)
         else:
             gen_key = session_ctx.get("current_generation")
-            if not gen_key:
+            # Correlation may supply an omitted agent ID. Resolve that before
+            # creating another root generation for a late terminal callback.
+            if not gen_key and event_name != 'SubagentStop':
                 gen_key = _new_generation_key(session_key, session_ctx)
 
         decision = ToolInvocationCorrelator(
@@ -1835,14 +1902,23 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
             event_name,
             data,
         )
+        async_generation = _batch_generation_owner(session_ctx, event_name, decision.data) or async_generation
+        gen_key = async_generation or gen_key
+        if not gen_key:
+            gen_key = _new_generation_key(session_key, session_ctx)
+        decision.generation_key = gen_key
+        handoff = session_ctx.get('batch_handoffs', {}).get(gen_key)
         if not decision.duplicate:
             if decision.correlated:
                 decision.data["_mcp_correlated_evidence"] = True
-            if not async_scope or not async_scope.get('batch_scope'):
+            if not async_generation and handoff is None:
                 _append_batch_event(gen_key, event_name, decision.data)
-        if async_scope and async_scope.get('batch_scope'):
+        if async_generation or handoff is not None:
             if not decision.duplicate:
-                plan_streaming(session_ctx, event_name, decision.data, gen_key)
+                if handoff is not None and not handoff.get('installed'):
+                    handoff.setdefault('pending', []).append({'event': event_name, 'data': decision.data})
+                else:
+                    plan_streaming(session_ctx, event_name, decision.data, gen_key)
             decision.data['_batch_async_scope'] = True
             decision.data['_replay_only'] = True
         session_ctx["last_seen_at_ns"] = now_ns
@@ -1885,6 +1961,18 @@ def _buffer_generation_end(session_key: str, event_name: str, data: dict, ide: s
 
     _ctx, decision = _update_session_context(session_key, mutate)
     return decision or BufferedEventDecision(None, data)
+
+
+def _journal_session_end(session_key, event_name, data):
+    def journal(latest):
+        key = f'{session_key}_session'
+        existing = next((entry for entry in _load_batch_events(key)
+                         if entry.get('data', {}).get('_hook_event_id') == data.get('_hook_event_id')), None)
+        if existing is None:
+            _append_batch_event(key, event_name, data)
+        latest.setdefault('end_time_ns', data['_hook_event_time_ns'])
+        latest.setdefault('end_reason', 'session_end')
+    _update_session_context(session_key, journal)
 
 
 def _prepare_streaming_session_event(
@@ -2006,6 +2094,7 @@ def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation
 
 def _complete_generation_state(session_key: str, gen_key: str, memory: Optional[dict] = None) -> None:
     def mutate(session_ctx: dict) -> None:
+        session_ctx.get('batch_handoffs', {}).pop(gen_key, None)
         pending = session_ctx.get("pending_generations")
         if isinstance(pending, list):
             session_ctx["pending_generations"] = [key for key in pending if key != gen_key]
@@ -2311,7 +2400,7 @@ def _remember_agent_span_context(
 def _initial_span_attributes(role, event, data, model=None, *, session_ctx=None):
     """Make known semantic identity available when the SDK samples a span."""
     attrs = operation_attributes(role, event, data)
-    model, provider, _basis = enrichment.effective_model_provider(data, session_ctx, model)
+    model, provider, _basis = enrichment.effective_model_provider(data, session_ctx, model, capture_policy=_CAPTURE_POLICY)
     if provider:
         attrs['gen_ai.provider.name'] = provider
     if isinstance(model, str) and model:
@@ -2338,13 +2427,10 @@ def _populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Opt
 # ---------------------------------------------------------------------------
 def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict], ide: str, flush: bool = True) -> bool:
     """Flush buffered generation events as a subtree under the session trace."""
-    batch = sorted(
-        _load_batch_events(gen_key),
-        key=lambda e: e.get("timestamp_ns") or 0,
-    )
+    batch = _snapshot_generation(gen_key, session_ctx)
+    consumed = {_batch_record_key(entry) for entry in batch}
     if not batch:
-        _clear_batch_events(gen_key)
-        return True
+        return _ack_batch_snapshot(gen_key, consumed)
 
     for entry in batch:
         entry["data"] = enrich_buffered_event(
@@ -2445,12 +2531,12 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                 timing_basis, missing_end = session_ctx.get('end_reason', 'timeout'), True
             if entry['span_id'] in deferred_ids:
                 continue
-            if (session_ctx and not session_ctx.get('finalizing') and not terminals[idx]
+            if (session_ctx and not terminals[idx]
                     and agent_id and role in {'subagent', 'tool'}):
                 deferred.append({'name': operation_span_name(role, evt, evt_data), 'role': role,
                                  'event': evt, 'span_id': entry['span_id'], 'trace_id': identity['trace_id'],
                                  'parent_span_id': parent_id or identity['span_id'], 'start': ts, 'data': evt_data,
-                                 'invocation': tool_id, 'generation_key': gen_key, 'batch_scope': True})
+                                 'invocation': tool_id, 'generation_key': gen_key, 'batch_scope': True, 'batch_delivery': True})
                 continue
             with export_identity(identity['trace_id'], entry['span_id']):
                 span = tracer.start_span(
@@ -2483,16 +2569,16 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             _apply_operation_status(gen_span, terminal['event'], terminal['data'])
         gen_span.end(end_time=last_ts)
 
-    if deferred:
-        owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
-        _update_session_context(owner, lambda latest: defer_batch_scopes(latest, gen_key, deferred, last_ts))
+    owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
+    if owner:
+        _update_session_context(owner, lambda latest: _install_batch_handoff(latest, gen_key, deferred, last_ts, identity))
     success = not flush or _force_flush_provider(authoritative_signal="traces")
     if success:
         if session_ctx is not None:
             session_memory = session_ctx.setdefault("memory", {})
             merge_memory_summaries(session_memory, memory_summary, repo_root=repo_root)
-        _clear_batch_events(gen_key)
-        owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
+        if not _ack_batch_snapshot(gen_key, consumed):
+            return False
         if owner:
             _update_session_context(owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
         try:
@@ -2506,8 +2592,14 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                 'identity': identity, 'events': batch, 'session_context': session_ctx,
                 'policy_id': _CAPTURE_POLICY.fingerprint, 'reason': 'export_attempts_exhausted',
             })
-            _clear_batch_events(gen_key)
-            os.remove(identity_path)
+            retired = _ack_batch_snapshot(gen_key, consumed, retire=True)
+            if owner:
+                _update_session_context(owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
+            if retired:
+                os.remove(identity_path)
+            else:
+                identity['attempts'] = 0
+                _atomic_write_json(identity_path, identity)
             _LOGGER.error('Generation export attempts exhausted; policy-filtered records quarantined')
         else:
             _atomic_write_json(identity_path, identity)
@@ -2604,6 +2696,16 @@ def _finalize_session(
         if not current_ctx:
             return True
         session_ctx = current_ctx
+        pending = _pending_batch_keys_for_session(session_key, session_ctx)
+        session_ctx, _result = _update_session_context(session_key, lambda latest: latest.__setitem__(
+            'generation_count', max(latest.get('generation_count', 0), len(pending))))
+        for gen_key in pending:
+            if not _flush_generation(tracer, gen_key, session_ctx, ide, flush=flush):
+                return False
+            _complete_generation_state(session_key, gen_key, memory=session_ctx.get('memory'))
+        # A batch handoff can install scopes and drain late terminals. Close
+        # unresolved scopes only after those observations have been applied.
+        session_ctx = _load_session_context(session_key) or session_ctx
         if any(session_ctx.get(key) for key in ('stream_scopes', 'stream_outbox', 'stream_generations')):
             # Maintenance closes missing scope callbacks, without fabricating a
             # callback log or changing the original observed timestamps.
@@ -2611,11 +2713,6 @@ def _finalize_session(
                 'session_id': session_key, '_hook_observed_time_ns': session_ctx['end_time_ns'],
                 '_scope_closure_only': True, '_hook_timeout': session_ctx['end_reason'] == 'timeout',
             }, ide, None):
-                return False
-        pending = _pending_batch_keys_for_session(session_key, session_ctx)
-        session_ctx["generation_count"] = max(session_ctx.get("generation_count", 0), len(pending))
-        for gen_key in pending:
-            if not _flush_generation(tracer, gen_key, session_ctx, ide, flush=flush):
                 return False
         if not _flush_session(tracer, session_key, session_ctx, ide, flush=flush):
             return False
@@ -2689,7 +2786,7 @@ def main() -> int:
         # Content equality is not callback identity. Generate once at observation,
         # then persist it with the record for replay.
         data['_hook_event_id'] = 'hook:' + str(uuid.uuid4())
-    if _operation_failed(event_name, original_data):
+    if _operation_failed(event_name, {key: value for key, value in original_data.items() if not key.startswith('_')}):
         data['_hook_failure_observed'] = True
     data['_hook_observed_time_ns'] = observed_time_ns
     event_ns = input_data.get('timestamp_ns')
@@ -2698,6 +2795,17 @@ def main() -> int:
     else:
         data['_hook_event_time_ns'] = observed_time_ns
     data['_payload_facts'] = {**data.get('_payload_facts', {}), **observed.to_lifecycle_data().get('_payload_facts', {})}
+    if _CAPTURE_POLICY.content_enabled and (_CAPTURE_POLICY.exclude or _CAPTURE_POLICY.mode == 'selected_content'):
+        # Compare selection before masking; redaction is a permitted transform,
+        # whereas an excluded argument/result must not claim to be complete.
+        selected = replace(_CAPTURE_POLICY, mask=False).filter(input_data)
+        selected = adapter.parse(raw_event, {key: value for key, value in selected.items() if not key.startswith('_')},
+                                 session_ctx=initial_session_ctx).to_lifecycle_data().get('_payload_facts', {})
+        omitted = [label for label, facts in data['_payload_facts'].items()
+                   if facts.get('fingerprint.sha256') != selected.get(label, {}).get('fingerprint.sha256')]
+        if omitted:
+            data['_canonical_dropped_fields'] = 1
+            data['_canonical_incomplete_payloads'] = omitted
     for label, facts in data['_payload_facts'].items():
         data[f'{label}_length'] = facts['length']
         data[f'{label}_sha256'] = facts['sha256']
@@ -2722,6 +2830,7 @@ def main() -> int:
     sk = _session_key(data)
     session_ctx = initial_session_ctx if sk == initial_session_key else _load_session_context(sk)
     async_decision = None
+    batch_end_decision = None
     if sk and session_ctx is None and event_name not in _SESSION_START_EVENTS:
         session_ctx = _create_session_context(sk, data, ide)
     session_ctx = _maybe_bind_session_to_upstream_context(sk, session_ctx, data)
@@ -2752,6 +2861,10 @@ def main() -> int:
                 return 0
             async_decision = buffered
             data = buffered.data
+        elif sk and event_name in _GENERATION_END_EVENTS:
+            batch_end_decision = _buffer_generation_end(sk, event_name, data, ide)
+        elif sk and event_name in _SESSION_END_EVENTS:
+            _journal_session_end(sk, event_name, data)
 
     try:
         initialized = _init_tracing(
@@ -2811,7 +2924,7 @@ def main() -> int:
 
             # Stop: flush generation
             if event_name in _GENERATION_END_EVENTS:
-                decision = _buffer_generation_end(sk, event_name, data, ide) if sk else None
+                decision = batch_end_decision
                 gen_key = decision.generation_key if decision else None
                 session_ctx = _load_session_context(sk)
                 if gen_key and _flush_generation(tracer, gen_key, session_ctx, ide):
@@ -2823,11 +2936,6 @@ def main() -> int:
             # SessionEnd: emit session root span, clean up
             if event_name in _SESSION_END_EVENTS:
                 if sk:
-                    with _acquire_lock(_session_lock_path(sk)):
-                        key = f"{sk}_session"
-                        if not any(entry.get("data", {}).get("_hook_event_id") == data.get("_hook_event_id")
-                                   for entry in _load_batch_events(key)):
-                            _append_batch_event(key, event_name, data)
                     _finalize_session(tracer, sk, session_ctx, ide, end_data=data)
                 _emit_stdout_response(event_name, ide, data)
                 return 0
@@ -2837,6 +2945,7 @@ def main() -> int:
             with tracer.start_as_current_span(
                 f"o11y.client.hook.{event_name}", kind=SpanKind.INTERNAL,
                 context=parent_ctx,
+                attributes=_initial_span_attributes('callback', event_name, data, session_ctx=session_ctx),
                 links=_event_span_links(data, session_ctx),
             ) as span:
                 _populate_span(span, event_name, data, ide, session_ctx=session_ctx)
@@ -2884,6 +2993,7 @@ def main() -> int:
             with tracer.start_as_current_span(
                 f"o11y.client.hook.{event_name}", kind=SpanKind.INTERNAL,
                 context=parent_ctx, links=_event_span_links(data, session_ctx),
+                attributes=_initial_span_attributes('callback', event_name, data, session_ctx=session_ctx),
             ) as span:
                 span.set_attribute('o11y.timing.basis', 'hook_execution')
                 _populate_span(span, event_name, data, ide, session_ctx=session_ctx)

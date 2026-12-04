@@ -93,6 +93,9 @@ def completed_data(start, end, event):
     dropped = (start.get('_canonical_dropped_fields') or 0) + (end.get('_canonical_dropped_fields') or 0)
     if dropped:
         result['_canonical_dropped_fields'] = dropped
+    if '_canonical_incomplete_payloads' in start or '_canonical_incomplete_payloads' in end:
+        result['_canonical_incomplete_payloads'] = sorted(set(start.get('_canonical_incomplete_payloads', []))
+                                                         | set(end.get('_canonical_incomplete_payloads', [])))
     if event in {'PostToolUseFailure', 'StopFailure'}:
         result['_hook_failure_observed'] = True
     if event == 'Interrupt':

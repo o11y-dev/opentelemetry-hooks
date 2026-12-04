@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,7 @@ def runtime(monkeypatch, tmp_path):
     with patch.dict(os.environ, {}, clear=True):
         for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
             monkeypatch.setattr(hook, name, str(tmp_path / name))
+        monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
         monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
         monkeypatch.setattr(hook, '_configure_logging', lambda: None)
         yield tmp_path
@@ -168,7 +170,44 @@ def test_masking_keeps_serialized_copilot_arguments_parseable():
     assert data['tool_input'] == {'apiKey': '[REDACTED]', 'command': 'git status'}
 
 
+@pytest.mark.parametrize('command,secret', [
+    ('API_KEY=short', 'short'),
+    ('curl -u "user:short" https://example.test', 'user:short'),
+])
+def test_serialized_copilot_commands_mask_source_and_canonical_surfaces(runtime, monkeypatch, command, secret):
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: 'copilot')
+    payload = {'hook_event_name': 'preToolUse', 'sessionId': 's', 'toolName': 'shell',
+               'toolArgs': json.dumps({'command': command})}
+    monkeypatch.setattr(hook, '_load_config', lambda: {
+        'capture': {'mode': 'full', 'mask': True}, 'logs': {'enabled': True}, 'batch': {'on_stop': True}})
+    monkeypatch.setattr(hook, '_load_input', lambda: payload)
+    assert hook.main() == 0
+    entries = [json.loads(line) for file in runtime.rglob('*.jsonl') for line in file.read_text().splitlines()]
+    data = next(entry['data'] for entry in entries if entry.get('event') == 'PreToolUse')
+    assert secret not in json.dumps(data)
+    assert isinstance(json.loads(data['_hook_log_body']['toolArgs']), dict)
+    assert isinstance(data['tool_input'], dict)
+    assert data['_payload_facts']['tool_input']['sha256'] == hashlib.sha256(json.dumps({'command': command}).encode()).hexdigest()
+    assert CapturePolicy(mode='full').filter(payload) == payload
+
+
 def test_redaction_revision_prevents_reusing_queues_from_old_masking_policy():
     policy = CapturePolicy(mode='full', mask=True)
     old = hashlib.sha256(json.dumps({'schema_version': 3, **policy.__dict__}, sort_keys=True).encode()).hexdigest()[:16]
     assert policy.fingerprint != old
+
+
+def test_serialized_redaction_fix_isolates_earlier_candidate_queues(runtime, monkeypatch):
+    config = {'capture': {'mode': 'full', 'mask': True}, 'batch': {'on_stop': True}}
+    hook._apply_config_env(config)
+    previous = Path(hook._BATCH_DIR).parent.parent / 'de349c3d9cc474c4' / 'batches'
+    previous.mkdir(parents=True, exist_ok=True)
+    old_batch = previous / 's_gen_1.jsonl'
+    original = json.dumps({'event': 'PreToolUse', 'data': {'session_id': 's', 'tool_args': 'API_KEY=old-secret'}}) + '\n'
+    old_batch.write_text(original)
+    monkeypatch.setattr(hook, '_load_config', lambda: config)
+    monkeypatch.setattr(hook, '_load_input', lambda: {'hook_event_name': 'PreToolUse', 'session_id': 's', 'tool_name': 'read'})
+    assert hook.main() == 0
+    assert Path(hook._BATCH_DIR) != previous
+    assert old_batch.read_text() == original
+    assert 'old-secret' not in '\n'.join(file.read_text() for file in Path(hook._BATCH_DIR).glob('*.jsonl'))

@@ -14,6 +14,17 @@ def active_agent_scope(state, event, data):
                  if scope['event'] == 'SubagentStart' and agent and scope['data'].get('agent_id') == agent), None)
 
 
+def batch_delivery_scope(state, event, data):
+    """Find ownership even after a terminal moved its scope to the outbox."""
+    agent = data.get('parent_agent_id') if event == 'SubagentStart' else data.get('agent_id') or data.get('subagent_id')
+    event_id = data.get('_hook_event_id')
+    records = [*state.get('stream_outbox', []), *state.get('stream_scopes', [])]
+    return next((scope for scope in reversed(records)
+                 if (scope.get('batch_delivery') or scope.get('batch_scope')) and (
+                     agent and scope['data'].get('agent_id') == agent
+                     or event_id and scope['data'].get('_hook_event_id') == event_id)), None)
+
+
 def defer_batch_scopes(state, generation_key, scopes, now):
     """Move unresolved batch scopes once, including across failed export retries."""
     sources = state.setdefault('batch_scope_sources', {}).setdefault(generation_key, [])
@@ -58,7 +69,8 @@ def plan(state, event, data, generation_key):
                 'session_id': data.get('session_id'), '_hook_event_time_ns': now,
                 '_hook_observed_time_ns': data.get('_hook_observed_time_ns', now)},
         }
-    parent = generation['span_id'] if generation else session_parent
+    handoff = state.get('batch_handoffs', {}).get(generation_key, {})
+    parent = generation['span_id'] if generation else handoff.get('span_id') or session_parent
     agent = data.get('agent_id') or data.get('subagent_id')
     agent_scope = active_agent_scope(state, event, data)
     if agent_scope:
@@ -73,6 +85,8 @@ def plan(state, event, data, generation_key):
                           and branch(p['data']) == branch(data)), None)
     if existing_tool and event in {'BeforeMCPExecution', 'AfterMCPExecution'}:
         parent = existing_tool['span_id']
+    owner = matching or agent_scope or existing_tool or {}
+    batch_delivery = bool(handoff or owner.get('batch_delivery') or owner.get('batch_scope'))
     if event in _START_END and event != 'SubagentStart' and not invocation:
         pass  # No reliable invocation identity: retain callback evidence only.
     elif event in _START_END and existing_tool and event == 'BeforeMCPExecution':
@@ -82,7 +96,8 @@ def plan(state, event, data, generation_key):
         scope = {'name': span_name(role, event, data), 'role': role,
                  'event': event, 'span_id': new_span_id(), 'trace_id': trace_id,
                  'parent_span_id': parent, 'start': now, 'data': data,
-                 'invocation': invocation, 'generation_key': generation_key}
+                 'invocation': invocation, 'generation_key': generation_key,
+                 'batch_delivery': batch_delivery}
         pending.append(scope)
         parent = scope['span_id']
     elif matching:
@@ -96,7 +111,8 @@ def plan(state, event, data, generation_key):
     if not data.get('_scope_closure_only'):
         outbox.append({'name': span_name('callback', event, data), 'role': 'callback', 'event': event, 'span_id': new_span_id(),
                        'trace_id': trace_id, 'parent_span_id': parent, 'start': now,
-                       'end': now, 'basis': 'observation', 'data': data})
+                       'end': now, 'basis': 'observation', 'data': data,
+                       'generation_key': generation_key, 'batch_delivery': batch_delivery})
     if event in {'Stop', 'StopFailure', 'Interrupt', 'AfterAgent', 'SessionEnd'}:
         # Async subagents can outlive a generation. Close only the observed branch.
         for scope in list(pending):

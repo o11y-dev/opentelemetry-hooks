@@ -255,12 +255,20 @@ def _store_mcp_result(invocation: dict, data: dict, *, capture_content: bool) ->
         if capture_content:
             invocation["error"] = error_text
         invocation["mcp_status"] = "error"
-    result = _first_present(data, ("result_json", "mcp_output", "tool_output", "output"))
+    source = next((key for key in ('result_json', 'mcp_output', 'tool_output', 'output') if data.get(key) is not None), None)
+    result = data.get(source)
     if result is not None:
         text = _stringify(result)
-        invocation["mcp_result_length"] = len(text)
-        invocation["mcp_result_sha256"] = _hash_text(text)
+        facts = (data.get('_payload_facts') or {}).get(source, {})
+        invocation["mcp_result_length"] = facts.get('length', len(text))
+        invocation["mcp_result_sha256"] = facts.get('sha256') or _hash_text(text)
         invocation["result_json"] = result
+        if facts:
+            invocation.setdefault('_payload_facts', {})['result_json'] = facts
+        if '_canonical_incomplete_payloads' in data:
+            invocation['_canonical_incomplete_payloads'] = (['result_json'] if source in data['_canonical_incomplete_payloads'] else [])
+        elif data.get('_canonical_dropped_fields'):
+            invocation['_canonical_incomplete_payloads'] = ['result_json']
 
 
 def _merge_invocation_data(data: dict, invocation: dict) -> dict:
@@ -284,6 +292,10 @@ def _merge_invocation_data(data: dict, invocation: dict) -> dict:
             merged[key] = value
     if merged.get("status") is None and invocation.get("mcp_status") is not None:
         merged["status"] = invocation["mcp_status"]
+    merged['_payload_facts'] = {**invocation.get('_payload_facts', {}), **merged.get('_payload_facts', {})}
+    if '_canonical_incomplete_payloads' in invocation or '_canonical_incomplete_payloads' in merged:
+        merged['_canonical_incomplete_payloads'] = sorted(set(invocation.get('_canonical_incomplete_payloads', []))
+                                                         | set(merged.get('_canonical_incomplete_payloads', [])))
     return merged
 
 

@@ -1,0 +1,314 @@
+"""Real SDK regressions from the final 0.16.0 release review."""
+import hashlib
+import json
+import os
+from unittest.mock import patch
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+import otel_hook as hook
+from otel_hooks.capture import CapturePolicy, bound_runtime_payload
+from otel_hooks.semconv import completed_data
+from otel_hooks.timing import PersistedIdGenerator
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    with patch.dict(os.environ, {}, clear=True):
+        hook._load_otel_modules()
+        for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
+            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
+        monkeypatch.setattr(hook, '_LOGS_INITIALIZED', False)
+        monkeypatch.setattr(hook, '_load_config', lambda: {})
+        monkeypatch.setattr(hook, '_apply_config_env', lambda config: None)
+        monkeypatch.setattr(hook, '_configure_logging', lambda: None)
+        monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
+        monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
+        monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
+        monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
+        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
+        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider(id_generator=PersistedIdGenerator())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer('release-review')
+        monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+
+        def send(event, timestamp, **fields):
+            payload = {'session_id': 's', 'hook_event_name': event, 'timestamp_ns': timestamp,
+                       'event_id': f'{event}:{timestamp}', **fields}
+            monkeypatch.setattr(hook, '_load_input', lambda: payload)
+            assert hook.main() == 0
+
+        yield tracer, exporter, send, tmp_path
+        provider.shutdown()
+
+
+def by_role(exporter, role):
+    return [span for span in exporter.get_finished_spans() if span.attributes.get('o11y.span.role') == role]
+
+
+def test_nested_late_batch_child_owns_its_terminal(runtime):
+    _, exporter, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    send('SubagentStart', 20, agent_id='outer')
+    send('Stop', 30)
+    send('SubagentStart', 40, agent_id='inner', parent_agent_id='outer')
+    send('SubagentStop', 50, agent_id='inner')
+    send('SubagentStop', 60, agent_id='outer')
+    send('SessionEnd', 80)
+    scopes = {span.attributes['o11y.client.agent_id']: span for span in by_role(exporter, 'subagent')}
+    assert (scopes['inner'].start_time, scopes['inner'].end_time) == (40, 50)
+    assert (scopes['outer'].start_time, scopes['outer'].end_time) == (20, 60)
+    assert scopes['inner'].parent.span_id == scopes['outer'].context.span_id
+    assert all('o11y.timing.missing_end' not in span.attributes for span in scopes.values())
+    assert len(by_role(exporter, 'generation')) == 1
+
+
+def test_correlated_agentless_terminal_routes_to_original_batch_scope(runtime):
+    _, exporter, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    send('SubagentStart', 20, agent_id='child', subagent_type='planner')
+    send('Stop', 30)
+    send('SubagentStop', 70, subagent_type='planner')
+    scopes = by_role(exporter, 'subagent')
+    assert len(scopes) == 1
+    assert (scopes[0].start_time, scopes[0].end_time) == (20, 70)
+    assert len(by_role(exporter, 'generation')) == 1
+
+
+def test_same_provider_terminal_replays_outbox_after_initialization_failure(runtime, monkeypatch):
+    _, exporter, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    send('SubagentStart', 20, agent_id='child')
+    send('Stop', 30)
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: False)
+    send('SubagentStop', 70, agent_id='child')
+    queued = hook._load_session_context('s')['stream_outbox']
+    saved = next(record['span_id'] for record in queued if record.get('role') == 'subagent')
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
+    send('SubagentStop', 70, agent_id='child')
+    scopes = by_role(exporter, 'subagent')
+    assert len(scopes) == 1
+    assert scopes[0].context.span_id == int(saved, 16)
+    assert (scopes[0].start_time, scopes[0].end_time) == (20, 70)
+    assert not hook._load_session_context('s')['stream_outbox']
+
+
+@pytest.mark.parametrize('terminal', ['Stop', 'SessionEnd'])
+def test_batch_terminal_is_journaled_before_initialization(runtime, monkeypatch, terminal):
+    _, exporter, send, root = runtime
+    send('UserPromptSubmit', 10)
+    send('PreToolUse', 20, tool_use_id='call', tool_name='read')
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: False)
+    send(terminal, 70)
+    entries = [json.loads(line) for file in root.rglob('*.jsonl') for line in file.read_text().splitlines()]
+    observed = next(entry for entry in entries if entry.get('event') == terminal)
+    assert observed['data']['_hook_event_time_ns'] == 70
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
+    send(terminal, 70)
+    spans = by_role(exporter, 'generation' if terminal == 'Stop' else 'session')
+    assert len(spans) == 1
+    assert spans[0].end_time == 70
+
+
+def test_terminal_interleaving_snapshot_cannot_disappear(runtime, monkeypatch):
+    tracer, exporter, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    send('SubagentStart', 20, agent_id='child')
+    decision = hook._buffer_generation_end('s', 'Stop', {
+        'session_id': 's', '_hook_event_time_ns': 30, '_hook_observed_time_ns': 30}, 'claude')
+    original = hook.batch_timing
+    inserted = False
+
+    def interleave(batch):
+        nonlocal inserted
+        if not inserted:
+            inserted = True
+            hook._buffer_session_event('s', 'SubagentStop', {
+                'session_id': 's', 'agent_id': 'child', '_hook_event_time_ns': 40,
+                '_hook_observed_time_ns': 40}, 'claude')
+        return original(batch)
+
+    monkeypatch.setattr(hook, 'batch_timing', interleave)
+    assert hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
+    state = hook._load_session_context('s')
+    assert not [scope for scope in state.get('stream_scopes', []) if scope['data'].get('agent_id') == 'child']
+    assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {'_replay_only': True}, 'claude', None)
+    children = by_role(exporter, 'subagent')
+    assert len(children) == 1
+    assert (children[0].start_time, children[0].end_time) == (20, 40)
+
+
+def test_snapshot_ack_retains_a_callback_appended_during_export(runtime, monkeypatch):
+    tracer, _, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    decision = hook._buffer_generation_end('s', 'Stop', {
+        'session_id': 's', '_hook_event_time_ns': 30, '_hook_observed_time_ns': 30}, 'claude')
+    def flush(**kwargs):
+        hook._append_batch_event(decision.generation_key, 'Notification', {
+            'session_id': 's', '_hook_event_time_ns': 40, '_hook_observed_time_ns': 40})
+        return True
+    monkeypatch.setattr(hook, '_force_flush_provider', flush)
+    assert not hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
+    assert any(entry['event'] == 'Notification' for entry in hook._load_batch_events(decision.generation_key))
+
+
+def test_quarantine_retires_source_markers_but_keeps_deferred_scope(runtime, monkeypatch):
+    tracer, _, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    send('SubagentStart', 20, agent_id='child')
+    decision = hook._buffer_generation_end('s', 'Stop', {
+        'session_id': 's', '_hook_event_time_ns': 30, '_hook_observed_time_ns': 30}, 'claude')
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(max_export_attempts=1))
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    assert not hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
+    state = hook._load_session_context('s')
+    assert decision.generation_key not in state.get('batch_scope_sources', {})
+    assert len(state['stream_scopes']) == 1
+
+
+def test_finalization_keeps_discovered_generation_count_and_memory(runtime):
+    tracer, exporter, _, _ = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    for event, timestamp, fields in [('UserPromptSubmit', 10, {}),
+                                     ('PreToolUse', 20, {'tool_name': 'Read', 'tool_use_id': 'call'}),
+                                     ('PostToolUse', 30, {'tool_name': 'Read', 'tool_use_id': 'call'}),
+                                     ('Stop', 40, {})]:
+        hook._append_batch_event('discovered', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
+                                                      '_hook_observed_time_ns': timestamp, **fields})
+    assert hook._finalize_session(tracer, 's', context, 'claude')
+    root = by_role(exporter, 'session')[0]
+    assert root.attributes['o11y.client.generation_count'] == 1
+    assert root.attributes['o11y.client.memory.tools_used_count'] == 1
+
+
+def test_byte_bounded_structured_result_carries_incompleteness(runtime, monkeypatch):
+    tracer, _, _, _ = runtime
+    policy = CapturePolicy(mode='full', max_attribute_bytes=4000)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    terminal = bound_runtime_payload({'filler': 'x' * 3000, 'tool_output': {'a': 'y' * 1500}}, policy)
+    data = completed_data({'tool_name': 'read', 'tool_use_id': 'call'}, terminal, 'PostToolUse')
+    with tracer.start_as_current_span('tool') as span:
+        hook._populate_span(span, 'PreToolUse', data, 'claude', span_role='tool')
+    assert 'gen_ai.tool.call.result' not in span.attributes
+    assert terminal['_payload_facts']['tool_output']['length'] == 1509
+
+
+def test_incomplete_result_does_not_remove_complete_start_arguments(runtime, monkeypatch):
+    tracer, _, _, _ = runtime
+    policy = CapturePolicy(mode='full', max_attribute_bytes=4000)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    start = bound_runtime_payload({'tool_name': 'read', 'tool_use_id': 'call', 'tool_input': {'path': '/fixture'}}, policy)
+    end = bound_runtime_payload({'filler': 'x' * 3000, 'tool_output': {'a': 'y' * 1500}}, policy)
+    with tracer.start_as_current_span('tool') as span:
+        hook._populate_span(span, 'PreToolUse', completed_data(start, end, 'PostToolUse'), 'claude', span_role='tool')
+    assert json.loads(span.attributes['gen_ai.tool.call.arguments']) == {'path': '/fixture'}
+    assert 'gen_ai.tool.call.result' not in span.attributes
+
+
+def test_excluded_result_fields_never_claim_a_complete_result(runtime, monkeypatch):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', exclude=('tool_response.secret',)))
+    send('UserPromptSubmit', 10)
+    send('PreToolUse', 20, tool_name='read', tool_use_id='call')
+    send('PostToolUse', 30, tool_name='read', tool_use_id='call', tool_response={'ok': True, 'secret': 'content'})
+    send('Stop', 40)
+    tool = by_role(exporter, 'tool')[0]
+    assert 'gen_ai.tool.call.result' not in tool.attributes
+    assert any(span.attributes.get('hook.tool_response.ok') is True for span in exporter.get_finished_spans())
+
+
+def test_response_provider_evidence_wins_over_historical_model_for_accounting(runtime):
+    tracer, _, _, _ = runtime
+    data = {'response_model': 'gpt-4o', 'usage': {'input_tokens': 300, 'cache_read_input_tokens': 200, 'output_tokens': 100}}
+    with tracer.start_as_current_span('callback') as span:
+        hook._populate_span(span, 'Stop', data, 'cursor', session_ctx={'last_known_model': 'claude-sonnet'})
+    assert span.attributes['gen_ai.provider.name'] == 'openai'
+    assert span.attributes['gen_ai.usage.input_tokens'] == 300
+    assert span.attributes['o11y.usage.total_tokens'] == 400
+
+
+def test_masking_omits_unsafe_configured_model_before_sampling(runtime, monkeypatch):
+    tracer, _, _, _ = runtime
+    policy = CapturePolicy(mask=True)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    secret = 'ghp_' + 'a' * 36
+    monkeypatch.setenv('CLAUDE_MODEL', secret)
+    initial = hook._initial_span_attributes('callback', 'Stop', {})
+    assert secret not in initial.values()
+    with tracer.start_as_current_span('callback', attributes=initial) as span:
+        hook._populate_span(span, 'Stop', {}, 'claude')
+    assert secret not in span.attributes.values()
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_sessionless_sampling_receives_known_identity(runtime, monkeypatch, batch):
+    tracer, _, _, _ = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
+    created = []
+    sampler = tracer.sampler
+    class Sampler:
+        def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
+            created.append(dict(attributes or {}))
+            return sampler.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
+    monkeypatch.setattr(tracer, 'sampler', Sampler())
+    monkeypatch.setattr(hook, '_load_input', lambda: {'hook_event_name': 'PreToolUse', 'model': 'gpt-4o'})
+    assert hook.main() == 0
+    assert created[0]['gen_ai.request.model'] == 'gpt-4o'
+    assert created[0]['gen_ai.provider.name'] == 'openai'
+
+
+def test_final_budget_does_not_shorten_mcp_or_agent_identity(runtime, monkeypatch):
+    tracer, _, _, _ = runtime
+    policy = CapturePolicy(mode='full', max_string_length=3)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    data = bound_runtime_payload({'mcp_server': 'catalog', 'mcp_tool': 'lookup', 'agent_version': '1.23.45'}, policy)
+    with tracer.start_as_current_span('callback') as span:
+        hook._populate_span(span, 'AfterMCPExecution', data, 'cursor')
+    for key, expected in {'o11y.client.mcp_server': 'catalog', 'o11y.client.mcp_tool': 'lookup',
+                          'gen_ai.agent.version': '1.23.45'}.items():
+        assert key not in span.attributes or span.attributes[key] == expected
+
+
+@pytest.mark.parametrize('source', ['mcp_output', 'result_json', 'tool_output'])
+def test_mcp_facts_describe_original_output_across_masking(runtime, monkeypatch, source):
+    tracer, _, _, _ = runtime
+    policy = CapturePolicy(mode='full', mask=True)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    data = bound_runtime_payload({'mcp_server': 'catalog', 'mcp_tool': 'lookup', source: {'password': 'xyz'}}, policy)
+    with tracer.start_as_current_span('callback') as span:
+        hook._populate_span(span, 'AfterMCPExecution', data, 'cursor')
+    original = '{"password": "xyz"}'
+    assert span.attributes['o11y.client.mcp.output.length'] == len(original)
+    assert span.attributes['o11y.client.mcp.output.sha256'] == hashlib.sha256(original.encode()).hexdigest()
+
+
+def test_correlated_mcp_result_keeps_original_facts_and_completeness(runtime, monkeypatch):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: 'cursor')
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=True, max_array_length=2))
+    send('UserPromptSubmit', 10)
+    send('PreToolUse', 20, tool_name='mcp__catalog__lookup', tool_use_id='call')
+    original = {'password': 'xyz', 'items': [1, 2, 3]}
+    send('AfterMCPExecution', 30, mcp_server_name='catalog', tool_name='lookup', result_json=original)
+    send('PostToolUse', 40, tool_name='mcp__catalog__lookup', tool_use_id='call')
+    send('Stop', 50)
+    scope = by_role(exporter, 'tool')[0]
+    text = json.dumps(original)
+    assert scope.attributes['o11y.client.mcp.output.length'] == len(text)
+    assert scope.attributes['o11y.client.mcp.output.sha256'] == hashlib.sha256(text.encode()).hexdigest()
+    assert 'gen_ai.tool.call.result' not in scope.attributes
+
+
+def test_private_provider_failure_flag_cannot_set_operation_status(runtime):
+    _, exporter, send, _ = runtime
+    send('UserPromptSubmit', 10)
+    send('PreToolUse', 20, tool_name='read', tool_use_id='call', _hook_failure_observed=True)
+    send('PostToolUse', 30, tool_name='read', tool_use_id='call')
+    send('Stop', 40)
+    assert all(span.status.status_code.name != 'ERROR' for span in exporter.get_finished_spans())

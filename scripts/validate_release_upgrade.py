@@ -38,8 +38,12 @@ WHEEL = args.candidate_wheel.absolute()
 records = []
 lock = threading.Lock()
 AUTH = 'Bearer synthetic-receiver-fixture'
-credentials = {'password':'S3cr3tPass','github_token':'ghp_1234567890abcdefghijklmnopqrstuvwxyzAB','aws_key_id':'AKIAIOSFODNN7EXAMPLE','api_key':'tiny-api-value','structured_password':'short-field-pass'}
-commands = [f"curl -u admin:{credentials['password']} https://internal.example/api",f"export GITHUB_TOKEN={credentials['github_token']} && git push",f"aws s3 ls --access-key {credentials['aws_key_id']}"]
+credentials = {'password':'S3cr3tPass','github_token':'ghp_1234567890abcdefghijklmnopqrstuvwxyzAB','aws_key_id':'AKIAIOSFODNN7EXAMPLE','api_key':'tiny-api-value','structured_password':'short-field-pass',
+               'quoted_password':'quoted-short-pass','assignment':'tiny-assignment','header':'tiny-bearer'}
+command_credentials = {'password','github_token','aws_key_id','quoted_password','assignment','header'}
+commands = [f"curl -u admin:{credentials['password']} https://internal.example/api",f"export GITHUB_TOKEN={credentials['github_token']} && git push",f"aws s3 ls --access-key {credentials['aws_key_id']}",
+            f'curl -u "user:{credentials["quoted_password"]}" https://example.test',
+            f'API_KEY={credentials["assignment"]} true', f'curl -H "Authorization: Bearer {credentials["header"]}" https://example.test']
 
 def save(protocol, signal, request, authenticated):
     with lock:
@@ -123,7 +127,7 @@ def call(args, env, payload=None, timeout=15):
 
 summaries = []
 
-def replay(label, context, capture=None, mask=False, expected_leak=False):
+def replay(label, context, capture=None, mask=False, expected_leak=False, provider='claude'):
     settings = dict(context['settings'])
     if capture is not None:
         settings['capture'] = capture
@@ -135,12 +139,24 @@ def replay(label, context, capture=None, mask=False, expected_leak=False):
         for event in ('PreToolUse','PostToolUse'):
             events.append({'hook_event_name':event,'session_id':sid,'tool_name':'Bash','tool_use_id':f'call-{i}','tool_input':{'command':command, 'nested':{'apiKey':credentials['api_key'], 'password':credentials['structured_password']}}})
     events += [{'hook_event_name':'Stop','session_id':sid,'model':'claude-test','usage':{'input_tokens':100,'output_tokens':20}}, {'hook_event_name':'SessionEnd','session_id':sid}]
+    if provider == 'copilot':
+        names = {'SessionStart':'sessionStart','UserPromptSubmit':'userPromptSubmitted','PreToolUse':'preToolUse',
+                 'PostToolUse':'postToolUse','Stop':'agentStop','SessionEnd':'sessionEnd'}
+        for event in events:
+            event['hook_event_name'] = names[event['hook_event_name']]
+            event['sessionId'] = event.pop('session_id')
+            if 'tool_name' in event:
+                event['toolName'] = event.pop('tool_name')
+            if 'tool_input' in event:
+                event['toolArgs'] = json.dumps(event.pop('tool_input'))
     with lock:
         start = len(records)
     elapsed = []
     for event in events:
         started = time.monotonic()
-        result = call([],env,event)
+        payload = dict(event)
+        cli_args = ['--copilot', '--event', payload.pop('hook_event_name')] if provider == 'copilot' else []
+        result = call(cli_args,env,payload)
         elapsed.append(time.monotonic()-started)
         assert not any(v in result.stdout for v in credentials.values())
     with lock:
@@ -153,7 +169,7 @@ def replay(label, context, capture=None, mask=False, expected_leak=False):
     log_wire = b''.join(record['wire'] for record in received if record['signal']=='logs')
     trace_leaks = [key for key,value in credentials.items() if value.encode() in trace_wire]
     log_leaks = [key for key,value in credentials.items() if value.encode() in log_wire]
-    expected = set(credentials) if label.startswith('candidate') else {'password', 'github_token', 'aws_key_id'}
+    expected = set(credentials) if label.startswith('candidate') else command_credentials
     assert (set(trace_leaks) == expected if expected_leak else not trace_leaks),(label,trace_leaks)
     if not expected_leak:
         assert not log_leaks,(label,log_leaks)
@@ -201,7 +217,13 @@ try:
         replay(f'candidate-full-{protocol}-mask-True',context,capture={'mode':'full'},mask=True)
         replay(f'candidate-unmasked-{protocol}',context,capture={'mode':'full'},mask=False,expected_leak=True)
         replay(f'candidate-excluded-{protocol}-mask-True',context,capture={'mode':'full','exclude':['command','tool_input.command']},mask=True)
-    summary = {'baseline_version':'0.15.0','candidate_version':version,'candidate_sha':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'config_preserved_on_install':True,'registrations_preserved_on_install':True,'setup_idempotent':True,'unrelated_settings_preserved':True,'cases':summaries}
+        replay(f'candidate-copilot-masked-{protocol}',context,capture={'mode':'full'},mask=True,provider='copilot')
+        replay(f'candidate-copilot-unmasked-{protocol}',context,capture={'mode':'full'},mask=False,expected_leak=True,provider='copilot')
+    summary = {'baseline_version':'0.15.0','candidate_version':version,
+        'candidate_wheel_sha256':hashlib.sha256(WHEEL.read_bytes()).hexdigest(),
+        'baseline_wheel_sha256':hashlib.sha256(BASELINE.read_bytes()).hexdigest(),
+        'controller_checkout_sha':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
+        'config_preserved_on_install':True,'registrations_preserved_on_install':True,'setup_idempotent':True,'unrelated_settings_preserved':True,'cases':summaries}
     (ROOT/'summary.json').write_text(json.dumps(summary,indent=2))
     (ROOT/'received.json').write_text(json.dumps([{k:v for k,v in record.items() if k!='wire'} for record in records],indent=2))
     print('PASS evidence_dir='+str(ROOT),flush=True)
