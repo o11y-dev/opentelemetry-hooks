@@ -218,3 +218,174 @@ release workflow for 0.16.0. Verify GitHub **and** PyPI artifacts, then perform
 published install, 0.15.0 upgrade and rollback checks through the owning package
 manager. The PR remains unmerged and 0.16.0 unpublished. Synthetic replay,
 installation, doctor or proxy readiness cannot substitute for these gates.
+
+
+## Native follow-up: verified inference and remaining gates
+
+This follow-up supersedes the earlier missing-binding/model-access blocker.
+The resumed instance reports its managed `OPENAI_API_KEY` binding ready, the
+variable is present, and OpenAI API access is permitted. Model discovery and a
+bounded tool-capable `gpt-4.1-mini` inference succeeded. Isolated LiteLLM 1.112.1
+then served genuine Claude Code 2.1.336 Messages/tool inference. Only credential
+presence was inspected; no key value was printed or persisted and no internal
+Codex credential was used. Native clients used a local proxy credential rather
+than the vault key. These are genuine native clients with an OpenAI upstream;
+no Anthropic or Google model inference is claimed.
+
+### Native findings and fixes
+
+Commit `89a859f` resolves native identity before capture filtering can remove
+discriminating evidence. Claude `MessageDisplay` carries a shared `turn_id` and
+a transcript path; filtering the path had allowed that turn ID to be treated as
+another provider's evidence. Only the resolved canonical identity is persisted,
+without retaining omitted transcript paths. Buffered/streaming retries preserve
+that value, and explicit native identities/wrappers retain precedence. Codex CLI
+fallback identity is also preserved. Seventeen new identity cases cover capture
+policies, native precedence, private-field spoofing and retry stability.
+
+The same commit fixes recognized assignments inside native tool-error prose:
+a harmless label such as `followed by:` could previously consume a subsequent
+sensitive assignment during matching. The scan now examines overlapping starts,
+including large nested-label input. Seven additional cases cover matching,
+actual SDK span/log and persisted-state surfaces, and old-policy isolation.
+Redaction revision 3 isolates earlier unpublished candidate queues; existing
+files remain preserved for review. Masking remains best effort. Schema 3,
+durability and SDK startup/dependency validation are unchanged.
+
+Native depth-two work at `89a859f` exposed another defect. Claude
+`SubagentStart` omitted both the parent-agent ID and launch-tool ID, and the
+inner scope attached to the wrong branch. Resolved OTLP parent IDs alone had
+not established correct nesting. The historical aggregate explicitly records
+`all_required_native_gates_passed=false` and
+`nested_subagent_parent_verified=false`.
+
+Commit `9169bcf` conservatively correlates a native Claude subagent only with
+exactly one eligible open `Agent` launch, preserving its parent/generation and
+recording correlation provenance. Ambiguous launches remain unmatched; explicit
+parent evidence is respected. The same commit repairs OpenCode's Bun shell
+stdin delivery using buffered Blob redirection. The previous unsupported
+`.stdin(json)` call could fail silently; the payload stays out of command
+arguments. Four Bun tests, including a real child-process stdin/output
+regression, exercise the plugin path. Nineteen additional lifecycle/SDK cases
+cover native launch correlation, four buffered/streaming and batch-mode replays,
+explicit parents, ambiguity, TTL behavior, private input and duplicate controls.
+
+### Source and installed validation
+
+Clean source `89a859fc20b6256f6609b1f5c44e90c1bfd8b28a` passed the complete
+serial Linux suite: **845 passed, three platform skips**, five SDK deprecation
+warnings, 339.34 seconds. Its wheel SHA-256 is
+`6be1788a7059f7593ca1a65437a08a51a495703010d0fee6e8c926493e6cb295`;
+its source archive SHA-256 is
+`98673a46bef16f3575f0cca18d6cb69b3c2b2d000d1591148663da9d52ec4842`.
+Its 15 installed upgrade scenarios passed with maximum observed callback time
+0.530 seconds. These results apply to that source, before the nesting/stdin fix.
+
+The final runtime source is
+`9169bcfee7c36e34a6dd3cbe0a5f151b5c84b478`. Its clean-source wheel SHA-256 is
+`05f95fb9d2139115822ab708ddaa5e7b3048f5b9ff7a63bab2f9495582aaed34`;
+its source archive SHA-256 is
+`6f57458b21c7f31c01f8b338d8a92875a29c3de1d2e4d1bcaae94fa93f82fbad`.
+Wheel/source builds and `twine check` passed. Packaged Python files and both
+packaged OpenCode TypeScript assets match the recorded source. Its installed
+0.15.0 upgrade matrix passed **all 15 scenarios**, preserving configuration,
+registrations, authentication, setup idempotence and unrelated settings. Maximum
+observed callback time was 0.497 seconds; these diagnostic samples establish no
+p95 or latency SLA.
+
+Both `9169bcf` CI runs failed only an outdated shell-setup test that expected
+the old plugin command string; the Python CI suite reported 863 passed, one
+failed, three skips and five SDK warnings. The complete local serial run also
+reported 863 passed, one failed, three skips and five warnings in 344.72 seconds;
+it is not counted as a passing suite. Plugin tests, lint, Windows and macOS
+managed checks passed. Test-only commit
+`a46e37e7c739ff7906c9bf61eb633fdda06d3ba2` replaces that syntax assertion with an
+installed-plugin/source equality check; its targeted test passed in 6.88 seconds.
+Runtime source is unchanged from `9169bcf`, so the wheel and native evidence
+above remain applicable.
+
+At `a46e37e`, the complete Linux CI suite passed **864 tests with three platform
+skips and five SDK deprecation warnings** in 63.56 seconds, using Python 3.12.16
+and pytest 9.2.0. All six jobs passed in
+[push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47346925394).
+When this record was written,
+[PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47346938395)
+was awaiting its macOS/build jobs; Linux, plugin, Windows and lint had passed. This is CI suite evidence, not a new completed local serial run.
+The final ten-case native Claude aggregate passed its assertions; this does not
+establish all release gates. Any subsequent documentation commit still needs
+its own required checks.
+
+### Native evidence and adapter status
+
+The historical Claude matrix at `89a859f` produced 99 callbacks, 114 received
+spans and 83 logs across ten cases. Every hook exited zero with the required
+passive stdout and empty stderr. Received client identities/schema, log contexts,
+resolved parents and nonnegative durations passed; maximum observed callback
+time was 0.482 seconds. Metadata/logs-off, masked full capture, masked native
+error text, a fake-only unmasked control, exclusions with masking disabled,
+a 35-second tool generation, unavailable receiver/quarantine after two attempts,
+collector rejection and async completion after the root generation were checked.
+Depth-two nesting failed as described above, so the matrix did not pass all gates.
+
+The deliberate acknowledged partial rejection rejected ten spans/eight logs
+while the SDK reported success and local delivery drained. Collector rejection
+metrics remain required. The unavailable receiver retained masked records in
+policy-local quarantine. Successful received cases had no remaining pending
+batches/outbox/quarantine. The native CLI's warning about the local model alias
+is distinct from hook stderr; its alias cost estimates are not billing evidence.
+
+On the final `9169bcf` wheel, all ten Claude native cases passed their assertions:
+102 callbacks, 118 received spans and 86 logs, with a maximum observed callback
+time of 0.492 seconds. Every callback exited zero with correct passive stdout
+and empty stderr. Received identities/schema, parent IDs, correlated log contexts
+and nonnegative durations were checked. Native depth-two work now has the correct
+direct subagent parent and canonical parent relationship; async work completes
+after its root generation. The long generation lasted 38.740 seconds. Metadata
+capture emitted no logs; masked normal/error content omitted the fake credential;
+the explicitly unmasked control retained it; exclusions omitted it even with
+masking disabled. The unavailable receiver quarantined masked evidence after two
+attempts. Deliberate collector rejection of ten spans/eight logs still produced
+SDK acknowledgment/drained local state, as documented. All received successful
+cases left no pending/outbox/quarantine state.
+
+OpenCode 1.19.6 also completed genuine metadata-only tool inference and hook
+delivery with the final `9169bcf` wheel: seven callbacks, five spans, no logs,
+all callback exits zero with empty hook stderr, correct OpenCode identity/schema,
+and maximum callback time 0.370 seconds. The native CLI run emitted `Stop` but
+no `SessionEnd`; supported session deletion succeeded while the receiver remained
+active and still delivered no `SessionEnd`. One generation parent remains
+unresolved and two policy-local session/root files remain retained, with no
+quarantine/outbox. Complete-session ancestry and lifecycle delivery therefore
+remain an explicit OpenCode gate. This smoke validates the repaired stdin path,
+not the complete native matrix.
+
+Codex, Copilot and Gemini metadata-only smokes below used the **89a859f wheel**
+`6be1788a7059f7593ca1a65437a08a51a495703010d0fee6e8c926493e6cb295`.
+They are limited native tool/delivery evidence, not the full per-adapter matrix
+or validation of the later `9169bcf` wheel.
+
+| Adapter | Latest native evidence | Remaining gate |
+|---|---|---|
+| Claude Code 2.1.336 | All ten native case assertions passed on `9169bcf`, including corrected depth-two parenting | Remaining PR/final-head CI and distribution gates |
+| Codex 0.174.0 | Metadata-only: six callbacks, eight spans, no logs at `89a859f` | Current-wheel rerun and complete capture/failure/nesting/long-generation matrix |
+| Copilot 1.0.120 | Metadata-only: eight callbacks, ten spans, no logs at `89a859f` | Current-wheel rerun and complete native matrix; BYOK itself does not require GitHub login |
+| Gemini 0.72.0 | Metadata-only: 16 callbacks, 18 spans, no logs at `89a859f` | Current-wheel rerun and complete native matrix; supported custom-base-URL auth was used |
+| OpenCode 1.19.6 | Final `9169bcf` metadata tool smoke: seven callbacks/five spans; stdin delivery fixed | Native SessionEnd absent after run/delete; one unresolved parent/two retained root files; complete native matrix |
+| Cursor | Official archive download from `downloads.cursor.com` still returned CONNECT 403 | Effective archive-host grant and native installation/account/model access; published configuration/change attempts did not establish connectivity or authentication |
+| Windsurf / Devin | Fresh `cli.devin.ai` installer request returned CONNECT 403; native binary absent | Select the target native version and current contract, obtain installer/vendor access, run native matrix |
+| Antigravity | Fresh native installer request returned CONNECT 403; native binary absent | Establish current native contract/registration and vendor access; compatible-runner fixtures are insufficient |
+
+The three completed metadata smokes had zero callback exits/errors, correct
+provider identity/schema, no unresolved parents or negative durations, and no
+remaining pending/outbox/quarantine state. Their full capture, nesting, long
+work and failure/rejection controls remain open. Reflect and global settings
+were preserved through isolated project/per-CLI configuration.
+
+The current release gates are the remaining adapter canaries or precise
+blockers and required CI on the final pushed PR head. Cursor still lacks genuine
+native validation. After those gates pass,
+merge and use the existing release workflow, verify GitHub and PyPI artifacts,
+then complete published installation, 0.15.0 upgrade and rollback through the
+owning package manager. A read-only distribution check still found GitHub's
+latest release at `v0.15.0` and the PyPI 0.16.0 version endpoint returned HTTP
+404. PR #99 remains unmerged and 0.16.0 unpublished.
