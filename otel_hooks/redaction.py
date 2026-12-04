@@ -33,7 +33,9 @@ def mask_text(text, *, generic_tokens=True):
         if not sensitive_key(match[2]):
             return match[0]
         quote = match[4][0] if match[4].startswith(('"', "'")) else ''
-        return match[1] + match[2] + match[3] + quote + REDACTED + quote
+        value = match[4][1:-1] if quote else match[4]
+        marker = '[REDACTED_TOKEN]' if generic_tokens and _TOKEN_RE.fullmatch(value) else REDACTED
+        return match[1] + match[2] + match[3] + quote + marker + quote
 
     text = _ASSIGNMENT_RE.sub(assignment, text)
     text = _URI_USERINFO_RE.sub(REDACTED + '@', text)

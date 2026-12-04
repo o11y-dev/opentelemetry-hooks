@@ -27,7 +27,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', False)
     monkeypatch.setenv('IDE_OTEL_MASK_PROMPTS', 'false')
     monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
-    monkeypatch.setattr(hook, '_resolve_repository_context', lambda data: {})
+    monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
     exporter = InMemorySpanExporter()
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -112,6 +112,168 @@ def test_streaming_sampling_and_enrichment_share_session_model(runtime, monkeypa
     span = exporter.get_finished_spans()[0]
     assert span.context.trace_id == int(context['trace_id'], 16)
     assert span.attributes['gen_ai.provider.name'] == sampled[0]['gen_ai.provider.name']
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_async_child_keeps_original_scope_after_root_stop_through_runtime(runtime, monkeypatch, batch):
+    tracer, exporter = runtime
+    monkeypatch.setattr(hook, '_load_config', lambda: {'batch': {'on_stop': batch}})
+    monkeypatch.setattr(hook, '_apply_config_env', lambda settings: None)
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
+    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
+    events = [('UserPromptSubmit', 10, {}), ('SubagentStart', 20, {'agent_id': 'child'}),
+              ('Stop', 30, {}), ('PreToolUse', 40, {'agent_id': 'child', 'tool_name': 'read', 'tool_use_id': 'call'}),
+              ('PostToolUse', 50, {'agent_id': 'child', 'tool_name': 'read', 'tool_use_id': 'call'}),
+              ('SubagentStop', 70, {'agent_id': 'child'})]
+    for event, timestamp, extra in events:
+        payload = {'hook_event_name': event, 'session_id': 's', 'timestamp_ns': timestamp, **extra}
+        monkeypatch.setattr(hook, '_load_input', lambda payload=payload: payload)
+        assert hook.main() == 0
+        if event == 'Stop':
+            assert not [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
+    spans = exporter.get_finished_spans()
+    children = [s for s in spans if s.attributes.get('o11y.span.role') == 'subagent']
+    assert len(children) == 1
+    assert (children[0].start_time, children[0].end_time) == (20, 70)
+    assert children[0].attributes['o11y.timing.basis'] == 'matching_callback'
+    assert 'o11y.timing.missing_end' not in children[0].attributes
+    generations = [s for s in spans if s.attributes.get('o11y.span.role') == 'generation']
+    assert len(generations) == 1
+    assert children[0].parent.span_id == generations[0].context.span_id
+    tools = [s for s in spans if s.attributes.get('o11y.span.role') == 'tool']
+    assert len(tools) == 1
+    assert (tools[0].start_time, tools[0].end_time) == (40, 50)
+    assert tools[0].parent.span_id == children[0].context.span_id
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_nested_agent_start_uses_parent_agent_scope(runtime, streaming):
+    tracer, exporter = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    events = [('SubagentStart', 10, {'agent_id': 'outer'}),
+              ('SubagentStart', 20, {'agent_id': 'inner', 'parent_agent_id': 'outer'}),
+              ('SubagentStop', 30, {'agent_id': 'inner'}), ('SubagentStop', 40, {'agent_id': 'outer'})]
+    for event, timestamp, fields in events:
+        data = {'session_id': 's', '_hook_event_time_ns': timestamp, '_hook_observed_time_ns': timestamp, **fields}
+        if streaming:
+            assert hook._emit_streaming_event(tracer, 's', event, data, 'claude', 'g')
+        else:
+            hook._append_batch_event('g', event, data)
+    if not streaming:
+        assert hook._flush_generation(tracer, 'g', context, 'claude')
+    scopes = {span.attributes['o11y.client.agent_id']: span for span in exporter.get_finished_spans()
+              if span.attributes.get('o11y.span.role') == 'subagent'}
+    assert scopes['inner'].parent.span_id == scopes['outer'].context.span_id
+
+
+def test_batch_deferred_scope_retry_uses_stable_id_and_session_end_closes_missing_scope(runtime, monkeypatch):
+    tracer, exporter = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    for event, timestamp, fields in [('UserPromptSubmit', 10, {}), ('SubagentStart', 20, {'agent_id': 'child'}),
+                                     ('Stop', 30, {})]:
+        hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
+                                             '_hook_observed_time_ns': timestamp, **fields})
+    assert hook._flush_generation(tracer, 'g', context, 'claude')
+    assert not [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
+    saved = hook._load_session_context('s')['stream_scopes'][0]['span_id']
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    assert not hook._finalize_session(tracer, 's', context, 'claude')
+    first = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
+    assert len(first) == 1
+    assert first[0].context.span_id == int(saved, 16)
+    assert first[0].attributes['o11y.timing.basis'] == 'timeout'
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    assert hook._finalize_session(tracer, 's', context, 'claude')
+    retried = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
+    assert len(retried) == 2
+    assert retried[1].context.span_id == first[0].context.span_id
+    assert retried[1].end_time == first[0].end_time
+
+
+def test_old_async_scope_does_not_reopen_generation_after_finished_history_rolls_over():
+    state = {'trace_id': '1' * 32, 'session_span_id': '2' * 16}
+    def event(name, timestamp, generation, **fields):
+        return plan(state, name, {'session_id': 's', '_hook_observed_time_ns': timestamp, **fields}, generation)
+    event('UserPromptSubmit', 10, 'old')
+    event('SubagentStart', 20, 'old', agent_id='child')
+    event('Stop', 30, 'old')
+    state['stream_outbox'] = []
+    for i in range(130):
+        event('UserPromptSubmit', 40 + i * 2, str(i))
+        event('Stop', 41 + i * 2, str(i))
+        state['stream_outbox'] = []
+    records = event('SubagentStop', 400, 'old', agent_id='child')
+    assert 'old' not in state['stream_generations']
+    assert not [record for record in records if record.get('role') == 'generation']
+    child = next(record for record in records if record.get('role') == 'subagent')
+    assert (child['start'], child['end']) == (20, 400)
+
+
+def test_failed_generation_retry_does_not_duplicate_deferred_child(runtime, monkeypatch):
+    tracer, exporter = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    for event, timestamp, fields in [('UserPromptSubmit', 10, {}), ('SubagentStart', 20, {'agent_id': 'child'}),
+                                     ('Stop', 30, {})]:
+        hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
+                                             '_hook_observed_time_ns': timestamp, **fields})
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    assert not hook._flush_generation(tracer, 'g', context, 'claude')
+    pending = hook._load_session_context('s')['stream_scopes']
+    assert len(pending) == 1
+    saved = pending[0]['span_id']
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    assert hook._flush_generation(tracer, 'g', hook._load_session_context('s'), 'claude')
+    assert len(hook._load_session_context('s')['stream_scopes']) == 1
+    assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {
+        'session_id': 's', 'agent_id': 'child', '_hook_event_time_ns': 70, '_hook_observed_time_ns': 70}, 'claude', 'g')
+    children = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
+    assert len(children) == 1
+    assert children[0].context.span_id == int(saved, 16)
+
+
+def test_explicit_session_end_uses_observed_time_and_session_end_reason(runtime, monkeypatch):
+    tracer, exporter = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    hook._emit_streaming_event(tracer, 's', 'SubagentStart', {
+        'session_id': 's', 'agent_id': 'child', '_hook_event_time_ns': 20, '_hook_observed_time_ns': 20}, 'claude', 'g')
+    monkeypatch.setattr(hook, '_load_config', lambda: {})
+    monkeypatch.setattr(hook, '_apply_config_env', lambda settings: None)
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
+    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
+    monkeypatch.setattr(hook, '_load_input', lambda: {
+        'hook_event_name': 'SessionEnd', 'session_id': 's', 'timestamp_ns': 60})
+    assert hook.main() == 0
+    child = next(s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent')
+    assert child.context.trace_id == int(context['trace_id'], 16)
+    assert child.end_time == 60
+    assert child.attributes['o11y.timing.basis'] == 'session_end'
+
+
+def test_async_terminal_is_persisted_before_sdk_initialization(runtime, monkeypatch):
+    tracer, _ = runtime
+    context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    for event, timestamp, fields in [('SubagentStart', 20, {'agent_id': 'child'}), ('Stop', 30, {})]:
+        hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
+                                             '_hook_observed_time_ns': timestamp, **fields})
+    assert hook._flush_generation(tracer, 'g', context, 'claude')
+    monkeypatch.setattr(hook, '_load_config', lambda: {})
+    monkeypatch.setattr(hook, '_apply_config_env', lambda settings: None)
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
+    monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: False)
+    monkeypatch.setattr(hook, '_load_input', lambda: {
+        'hook_event_name': 'SubagentStop', 'session_id': 's', 'agent_id': 'child', 'timestamp_ns': 70})
+    assert hook.main() == 0
+    queued = hook._load_session_context('s')['stream_outbox']
+    child = next(record for record in queued if record.get('role') == 'subagent')
+    assert (child['start'], child['end']) == (20, 70)
+    assert child['basis'] == 'matching_callback'
 
 
 @pytest.mark.parametrize('streaming', [False, True])
@@ -495,7 +657,10 @@ def test_oversized_log_body_omission_happens_before_persistence(tmp_path, monkey
     monkeypatch.setattr(hook, '_maybe_bind_session_to_upstream_context', lambda *args: {})
     monkeypatch.setattr(hook, '_maybe_enrich_session_context', lambda *args: {})
     monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
-    monkeypatch.setattr(hook, '_buffer_session_event', lambda key, event, data, ide: captured.append(data))
+    def buffer(key, event, data, ide):
+        captured.append(data)
+        return hook.BufferedEventDecision('g', data)
+    monkeypatch.setattr(hook, '_buffer_session_event', buffer)
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_emit_stdout_response', lambda *args: None)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', max_log_body_bytes=40, max_string_length=8))

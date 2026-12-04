@@ -8,6 +8,36 @@ _START_END = {'PreToolUse': {'PostToolUse', 'PostToolUseFailure'},
               'SubagentStart': {'SubagentStop'}}
 
 
+def active_agent_scope(state, event, data):
+    agent = data.get('parent_agent_id') if event == 'SubagentStart' else data.get('agent_id') or data.get('subagent_id')
+    return next((scope for scope in reversed(state.get('stream_scopes', []))
+                 if scope['event'] == 'SubagentStart' and agent and scope['data'].get('agent_id') == agent), None)
+
+
+def defer_batch_scopes(state, generation_key, scopes, now):
+    """Move unresolved batch scopes once, including across failed export retries."""
+    sources = state.setdefault('batch_scope_sources', {}).setdefault(generation_key, [])
+    known = set(sources)
+    for scope in scopes:
+        if scope['span_id'] not in known:
+            state.setdefault('stream_scopes', []).append(scope)
+            sources.append(scope['span_id'])
+            known.add(scope['span_id'])
+    finished = state.setdefault('stream_finished_generations', [])
+    if generation_key not in finished:
+        finished.append(generation_key)
+        del finished[:-128]
+    bound_scopes(state, now)
+
+
+def bound_scopes(state, now):
+    pending, outbox = state.setdefault('stream_scopes', []), state.setdefault('stream_outbox', [])
+    while len(pending) > 128:
+        scope = pending.pop(0)
+        outbox.append(dict(scope, end=now, basis='state_limit', missing=True,
+                           scope_only=not scope.get('batch_scope')))
+
+
 def plan(state, event, data, generation_key):
     now = data.get('_hook_event_time_ns') or data['_hook_observed_time_ns']
     generations = state.setdefault('stream_generations', {})
@@ -18,7 +48,8 @@ def plan(state, event, data, generation_key):
     state['identity_committed'] = True
     finished = state.setdefault('stream_finished_generations', [])
     generation = generations.get(generation_key)
-    if generation_key and generation is None and generation_key not in finished:
+    owns_pending_scope = any(scope.get('generation_key') == generation_key for scope in pending)
+    if generation_key and generation is None and generation_key not in finished and not owns_pending_scope:
         generation = generations[generation_key] = {
             'name': span_name('generation', event, data), 'role': 'generation', 'span_id': new_span_id(), 'trace_id': trace_id,
             'parent_span_id': session_parent, 'start': now, 'data': {**{k: data[k] for k in
@@ -29,9 +60,8 @@ def plan(state, event, data, generation_key):
         }
     parent = generation['span_id'] if generation else session_parent
     agent = data.get('agent_id') or data.get('subagent_id')
-    agent_scope = next((p for p in reversed(pending) if p['event'] == 'SubagentStart'
-                        and agent and p['data'].get('agent_id') == agent), None)
-    if agent_scope and event != 'SubagentStart':
+    agent_scope = active_agent_scope(state, event, data)
+    if agent_scope:
         parent = agent_scope['span_id']
     invocation = data.get('tool_use_id') or data.get('tool_call_id') or data.get('call_id')
     matching = next((p for p in reversed(pending) if event in _START_END[p['event']]
@@ -60,7 +90,7 @@ def plan(state, event, data, generation_key):
         closed = dict(matching, end=now, basis='matching_callback', missing=False)
         # Keep original input and end failure facts without replacing start identity.
         closed['data'] = completed_data(matching['data'], data, event)
-        closed['scope_only'] = True
+        closed['scope_only'] = not matching.get('batch_scope')
         outbox.append(closed)
         pending.remove(matching)
     if not data.get('_scope_closure_only'):
@@ -72,7 +102,7 @@ def plan(state, event, data, generation_key):
         for scope in list(pending):
             if event == 'SessionEnd' or branch(scope['data']) == branch(data):
                 outbox.append(dict(scope, end=now, basis='timeout' if data.get('_hook_timeout') else 'session_end' if event == 'SessionEnd' else 'generation_end',
-                                   missing=True, scope_only=True))
+                                   missing=True, scope_only=not scope.get('batch_scope')))
                 pending.remove(scope)
         keys = list(generations) if event == 'SessionEnd' else [generation_key]
         for key in keys:
@@ -84,9 +114,7 @@ def plan(state, event, data, generation_key):
                                    data=completed_data(finished_generation['data'], data, event),
                                    basis='timeout' if data.get('_hook_timeout') else 'matching_callback' if event != 'SessionEnd' else 'session_end', scope_only=True))
     # Bound unresolved scopes without silently forgetting an emitted parent ID.
-    while len(pending) > 128:
-        scope = pending.pop(0)
-        outbox.append(dict(scope, end=now, basis='state_limit', missing=True, scope_only=True))
+    bound_scopes(state, now)
     while len(generations) > 128:
         key = next(iter(generations))
         outbox.append(dict(generations.pop(key), event=event, end=now,

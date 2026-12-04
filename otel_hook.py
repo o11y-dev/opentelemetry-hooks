@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from otel_hooks import bootstrap, enrichment
-from otel_hooks.streaming import plan as plan_streaming
+from otel_hooks.streaming import plan as plan_streaming, active_agent_scope, defer_batch_scopes
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
 from otel_hooks.timing import (
     PersistedIdGenerator, export_identity, new_span_id, batch_timing, branch as event_branch,
@@ -1800,7 +1800,10 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
         if session_ctx.get("finalizing"):
             return BufferedEventDecision(None, data, duplicate=True)
         explicit_gen = _generation_key_from_data(data)
-        if event_name in _GENERATION_START_EVENTS:
+        async_scope = active_agent_scope(session_ctx, event_name, data)
+        if async_scope and async_scope.get('batch_scope'):
+            gen_key = async_scope['generation_key']
+        elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (
                 session_ctx.get("current_generation")
@@ -1835,7 +1838,13 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
         if not decision.duplicate:
             if decision.correlated:
                 decision.data["_mcp_correlated_evidence"] = True
-            _append_batch_event(gen_key, event_name, decision.data)
+            if not async_scope or not async_scope.get('batch_scope'):
+                _append_batch_event(gen_key, event_name, decision.data)
+        if async_scope and async_scope.get('batch_scope'):
+            if not decision.duplicate:
+                plan_streaming(session_ctx, event_name, decision.data, gen_key)
+            decision.data['_batch_async_scope'] = True
+            decision.data['_replay_only'] = True
         session_ctx["last_seen_at_ns"] = now_ns
         return decision
 
@@ -1891,7 +1900,10 @@ def _prepare_streaming_session_event(
         if session_ctx.get("finalizing"):
             return BufferedEventDecision(None, data, duplicate=True)
         explicit_gen = _generation_key_from_data(data)
-        if event_name in _GENERATION_START_EVENTS:
+        async_scope = active_agent_scope(session_ctx, event_name, data)
+        if async_scope:
+            gen_key = async_scope['generation_key']
+        elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (
                 session_ctx.get("current_generation")
@@ -1961,7 +1973,7 @@ def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation
                                          session_ctx=current, capture_policy=_CAPTURE_POLICY, span_role=role)
                 _apply_operation_status(span, record['event'], record['data'])
             else:
-                _populate_span(span, record['event'], record['data'], ide, session_ctx=current)
+                _populate_span(span, record['event'], record['data'], ide, session_ctx=current, span_role=role)
                 _remember_agent_span_context(session_key, current, record['event'], record['data'], span)
         span.set_attribute('o11y.span.role', role)
         if record['end'] < record['start']:
@@ -2390,6 +2402,8 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
     tool_parents = {(item.get('agent_id'), item['tool_use_id']): item['start_span_id']
                     for item in (session_ctx or {}).get('tool_invocations', [])
                     if item.get('tool_use_id') and item.get('start_span_id')}
+    deferred = []
+    deferred_ids = set(((session_ctx or {}).get('batch_scope_sources') or {}).get(gen_key, []))
     with _span_context(gen_span):
         gen_span.set_attribute("o11y.span.role", "generation")
         gen_span.set_attribute("o11y.client.generation_id", gen_key)
@@ -2425,8 +2439,20 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                 agent_parents[agent_id] = entry['span_id']
             if evt in {'PreToolUse', 'BeforeMCPExecution', 'BeforeShellExecution'} and tool_id:
                 tool_parents[(agent_id, tool_id)] = entry['span_id']
+            role = ('callback' if evt_data.get('_mcp_correlated_evidence') else scope_role(evt))
+            if session_ctx and session_ctx.get('finalizing') and role in {'subagent', 'tool'} and not terminals[idx]:
+                next_ts = session_ctx.get('end_time_ns') or last_ts
+                timing_basis, missing_end = session_ctx.get('end_reason', 'timeout'), True
+            if entry['span_id'] in deferred_ids:
+                continue
+            if (session_ctx and not session_ctx.get('finalizing') and not terminals[idx]
+                    and agent_id and role in {'subagent', 'tool'}):
+                deferred.append({'name': operation_span_name(role, evt, evt_data), 'role': role,
+                                 'event': evt, 'span_id': entry['span_id'], 'trace_id': identity['trace_id'],
+                                 'parent_span_id': parent_id or identity['span_id'], 'start': ts, 'data': evt_data,
+                                 'invocation': tool_id, 'generation_key': gen_key, 'batch_scope': True})
+                continue
             with export_identity(identity['trace_id'], entry['span_id']):
-                role = ('callback' if evt_data.get('_mcp_correlated_evidence') else scope_role(evt))
                 span = tracer.start_span(
                     operation_span_name(role, evt, evt_data), kind=span_kind,
                     attributes=_initial_span_attributes(role, evt, evt_data, batch_model, session_ctx=session_ctx),
@@ -2457,12 +2483,18 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             _apply_operation_status(gen_span, terminal['event'], terminal['data'])
         gen_span.end(end_time=last_ts)
 
+    if deferred:
+        owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
+        _update_session_context(owner, lambda latest: defer_batch_scopes(latest, gen_key, deferred, last_ts))
     success = not flush or _force_flush_provider(authoritative_signal="traces")
     if success:
         if session_ctx is not None:
             session_memory = session_ctx.setdefault("memory", {})
             merge_memory_summaries(session_memory, memory_summary, repo_root=repo_root)
         _clear_batch_events(gen_key)
+        owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
+        if owner:
+            _update_session_context(owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
         try:
             os.remove(identity_path)
         except FileNotFoundError:
@@ -2557,6 +2589,7 @@ def _finalize_session(
     ide: str,
     *,
     flush: bool = True,
+    end_data: Optional[dict] = None,
 ) -> bool:
     """Flush every session-owned batch, emit one root, then clean all state."""
     safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_key)
@@ -2564,7 +2597,9 @@ def _finalize_session(
     with _acquire_lock(finalize_lock):
         current_ctx, _result = _update_session_context(
             session_key,
-            lambda latest: latest.update({'finalizing': True, 'end_time_ns': latest.get('end_time_ns') or time.time_ns()}),
+            lambda latest: latest.update({'finalizing': True,
+                                           'end_time_ns': latest.get('end_time_ns') or (end_data or {}).get('_hook_event_time_ns') or time.time_ns(),
+                                           'end_reason': latest.get('end_reason') or ('session_end' if end_data else 'timeout')}),
         )
         if not current_ctx:
             return True
@@ -2574,7 +2609,7 @@ def _finalize_session(
             # callback log or changing the original observed timestamps.
             if not _emit_streaming_event(tracer, session_key, 'SessionEnd', {
                 'session_id': session_key, '_hook_observed_time_ns': session_ctx['end_time_ns'],
-                '_scope_closure_only': True, '_hook_timeout': True,
+                '_scope_closure_only': True, '_hook_timeout': session_ctx['end_reason'] == 'timeout',
             }, ide, None):
                 return False
         pending = _pending_batch_keys_for_session(session_key, session_ctx)
@@ -2686,6 +2721,7 @@ def main() -> int:
     data = bound_runtime_payload(data, _CAPTURE_POLICY)
     sk = _session_key(data)
     session_ctx = initial_session_ctx if sk == initial_session_key else _load_session_context(sk)
+    async_decision = None
     if sk and session_ctx is None and event_name not in _SESSION_START_EVENTS:
         session_ctx = _create_session_context(sk, data, ide)
     session_ctx = _maybe_bind_session_to_upstream_context(sk, session_ctx, data)
@@ -2710,9 +2746,12 @@ def main() -> int:
             return 0
 
         if sk and event_name not in _GENERATION_END_EVENTS and event_name not in _SESSION_END_EVENTS:
-            _buffer_session_event(sk, event_name, data, ide)
-            _emit_stdout_response(event_name, ide, data)
-            return 0
+            buffered = _buffer_session_event(sk, event_name, data, ide)
+            if not buffered.data.get('_batch_async_scope'):
+                _emit_stdout_response(event_name, ide, data)
+                return 0
+            async_decision = buffered
+            data = buffered.data
 
     try:
         initialized = _init_tracing(
@@ -2756,6 +2795,13 @@ def main() -> int:
         # ── Batch mode: session-level trace hierarchy ──
         if _batch_enabled():
 
+            if async_decision:
+                if async_decision.duplicate:
+                    data['_replay_only'] = True
+                _emit_streaming_event(tracer, sk, event_name, data, ide, async_decision.generation_key)
+                _emit_stdout_response(event_name, ide, data)
+                return 0
+
             # SessionStart: create session context
             if event_name in _SESSION_START_EVENTS:
                 if sk:
@@ -2782,7 +2828,7 @@ def main() -> int:
                         if not any(entry.get("data", {}).get("_hook_event_id") == data.get("_hook_event_id")
                                    for entry in _load_batch_events(key)):
                             _append_batch_event(key, event_name, data)
-                    _finalize_session(tracer, sk, session_ctx, ide)
+                    _finalize_session(tracer, sk, session_ctx, ide, end_data=data)
                 _emit_stdout_response(event_name, ide, data)
                 return 0
 
@@ -2852,7 +2898,7 @@ def main() -> int:
 
         # Clean up session on SessionEnd
         if event_name in _SESSION_END_EVENTS and sk:
-            _finalize_session(tracer, sk, session_ctx, ide)
+            _finalize_session(tracer, sk, session_ctx, ide, end_data=data)
 
         # Flush in streaming mode to ensure spans are exported
         _force_flush_provider()
