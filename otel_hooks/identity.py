@@ -6,7 +6,7 @@ import subprocess
 from typing import Optional
 
 from .parsers.common import _first_present
-from .parsers.events import _CODEX_EVENTS, _WINDSURF_EVENT_ALIASES
+from .parsers.events import _CODEX_EVENTS, _WINDSURF_EVENT_ALIASES, _is_native_antigravity_payload
 
 
 _CANONICAL_IDE_NAMES = {"cursor", "copilot", "claude", "antigravity", "opencode", "windsurf", "zed", "vscode", "gemini", "codex"}
@@ -166,7 +166,13 @@ def _detect_payload_client_name(data: dict, include_session_fallback: bool = Fal
     if isinstance(data.get("agent_action_name"), str) and data["agent_action_name"] in _WINDSURF_EVENT_ALIASES and data.get("trajectory_id"):
         return "windsurf"
 
-    if data.get("conversation_id") or data.get("generation_id"):
+    if data.get("generation_id"):
+        return "cursor"
+
+    if _is_native_antigravity_payload(data):
+        return "antigravity"
+
+    if data.get("conversation_id"):
         return "cursor"
 
     if data.get("transcript_path") or data.get("permission_mode") or data.get("notification_type"):
@@ -232,6 +238,8 @@ def _has_strong_engine_signal(data: dict, resolved_engine: str) -> bool:
         return True
     if resolved_engine == "cursor" and (data.get("conversation_id") or data.get("generation_id")):
         return True
+    if resolved_engine == "antigravity" and _is_native_antigravity_payload(data):
+        return True
     if resolved_engine == "windsurf" and isinstance(data.get("agent_action_name"), str) and data["agent_action_name"] in _WINDSURF_EVENT_ALIASES and data.get("trajectory_id"):
         return True
     if resolved_engine == "codex" and (
@@ -257,6 +265,17 @@ def _resolved_agent_engine(
     if observed:
         return observed
     resolved = _detect_agent_engine(payload)
+    if ide == "gemini" and (payload.get('_hook_original_event') or _get_event_name(payload)) in {
+        'BeforeAgent', 'AfterAgent', 'BeforeModel', 'AfterModel', 'BeforeTool', 'AfterTool',
+        'BeforeToolSelection', 'PreCompress',
+    }:
+        # Provider-specific callback names plus the registered source outweigh
+        # response fields shared by several harnesses. Explicit/native wrapper
+        # evidence still wins, including real Cursor and Codex turn IDs.
+        native_evidence = {key: value for key, value in payload.items()
+                           if key not in {'tool_response', 'last_assistant_message'}}
+        if not resolved or not _has_strong_engine_signal(native_evidence, resolved):
+            return "gemini"
     if resolved and ide and resolved != ide and not _has_strong_engine_signal(payload, resolved):
         resolved = None
     if resolved:

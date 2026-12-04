@@ -130,15 +130,16 @@ not automatically loaded profiles or a configuration inheritance mechanism.
 | Windsurf | [windsurf](../examples/capture/windsurf.example.json) | Native `tool_info.mcp_result.exit_code`, mapped to `hook.tool_response.exit_code` |
 | Copilot | [copilot](../examples/capture/copilot.example.json) | Canonical fields only; JSON-encoded `toolArgs` stays in the log body |
 | OpenCode | [opencode](../examples/capture/opencode.example.json) | Top-level failure exit code emitted by the plugin |
-| Antigravity | [antigravity](../examples/capture/antigravity.example.json) | Tool-response exit code when supplied by a manual compatibility runner |
+| Antigravity | [antigravity](../examples/capture/antigravity.example.json) | Native tool command, step index and execution/idle metadata; compatible-runner result status |
 
 These are starting selections based on the former tool/model field groups,
 not an exhaustive inventory or a promise that every callback supplies them.
-Cursor, Codex and the compatibility runner share the same tool-response shape,
-so their snippets deliberately match. Gemini's original model field is optional
+Cursor and Codex share the same tool-response shape, so their snippets deliberately
+match. Gemini's original model field is optional
 source evidence alongside the canonical model. Copilot arguments are parsed for
 canonical command and file/path attributes without selecting the encoded string
-as a span attribute. Antigravity still requires a manual runner.
+as a span attribute. Antigravity supports native hook registration and also accepts
+legacy compatible-runner payloads.
 
 All snippets keep full JSON logs when used with either Reflect example. Edit
 `span_include`, limits and mappings for additional fields found in your logs;

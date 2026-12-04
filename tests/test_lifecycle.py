@@ -4,7 +4,7 @@ import hashlib
 import pytest
 
 from otel_hooks.lifecycle import (
-    SessionEventDeduplicator, ToolInvocationCorrelator, correlate_claude_subagent_launch,
+    SessionEventDeduplicator, ToolInvocationCorrelator, correlate_native_subagent_launch,
 )
 
 
@@ -61,7 +61,7 @@ def _native_agent_launch_state(*, owner='outer', provider='claude'):
 
 
 def _claim_native_launch(state, **fields):
-    return correlate_claude_subagent_launch(
+    return correlate_native_subagent_launch(
         state, 'claude', 'SubagentStart', {'agent_id': 'child', **fields}, 2, ttl_seconds=86400,
     )
 
@@ -124,7 +124,7 @@ def test_claude_launch_requires_a_known_open_distinct_owner(owner):
 
 def test_expired_claude_launch_cannot_supply_parentage():
     state = _native_agent_launch_state()
-    prepared = correlate_claude_subagent_launch(
+    prepared = correlate_native_subagent_launch(
         state, 'claude', 'SubagentStart', {'agent_id': 'child'}, 3_000_000_000, ttl_seconds=1,
     )
     assert 'parent_agent_id' not in prepared

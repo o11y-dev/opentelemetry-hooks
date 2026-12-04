@@ -2,6 +2,12 @@
   "capture": {
     "mode": "full",
     "span_include": [
+      "tool_call.args.command_line",
+      "step_idx",
+      "execution_num",
+      "termination_reason",
+      "fully_idle",
+      "continuation_active",
       "tool_response.exit_code"
     ]
   }

@@ -2,7 +2,7 @@
 
 Collect AI coding-agent hook callbacks as OpenTelemetry spans and optional logs.
 Use one configuration across Cursor, Claude Code, Codex, Gemini CLI, GitHub
-Copilot, Windsurf and OpenCode, then send OTLP to your collector or backend.
+Copilot, Windsurf, OpenCode and Antigravity, then send OTLP to your collector or backend.
 
 This project is **beta**. It observes the callbacks a harness exposes. Hooks do
 not guarantee complete model-call, token, billing or transcript coverage.
@@ -40,10 +40,12 @@ requires trust. Installing the package alone does not register callbacks.
 | Copilot CLI | `copilot` | `~/.copilot/hooks/otel-hooks.json` |
 | Windsurf | `windsurf` | `~/.codeium/windsurf/hooks.json` |
 | OpenCode | `opencode` | `~/.config/opencode/plugins/otel-hook.ts` |
+| Antigravity CLI | `antigravity` | `~/.gemini/config/hooks.json` |
 
 Copilot repository/cloud hooks use `.github/hooks/otel-hooks.json` with
-`--no-global`. Antigravity and compatible runners require manual integration;
-see [examples](examples/). Native Windows is supported; use Python 3.12+ and
+`--no-global`. Antigravity project hooks use `.agents/hooks.json`; setup preserves
+other named hook groups. Compatible runners can use manual integration; see
+[examples](examples/). Native Windows is supported; use Python 3.12+ and
 ensure `otel-hook` is on the harness's PATH. No Bash wrapper is required.
 
 ## Configure once

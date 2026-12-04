@@ -108,8 +108,8 @@ class SessionEventDeduplicator:
         """Apply event-specific keys without owning correlation state."""
         if invocation_id:
             return self.seen(f"tool:{event_name}:{invocation_id}")
-        if event_name in _GENERATION_END_EVENTS and self.generation_key:
-            return self.seen(f"generation-end:{event_name}:{self.generation_key}")
+        if event_name in _GENERATION_END_EVENTS and self.generation_key and not data.get('_hook_generation_pending'):
+            return self.seen(f"generation-end:{event_name}:{self.generation_key}:{data.get('agent_id') or data.get('subagent_id') or ''}")
         if event_name not in _MCP_EVENTS:
             event_id = data.get("_hook_event_id")
             if event_id and event_name in {
@@ -132,7 +132,7 @@ class SessionEventDeduplicator:
         return False
 
 
-def correlate_claude_subagent_launch(
+def correlate_native_subagent_launch(
     session_ctx: dict, ide: str, event_name: str, data: dict, now_ns: int, *, ttl_seconds: int,
 ) -> dict:
     """Claim a unique native launch before allocating its child's generation.
@@ -140,7 +140,7 @@ def correlate_claude_subagent_launch(
     Callers hold the session-state lock. Native starts omit their launch ID, so
     ambiguous launches remain unmatched rather than choosing by order or type.
     """
-    if ide != 'claude' or event_name != 'SubagentStart' or not data.get('agent_id'):
+    if ide not in {'claude', 'codex'} or event_name != 'SubagentStart' or not data.get('agent_id'):
         return data
     _prune_session_event_state(session_ctx, now_ns, ttl_seconds)
     prepared = {key: value for key, value in data.items() if key not in {
@@ -162,16 +162,20 @@ def correlate_claude_subagent_launch(
     if existing:
         # An earlier unmatched start cannot consume a later launch on replay.
         return prepared
-    candidates = [item for item in session_ctx.get('tool_invocations', [])
-                  if item.get('provider') == 'claude' and item.get('tool_name') == 'Agent'
-                  and item.get('state') == 'open' and not item.get('invoked_agent_id')]
+    launches = [item for item in session_ctx.get('tool_invocations', [])
+                if item.get('provider') == ide and item.get('tool_name') == {'claude': 'Agent', 'codex': 'spawn_agent'}[ide]]
+    completed = [item for item in launches if ide == 'codex' and item.get('spawned_agent_id') == child_id]
+    candidates = completed or [item for item in launches
+                               if item.get('state') == 'open' and not item.get('invoked_agent_id')]
     if len(candidates) != 1:
         return prepared
     launch = candidates[0]
+    if launch.get('invoked_agent_id') not in (None, child_id):
+        return prepared
     parent = launch.get('agent_id') or session_ctx.get('root_agent_id')
     if not parent or parent == child_id or not launch.get('generation_key'):
         return prepared
-    if launch.get('agent_id') and not any(item.get('agent_id') == parent and item.get('state') == 'open'
+    if launch.get('agent_id') and not any(item.get('agent_id') == parent and (completed or item.get('state') == 'open')
                                           for item in session_ctx.get('agent_invocations', [])):
         return prepared
     if explicit_parent and explicit_parent != parent:
@@ -180,8 +184,9 @@ def correlate_claude_subagent_launch(
     prepared['parent_agent_id'] = parent
     prepared['_hook_launch_tool_use_id'] = launch['tool_use_id']
     prepared['_hook_launch_generation_key'] = launch['generation_key']
-    prepared['_hook_launch_source'] = 'unique_open_agent_launch'
-    prepared['_hook_parent_agent_id_source'] = 'provider' if explicit_parent else 'unique_open_agent_launch'
+    source = 'native_spawn_result' if completed else 'unique_open_agent_launch'
+    prepared['_hook_launch_source'] = source
+    prepared['_hook_parent_agent_id_source'] = 'provider' if explicit_parent else source
     return prepared
 
 
@@ -429,6 +434,8 @@ class ToolInvocationCorrelator:
             ).prepare(event_name, prepared)
             return self._decision(prepared, duplicate=duplicate)
 
+        if self.ide == 'gemini' and not prepared.get('tool_use_id'):
+            prepared = self._correlate_idless_gemini_tool(event_name, prepared)
         invocation_id = prepared.get("tool_use_id")
         if self._is_duplicate(event_name, prepared, invocation_id):
             return self._decision(prepared, duplicate=True)
@@ -460,6 +467,22 @@ class ToolInvocationCorrelator:
     def _is_duplicate(self, event_name: str, data: dict, invocation_id: Optional[str]) -> bool:
         return self.deduplicator.is_duplicate(event_name, data, invocation_id)
 
+    def _correlate_idless_gemini_tool(self, event_name, data):
+        original = data.get('_hook_original_event')
+        if event_name == 'PreToolUse' and original == 'BeforeTool' and _event_tool_key(data):
+            return {**data, 'tool_use_id': 'hook:' + str(uuid.uuid4()), '_hook_tool_id_source': 'hook'}
+        if event_name != 'PostToolUse' or original != 'AfterTool':
+            return data
+        _prune_session_event_state(self.session_ctx, self.now_ns, self.ttl_seconds)
+        fingerprint = (data.get('_payload_facts') or {}).get('tool_input', {}).get('sha256')
+        candidates = [item for item in self.invocations
+                      if fingerprint and item.get('provider') == 'gemini' and item.get('state') == 'open'
+                      and item.get('tool_key') == _event_tool_key(data)
+                      and item.get('tool_input_sha256') == fingerprint]
+        if len(candidates) != 1:
+            return data
+        return {**data, 'tool_use_id': candidates[0]['tool_use_id'], '_hook_tool_id_source': 'hook'}
+
     def _record_open_tool(self, data: dict, invocation_id: str) -> None:
         if any(item.get("tool_use_id") == invocation_id for item in self.invocations):
             return
@@ -470,6 +493,7 @@ class ToolInvocationCorrelator:
             "agent_id": data.get("agent_id"),
             "tool_name": data.get("tool_name"),
             "tool_key": _event_tool_key(data),
+            "tool_input_sha256": (data.get('_payload_facts') or {}).get('tool_input', {}).get('sha256'),
             "mcp_server": server,
             "mcp_tool": tool,
             "is_mcp": bool(server or tool),
@@ -533,6 +557,9 @@ class ToolInvocationCorrelator:
         if invocation is None:
             return data
         prepared = _merge_invocation_data(data, invocation)
+        if (self.ide == "codex" and invocation.get("provider") == "codex"
+                and invocation.get("tool_name") == "spawn_agent" and data.get("_hook_spawned_agent_id")):
+            invocation.setdefault("spawned_agent_id", data["_hook_spawned_agent_id"])
         invocation["state"] = "closed"
         invocation["updated_at_ns"] = self.now_ns
         if event_name == "PostToolUseFailure":

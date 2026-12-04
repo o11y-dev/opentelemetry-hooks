@@ -63,6 +63,22 @@ _WINDSURF_EVENT_ALIASES = {
 }
 
 
+_ANTIGRAVITY_NATIVE_EVENTS = frozenset({
+    "SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation", "Stop",
+})
+
+
+def _is_native_antigravity_payload(data: dict) -> bool:
+    """Recognize native hook metadata without treating every conversation ID as a provider signal."""
+    event = data.get("hookEventName")
+    return (
+        isinstance(event, str) and event in _ANTIGRAVITY_NATIVE_EVENTS
+        and isinstance(data.get("conversationId"), str)
+        and bool(data["conversationId"])
+        and any(key in data for key in ("workspacePaths", "artifactDirectoryPath", "toolCall", "invocationNum", "executionNum"))
+    )
+
+
 _INPUT_ALIASES = {
     "subagentId": "subagent_id",
     "parentConversationId": "parent_conversation_id",
@@ -134,6 +150,7 @@ _INPUT_ALIASES = {
     "stopHookActive": "stop_hook_active",
     "isInterrupt": "is_interrupt",
     "hookEventType": "hook_event_type",
+    "hookEventName": "hook_event_name",
     "clientVersion": "client_version",
     "ideVersion": "ide_version",
     "appVersion": "app_version",

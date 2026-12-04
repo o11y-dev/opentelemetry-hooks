@@ -34,6 +34,7 @@ task_id source notification_type error_type error_code from_model to_model
 requested_model context_tokens context_usage_percent context_window_size
 message_count messages_to_compact is_first_compaction load_reason expansion_type
 command_name command_source timestamp timestamp_ms timestamp_ns prompt_cache_warm
+invocation_num initial_num_steps step_idx execution_num termination_reason fully_idle continuation_active
 cache_ttl estimated_cache_write_usd background_tasks session_crons
 trace_id span_id parent_span_id trace_flags traceparent tracestate
 native_trace_id native_span_id native_parent_span_id native_source
@@ -47,12 +48,15 @@ duration duration_ms exit_code loop_count index context_tokens context_usage_per
 context_window_size message_count messages_to_compact timestamp_ms timestamp_ns
 estimated_cache_write_usd input_tokens prompt_tokens output_tokens completion_tokens
 total_tokens cache_read_tokens cache_write_tokens cache_read_input_tokens
+invocation_num initial_num_steps step_idx execution_num
 cache_creation_input_tokens cache_write_input_tokens cache_creation_tokens cached_input_tokens reasoning_tokens cached_tokens temperature
 top_p top_k max_tokens frequency_penalty presence_penalty seed
 """.split())
-_BOOLEAN = {"is_partial", "truncated", "is_interrupt", "stop_hook_active", "final", "is_first_compaction", "prompt_cache_warm"}
+_BOOLEAN = {"is_partial", "truncated", "is_interrupt", "stop_hook_active", "final", "is_first_compaction", "prompt_cache_warm",
+            "fully_idle", "continuation_active"}
 _MISSING = object()
-_NATIVE_METADATA = {'tool_info.mcp_server_name', 'tool_info.mcp_tool_name', 'llm_request.model'}
+_NATIVE_METADATA = {'tool_info.mcp_server_name', 'tool_info.mcp_tool_name', 'llm_request.model',
+                    'tool_call.id', 'tool_call.name'}
 _IDENTITIES = set('''
 session_id conversation_id generation_id turn_id trajectory_id execution_id event_id
 hook_event_id callback_id tool_id tool_use_id tool_call_id call_id subagent_id

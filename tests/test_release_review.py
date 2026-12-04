@@ -589,3 +589,77 @@ def test_private_provider_failure_flag_cannot_set_operation_status(runtime):
     send('PostToolUse', 30, tool_name='read', tool_use_id='call')
     send('Stop', 40)
     assert all(span.status.status_code.name != 'ERROR' for span in exporter.get_finished_spans())
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_opencode_idle_keeps_session_open_until_native_deletion(runtime, monkeypatch, batch):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: 'opencode')
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
+    send('SessionStart', 10, source_app='OpenCode')
+    for index, base in enumerate((20, 60)):
+        send('UserPromptSubmit', base, source_app='OpenCode')
+        send('PreToolUse', base + 10, source_app='OpenCode', tool_name='bash', tool_id=f'call-{index}')
+        send('PostToolUse', base + 20, source_app='OpenCode', tool_name='bash', tool_id=f'call-{index}')
+        # OpenCode session.idle ends a turn, not the persistent session.
+        send('Stop', base + 30, source_app='OpenCode', status='idle')
+        assert not by_role(exporter, 'session')
+        assert hook._load_session_context('s') is not None
+    send('SessionEnd', 110, source_app='OpenCode')  # native session.deleted
+    roots = by_role(exporter, 'session')
+    assert len(roots) == 1
+    assert (roots[0].start_time, roots[0].end_time) == (10, 110)
+    assert len(by_role(exporter, 'generation')) == 2
+    identities = {span.context.span_id for span in exporter.get_finished_spans()}
+    assert all(span.parent is None or span.parent.span_id in identities for span in exporter.get_finished_spans())
+    assert all(span.attributes['o11y.client.name'] == 'opencode' for span in exporter.get_finished_spans())
+    assert hook._load_session_context('s') is None
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_journaled_session_callback_keeps_native_span_link(runtime, monkeypatch, batch):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
+    send('SessionStart', 10, native_trace_id='1234567890abcdef1234567890abcdef',
+         native_span_id='1234567890abcdef', native_source='native-client')
+    send('UserPromptSubmit', 20)
+    send('Stop', 30)
+    send('SessionEnd', 40)
+    observed = next(span for span in by_role(exporter, 'callback') if span.name.endswith('.SessionStart'))
+    assert len(observed.links) == 1
+    assert observed.links[0].context.trace_id == int('1234567890abcdef1234567890abcdef', 16)
+    assert observed.links[0].context.span_id == int('1234567890abcdef', 16)
+
+
+@pytest.mark.parametrize('provider', [
+    'claude', 'cursor', 'windsurf', 'copilot', 'gemini', 'codex', 'opencode', 'antigravity',
+])
+@pytest.mark.parametrize('batch', [True, False])
+def test_closed_execution_preserves_terminal_observations_and_namespace(runtime, monkeypatch, provider, batch):
+    _, exporter, send, root = runtime
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: provider)
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
+    send('SessionStart', 10)
+    send('UserPromptSubmit', 20)
+    send('Stop', 30)
+    send('SessionEnd', 40)
+    send('SessionEnd', 50)
+    roots = by_role(exporter, 'session')
+    assert len(roots) == 1
+    terminals = [span for span in by_role(exporter, 'callback') if span.name.endswith('.SessionEnd')]
+    assert [(span.start_time, span.end_time) for span in terminals] == [(40, 40), (50, 50)]
+    assert len({span.attributes['o11y.client.hook.event_id'] for span in terminals}) == 2
+    assert all(span.parent.span_id == roots[0].context.span_id for span in terminals)
+    assert hook._load_session_context('s') is None
+    closed = hook._load_closed_session('s', provider)
+    assert closed['session_span_id'] == f'{roots[0].context.span_id:016x}'
+    other = 'claude' if provider != 'claude' else 'gemini'
+    assert hook._load_closed_session('s', other) is None
+    with monkeypatch.context() as isolated:
+        isolated.setattr(hook, '_SESSION_DIR', str(root / 'other-policy' / 'sessions'))
+        assert hook._load_closed_session('s', provider) is None
+    # A first observation may still be a terminal from a partially captured
+    # execution. Only a previously accepted root supplies closure evidence.
+    send('SessionEnd', 60, session_id='partial')
+    assert len(by_role(exporter, 'session')) == 2
+    assert hook._load_session_context('partial') is None

@@ -109,7 +109,7 @@ trace and log instrumentation scopes carry its installed package version.
 | `o11y.span.role` | string | `callback`, `generation`, `tool`, `subagent`, or `session`; distinguishes observations from operation scopes in buffered and streaming modes |
 | `o11y.time.event_ns` | integer, Unix nanoseconds | Explicit callback `timestamp_ns`, otherwise original hook observation time |
 | `o11y.time.observed_ns` | integer, Unix nanoseconds | Time this hook first received the callback |
-| `o11y.timing.basis` | string | `matching_callback`, `next_callback`, `observation`, `hook_execution`, `generation_end`, `session_end`, `timeout`, or `state_limit` |
+| `o11y.timing.basis` | string | `matching_callback`, `next_callback`, `observation`, `hook_execution`, `generation_end`, `session_end`, `maintenance_timeout`, `timeout`, or `state_limit` |
 | `o11y.timing.inferred` | boolean | Boundary lacks a matching callback |
 | `o11y.timing.missing_end` | boolean | An expected terminal callback was not observed |
 | `o11y.timing.end_before_start` | boolean | Observed clock ordering is inverted; original endpoints are retained |
@@ -124,6 +124,9 @@ trace and log instrumentation scopes carry its installed package version.
 | `o11y.capture.shortened_or_dropped_fields` | integer, fields | Canonical/extracted span fields shortened or omitted by the shared attribute budget |
 | `o11y.result.completeness` | string | `partial` / `complete`, only for an explicit `is_partial` callback fact |
 | `o11y.result.provider_truncated` | boolean | Explicit provider `truncated` fact, independent of local preview limits |
+
+Session scopes closed by maintenance use `maintenance_timeout` with inferred and
+missing-end markers. This does not create a native `SessionEnd` callback.
 
 For conversation facts and canonical `tool_input`, `tool_output`, `tool_response`,
 `mcp_input`, and `mcp_output` payloads, the `o11y.client.<label>` family includes:

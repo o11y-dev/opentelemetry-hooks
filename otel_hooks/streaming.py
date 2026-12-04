@@ -117,14 +117,16 @@ def plan(state, event, data, generation_key):
                        'trace_id': trace_id, 'parent_span_id': parent, 'start': now,
                        'end': now, 'basis': 'observation', 'data': data,
                        'generation_key': generation_key, 'batch_delivery': batch_delivery})
-    if event in {'Stop', 'StopFailure', 'Interrupt', 'AfterAgent', 'SessionEnd'}:
+    if event in {'Stop', 'StopFailure', 'Interrupt', 'AfterAgent', 'SessionEnd'} and not data.get('_hook_generation_pending'):
         # Async subagents can outlive a generation. Close only the observed branch.
         for scope in list(pending):
+            if scope['event'] == 'SubagentStart' and event != 'SessionEnd':
+                continue  # Dedicated SubagentStop can arrive after the child's turn Stop.
             if event == 'SessionEnd' or branch(scope['data']) == branch(data):
                 outbox.append(dict(scope, end=now, basis='timeout' if data.get('_hook_timeout') else 'session_end' if event == 'SessionEnd' else 'generation_end',
                                    missing=True, scope_only=not scope.get('batch_scope')))
                 pending.remove(scope)
-        keys = list(generations) if event == 'SessionEnd' else [generation_key]
+        keys = list(generations) if event == 'SessionEnd' else [] if data.get('_hook_agent_branch') else [generation_key]
         for key in keys:
             if key in generations:
                 finished.append(key)

@@ -12,7 +12,7 @@ from typing import Optional
 import click
 
 from otel_hooks.parsers.common import _safe_bool
-from otel_hooks.parsers.events import _CODEX_EVENTS, _COPILOT_EVENTS, _WINDSURF_EVENT_ALIASES
+from otel_hooks.parsers.events import _CODEX_EVENTS, _COPILOT_EVENTS, _WINDSURF_EVENT_ALIASES, _ANTIGRAVITY_NATIVE_EVENTS
 from otel_hooks.workspace import _find_repo_root
 
 
@@ -214,6 +214,8 @@ def _detect_available_agents() -> list:
         found.append("windsurf")
     if os.path.isdir(os.path.join(home, ".codex")) or shutil.which("codex"):
         found.append("codex")
+    if os.path.isdir(os.path.join(home, ".gemini", "antigravity-cli")) or shutil.which("agy"):
+        found.append("antigravity")
     return found
 
 
@@ -356,6 +358,35 @@ def setup_windsurf(global_: bool = True, cwd: str = ".") -> None:
 
     _write_json_file(hooks_path, doc)
     _log_setup_result("windsurf", hooks_path, added, updated, skipped)
+
+
+def setup_antigravity(global_: bool = True, cwd: str = ".") -> None:
+    """Merge the native named-hook group without changing other customizations."""
+    path = (os.path.join(os.path.expanduser("~"), ".gemini", "config", "hooks.json") if global_
+            else os.path.join(_find_repo_root(cwd), ".agents", "hooks.json"))
+    doc = _load_json_file(path)
+    group = doc.setdefault("opentelemetry-hooks", {})
+    if not isinstance(group, dict):
+        raise click.ClickException("opentelemetry-hooks must be a hook-definition object")
+    added, updated, skipped = [], [], []
+    for event in sorted(_ANTIGRAVITY_NATIVE_EVENTS):
+        entries = group.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise click.ClickException(f"{event} must be a list of hook handlers")
+        matcher = event in {"PreToolUse", "PostToolUse"}
+        handlers = [hook for entry in entries for hook in (entry.get("hooks", []) if matcher else [entry])]
+        owned = [hook for hook in handlers if "otel-hook" in hook.get("command", "") or "otel_hook" in hook.get("command", "")]
+        if owned:
+            changed = False
+            for hook in owned:
+                changed = _configure_managed_hook_command(hook, "antigravity") or changed
+            (updated if changed else skipped).append(event)
+        else:
+            hook = {"type": "command", "command": _hook_cmd_for_agent("antigravity")}
+            entries.append({"matcher": "", "hooks": [hook]} if matcher else hook)
+            added.append(event)
+    _write_json_file(path, doc)
+    _log_setup_result("antigravity", path, added, updated, skipped)
 
 
 def setup_claude(global_: bool = True, cwd: str = ".") -> None:
@@ -620,6 +651,8 @@ def setup_agent(agent: str, global_: bool = True, cwd: str = ".") -> None:
         setup_codex(global_=global_, cwd=cwd)
     elif agent == "opencode":
         setup_opencode(global_=global_, cwd=cwd)
+    elif agent == "antigravity":
+        setup_antigravity(global_=global_, cwd=cwd)
     else:
         raise ValueError(f"Unknown agent: {agent}")
 
@@ -658,6 +691,7 @@ def _runtime(ctx: click.Context):
 @click.option("--gemini", "hook_source", flag_value="gemini", help="Run hook as Gemini CLI.")
 @click.option("--codex", "hook_source", flag_value="codex", help="Run hook as Codex CLI.")
 @click.option("--opencode", "hook_source", flag_value="opencode", help="Run hook as OpenCode.")
+@click.option("--antigravity", "hook_source", flag_value="antigravity", help="Run hook as Antigravity.")
 @click.option("--event", "hook_event", default=None, help="Hook event name for runners that omit it from stdin.")
 @click.option("--managed", is_flag=True, help="Run a machine-managed registration.")
 @click.option("--registration-scope", type=click.Choice(["user"]), default=None, help="Run a managed user registration.")
@@ -678,7 +712,7 @@ def cli(ctx: click.Context, hook_source: Optional[str], hook_event: Optional[str
 @cli.command("setup")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(["cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode"]),
+    type=click.Choice(["cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode", "antigravity"]),
     multiple=True,
     help="Agent to configure. Omit to auto-detect all available agents.",
 )
@@ -690,7 +724,7 @@ def setup_cmd(agents: tuple, global_: bool, cwd: str) -> None:
     """Register otel-hook in one or more AI agent configs."""
     targets = list(agents) or _detect_available_agents()
     if not targets:
-        click.echo("No agents detected. Use --agent cursor|windsurf|claude|copilot|gemini|codex|opencode to specify one.", err=True)
+        click.echo("No agents detected. Use --agent cursor|windsurf|claude|copilot|gemini|codex|opencode|antigravity to specify one.", err=True)
         raise SystemExit(1)
     errors = []
     for agent in targets:
@@ -703,7 +737,7 @@ def setup_cmd(agents: tuple, global_: bool, cwd: str) -> None:
         raise SystemExit(1)
 
 
-_SUPPORTED_AGENTS = ("cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode")
+_SUPPORTED_AGENTS = ("cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode", "antigravity")
 
 
 def _agent_config_paths(global_: bool, cwd: str) -> dict[str, str]:
@@ -724,7 +758,21 @@ def _agent_config_paths(global_: bool, cwd: str) -> dict[str, str]:
             if global_
             else os.path.join(repo_root, ".opencode", "plugins", _OPENCODE_PLUGIN_FILENAME)
         ),
+        "antigravity": (os.path.join(home, ".gemini", "config", "hooks.json") if global_
+                        else os.path.join(repo_root, ".agents", "hooks.json")),
     }
+
+
+def _registration_hooks(agent: str, doc: dict) -> dict:
+    if agent != "antigravity":
+        return doc.get("hooks", {})
+    hooks = {}
+    for group in doc.values():
+        if isinstance(group, dict) and group.get("enabled") is not False:
+            for event, entries in group.items():
+                if isinstance(entries, list):
+                    hooks.setdefault(event, []).extend(entries)
+    return hooks
 
 
 def _registered_hook_events(agent: str, path: str) -> list[str]:
@@ -733,7 +781,7 @@ def _registered_hook_events(agent: str, path: str) -> list[str]:
     if not os.path.exists(path):
         return []
     doc = _load_json_file(path)
-    hooks = doc.get("hooks", {})
+    hooks = _registration_hooks(agent, doc)
     enabled = set()
     for event_name, entries in hooks.items():
         for entry in entries if isinstance(entries, list) else []:
@@ -1010,7 +1058,7 @@ def doctor_cmd(ctx: click.Context, agents: tuple, global_: bool, cwd: str, json_
 @cli.command("diagnose")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(["cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode"]),
+    type=click.Choice(list(_SUPPORTED_AGENTS)),
     multiple=True,
     help="Agent to check. Omit to check all.",
 )
@@ -1033,7 +1081,7 @@ def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
             click.echo(f"  · [{agent}] Not found ({path})")
             continue
         doc = _load_json_file(path)
-        hooks = doc.get("hooks", {})
+        hooks = _registration_hooks(agent, doc)
         count = 0
         for entries in hooks.values():
             for entry in (entries if isinstance(entries, list) else []):
@@ -1054,7 +1102,7 @@ def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
 @cli.command("uninstall")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(["cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode"]),
+    type=click.Choice(list(_SUPPORTED_AGENTS)),
     multiple=True,
     required=True,
 )
@@ -1064,6 +1112,40 @@ def uninstall_cmd(agents: tuple, global_: bool, cwd: str) -> None:
     """Remove otel-hook entries from agent configs."""
     home = os.path.expanduser("~")
     for agent in agents:
+        if agent == "antigravity":
+            path = _agent_config_paths(global_, cwd)[agent]
+            doc = _load_json_file(path)
+            removed = 0
+            for name, group in list(doc.items()):
+                if not isinstance(group, dict):
+                    continue
+                for event in _ANTIGRAVITY_NATIVE_EVENTS:
+                    entries = group.get(event)
+                    if not isinstance(entries, list):
+                        continue
+                    surviving = []
+                    for entry in entries:
+                        if "hooks" in entry:
+                            handlers = entry["hooks"]
+                            retained = [h for h in handlers if "otel-hook" not in h.get("command", "") and "otel_hook" not in h.get("command", "")]
+                            removed += len(handlers) - len(retained)
+                            if retained:
+                                surviving.append({**entry, "hooks": retained})
+                        elif "otel-hook" in entry.get("command", "") or "otel_hook" in entry.get("command", ""):
+                            removed += 1
+                        else:
+                            surviving.append(entry)
+                    if surviving:
+                        group[event] = surviving
+                    else:
+                        group.pop(event)
+                if not group:
+                    doc.pop(name)
+            if removed:
+                _write_json_file(path, doc)
+            click.echo(f"  {'✓' if removed else '·'} [antigravity] Removed {removed} entries ({path})")
+            continue
+
         if agent == "opencode":
             path = (
                 os.path.join(home, ".config", "opencode", "plugins", _OPENCODE_PLUGIN_FILENAME)

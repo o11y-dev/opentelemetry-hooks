@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from otel_hooks import bootstrap, enrichment
+from otel_hooks.session_ownership import NativeSessionOwners
 from otel_hooks.streaming import plan as plan_streaming, active_agent_scope, batch_delivery_scope, defer_batch_scopes
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
 from otel_hooks.timing import (
@@ -36,7 +37,7 @@ from otel_hooks.timing import (
     boundaries as boundaries, matching_terminal as matching_terminal,
 )
 from otel_hooks.lifecycle import (
-    BufferedEventDecision, ToolInvocationCorrelator, enrich_buffered_event, correlate_claude_subagent_launch,
+    BufferedEventDecision, ToolInvocationCorrelator, enrich_buffered_event, correlate_native_subagent_launch,
 )
 from otel_hooks.workspace import _collect_repository_attributes, _resolve_repository_context
 from otel_hooks.identity import (
@@ -438,6 +439,20 @@ def _cleanup_state() -> None:
         return
 
     cutoff = now - ttl
+    closed_dir = os.path.join(os.path.dirname(_SESSION_DIR), 'closed')
+    if os.path.isdir(closed_dir):
+        for name in os.listdir(closed_dir):
+            path = os.path.join(closed_dir, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    with open(path, encoding='utf-8') as stream:
+                        closed = json.load(stream)
+                    if isinstance(closed, dict) and isinstance(closed.get('session_id'), str):
+                        with _acquire_lock(_session_lock_path(closed['session_id'])):
+                            if os.path.getmtime(path) < cutoff:
+                                os.remove(path)
+            except (OSError, ValueError, TypeError):
+                continue
     # Session files must survive until _flush_stale_sessions can emit their
     # pending generations and root span.  Only remove old orphan batches here.
     if os.path.isdir(_BATCH_DIR):
@@ -446,7 +461,7 @@ def _cleanup_state() -> None:
             try:
                 if not os.path.isfile(path) or os.path.getmtime(path) >= cutoff:
                     continue
-                if name.endswith('.quarantine.json'):
+                if name.endswith(('.quarantine.json', '.session-export.json')):
                     continue
                 if name.endswith('.identity.json') and os.path.exists(path.removesuffix('.identity.json')):
                     continue
@@ -1407,6 +1422,85 @@ def _session_path(session_key: str) -> str:
     return os.path.join(_SESSION_DIR, f"{safe_key}.json")
 
 
+def _closed_session_path(session_key, ide):
+    # Policy isolation follows the active session directory; native IDs are
+    # hashed so unusual provider identifiers cannot become filesystem paths.
+    key = _hash_text(json.dumps([ide, session_key], separators=(',', ':')))
+    return os.path.join(os.path.dirname(_SESSION_DIR), 'closed', key + '.json')
+
+
+def _closed_root_identity(context):
+    return {key: context[key] for key in (
+        'session_id', 'session_span_id', 'trace_id', 'trace_flags', 'tracestate',
+        'root_agent_id', 'root_agent_id_source', 'conversation_id', 'ide',
+        'agent_engine', 'agent_engine_confirmed', 'execution_epoch',
+        'start_time_ns', 'end_time_ns',
+    ) if key in context}
+
+
+def _load_closed_session(session_key, ide):
+    path = _closed_session_path(session_key, ide)
+    try:
+        ttl = _state_ttl_seconds()
+        if ttl > 0 and time.time() - os.path.getmtime(path) > ttl:
+            return None
+        with open(path, encoding='utf-8') as stream:
+            context = json.load(stream)
+        if (isinstance(context, dict) and context.get('ide') == ide
+                and ProviderEventAdapter._native_trace_id(context.get('trace_id'))
+                and ProviderEventAdapter._native_span_id(context.get('session_span_id'))
+                and type(context.get('execution_epoch', 0)) is int and context.get('execution_epoch', 0) >= 0
+                and type(context.get('start_time_ns')) is int and context['start_time_ns'] > 0):
+            return context
+        return None
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _remember_closed_session(session_key, context):
+    ide = context.get('ide', 'unknown')
+    prior = _load_closed_session(session_key, ide)
+    def order(ctx):
+        return (ctx.get('execution_epoch', 0), ctx.get('start_time_ns', 0))
+    if not prior or order(context) >= order(prior):
+        _atomic_write_json(_closed_session_path(session_key, ide), _closed_root_identity(context))
+
+
+def _queue_closed_session_observation(session_key, ide, context, event, data):
+    record = {'context': _closed_root_identity(context), 'session_id': session_key,
+              'ide': ide, 'event': event, 'data': data, 'span_id': new_span_id(),
+              'timestamp_ns': data['_hook_event_time_ns']}
+    path = os.path.join(os.path.dirname(_SESSION_DIR), 'closed-events', record['span_id'] + '.json')
+    _atomic_write_json(path, record)
+
+
+def _prepare_session_observation(session_key, ide, event, data, initial_context):
+    """Select a terminal's execution before a concurrent new start can own it."""
+    with _acquire_lock(_session_lock_path(session_key)):
+        latest = _load_session_context(session_key)
+        closed = _load_closed_session(session_key, ide)
+        target = None
+        if event in _SESSION_END_EVENTS:
+            if (initial_context and initial_context.get('ide') == ide and latest
+                    and _execution_owner(initial_context) != _execution_owner(latest)):
+                target = initial_context
+            elif latest is None:
+                target = closed
+            elif (closed and data['_hook_event_time_ns'] < latest.get('start_time_ns', 0)
+                  and data['_hook_event_time_ns'] >= closed.get('start_time_ns', 0)):
+                target = closed
+        if target:
+            _queue_closed_session_observation(session_key, ide, target, event, data)
+            return target, True
+        if latest is None:
+            latest = _new_session_context(data, ide)
+            latest['session_id'] = session_key
+            if closed:
+                latest['execution_epoch'] = closed.get('execution_epoch', 0) + 1
+            _atomic_write_json(_session_path(session_key), latest)
+        return latest, False
+
+
 def _new_session_context(data: dict, ide: str) -> dict:
     """Build a new session context without writing it."""
     upstream_ctx = _resolve_upstream_trace_context(data)
@@ -1501,6 +1595,8 @@ def _maybe_enrich_session_context(session_key: Optional[str], session_ctx: Optio
         return session_ctx
 
     def mutate(latest: dict) -> None:
+        if _execution_owner(latest) != _execution_owner(session_ctx):
+            return
         repo_ctx = _resolve_repository_context(data, session_ctx=latest)
         for key in (
             "repo_root",
@@ -1521,7 +1617,7 @@ def _maybe_enrich_session_context(session_key: Optional[str], session_ctx: Optio
             normalize_memory_summary(latest["memory"], repo_root=repo_root)
 
     latest, _result = _update_session_context(session_key, mutate)
-    return latest or session_ctx
+    return latest if latest and _execution_owner(latest) == _execution_owner(session_ctx) else session_ctx
 
 
 def _maybe_bind_session_to_upstream_context(session_key: Optional[str], session_ctx: Optional[dict], data: dict) -> Optional[dict]:
@@ -1532,6 +1628,8 @@ def _maybe_bind_session_to_upstream_context(session_key: Optional[str], session_
         return session_ctx
 
     def mutate(latest: dict) -> None:
+        if _execution_owner(latest) != _execution_owner(session_ctx):
+            return
         if latest.get("context_origin") == "upstream" or latest.get("identity_committed"):
             return
         latest["trace_id"] = upstream_ctx["trace_id"]
@@ -1544,7 +1642,7 @@ def _maybe_bind_session_to_upstream_context(session_key: Optional[str], session_
         latest["context_origin"] = "upstream"
 
     latest, _result = _update_session_context(session_key, mutate)
-    return latest or session_ctx
+    return latest if latest and _execution_owner(latest) == _execution_owner(session_ctx) else session_ctx
 
 
 def _clear_session_context(session_key: Optional[str]) -> None:
@@ -1710,10 +1808,28 @@ class GeminiHookResponseAdapter(HookResponseAdapter):
         return super().build_payload(event_name, data, governance)
 
 
+
+class AntigravityHookResponseAdapter(HookResponseAdapter):
+    """Native observer hooks acknowledge without requesting another turn."""
+
+    def build_payload(self, event_name, data, governance=None):
+        original = data.get('hookEventName') or data.get('_hook_original_event')
+        if isinstance(original, str) and original in {
+            'SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop',
+        }:
+            if original == 'PreToolUse' or event_name == 'PreToolUse':
+                return {'decision': 'allow'}
+            if original == 'Stop' or event_name == 'Stop':
+                return {'decision': 'stop'}
+            return {}
+        return super().build_payload(event_name, data, governance)
+
+
 _HOOK_RESPONSE_ADAPTERS = {
     "cursor": CursorHookResponseAdapter(),
     "codex": CodexHookResponseAdapter(),
     "gemini": GeminiHookResponseAdapter(),
+    "antigravity": AntigravityHookResponseAdapter(),
 }
 
 
@@ -1813,6 +1929,13 @@ def _snapshot_generation(gen_key, session_ctx):
     return sorted(_load_batch_events(gen_key), key=lambda entry: entry.get('timestamp_ns') or 0)
 
 
+
+def _active_agent_generation(state, event, data):
+    agent = data.get('parent_agent_id') if event == 'SubagentStart' else data.get('agent_id') or data.get('subagent_id')
+    return next((item.get('generation_key') for item in state.get('agent_invocations', [])
+                 if agent and item.get('agent_id') == agent and item.get('state') == 'open'), None)
+
+
 def _batch_generation_owner(state, event, data):
     scope = batch_delivery_scope(state, event, data)
     if scope:
@@ -1859,14 +1982,47 @@ def _clear_batch_events(key: str) -> None:
         pass
 
 
-def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: str) -> BufferedEventDecision:
+
+def _defer_finalizing_callback(session_key, session_ctx, event_name, data):
+    if not session_ctx.get('finalizing'):
+        return None
+    # A callback without evidence of a new execution is still an observation.
+    # Keep it on the old root's journal rather than labeling it a duplicate or
+    # mutating an already attempted generation's identities and timestamps.
+    _append_batch_event(f'{session_key}_session', event_name, data)
+    session_ctx['observation_revision'] = session_ctx.get('observation_revision', 0) + 1
+    return BufferedEventDecision(None, {**data, '_hook_deferred_callback': True})
+
+
+def _update_callback_context(session_key, event_name, data, ide, expected_context, mutate):
+    """Keep a delayed observation on the execution that originally owned it."""
+    def retired():
+        _queue_closed_session_observation(session_key, ide, expected_context, event_name, data)
+        return BufferedEventDecision(None, {**data, '_hook_closed_observation': True})
+
+    def guarded(latest):
+        if expected_context and _execution_owner(latest) != _execution_owner(expected_context):
+            return retired()
+        return mutate(latest)
+
+    context, decision = _update_session_context(session_key, guarded)
+    if context is None and expected_context:
+        # The old root may already be accepted and removed. Its captured IDs
+        # still own this observation; never recreate a root or use a successor.
+        return expected_context, retired()
+    return context, decision
+
+
+def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: str,
+                          *, expected_context=None) -> BufferedEventDecision:
     """Atomically prepare and append a generation-owned event."""
     now_ns = time.time_ns()
 
     def mutate(session_ctx: dict) -> BufferedEventDecision:
-        if session_ctx.get("finalizing"):
-            return BufferedEventDecision(None, data, duplicate=True)
-        prepared = correlate_claude_subagent_launch(
+        deferred = _defer_finalizing_callback(session_key, session_ctx, event_name, data)
+        if deferred:
+            return deferred
+        prepared = correlate_native_subagent_launch(
             session_ctx, ide, event_name, data, now_ns, ttl_seconds=_state_ttl_seconds(),
         )
         return prepare(session_ctx, prepared)
@@ -1874,9 +2030,12 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
     def prepare(session_ctx: dict, data: dict) -> BufferedEventDecision:
         explicit_gen = _generation_key_from_data(data)
         launch_generation = data.get('_hook_launch_generation_key')
+        branch_generation = _active_agent_generation(session_ctx, event_name, data)
+        if branch_generation and event_name != 'SubagentStart':
+            data['_hook_agent_branch'] = True
         async_generation = _batch_generation_owner(session_ctx, event_name, data)
-        if async_generation or launch_generation:
-            gen_key = async_generation or launch_generation
+        if async_generation or launch_generation or branch_generation:
+            gen_key = async_generation or launch_generation or branch_generation
         elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (
@@ -1933,7 +2092,7 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
         session_ctx["last_seen_at_ns"] = now_ns
         return decision
 
-    _ctx, decision = _update_session_context(session_key, mutate)
+    _ctx, decision = _update_callback_context(session_key, event_name, data, ide, expected_context, mutate)
     if decision is None:
         session_ctx = _create_session_context(session_key, data, ide)
         _ctx, decision = _update_session_context(session_key, mutate)
@@ -1943,13 +2102,15 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
     return decision
 
 
-def _buffer_generation_end(session_key: str, event_name: str, data: dict, ide: str) -> BufferedEventDecision:
+def _buffer_generation_end(session_key: str, event_name: str, data: dict, ide: str,
+                           *, expected_context=None) -> BufferedEventDecision:
     """Append a terminal callback, creating an incomplete generation if needed."""
     now_ns = time.time_ns()
 
     def mutate(session_ctx: dict) -> BufferedEventDecision:
-        if session_ctx.get("finalizing"):
-            return BufferedEventDecision(None, data, duplicate=True)
+        deferred = _defer_finalizing_callback(session_key, session_ctx, event_name, data)
+        if deferred:
+            return deferred
         gen_key = _generation_key_from_data(data) or session_ctx.get("current_generation")
         if not gen_key:
             pending = session_ctx.get("pending_generations") or []
@@ -1968,20 +2129,30 @@ def _buffer_generation_end(session_key: str, event_name: str, data: dict, ide: s
         session_ctx["last_seen_at_ns"] = now_ns
         return decision
 
-    _ctx, decision = _update_session_context(session_key, mutate)
+    _ctx, decision = _update_callback_context(session_key, event_name, data, ide, expected_context, mutate)
     return decision or BufferedEventDecision(None, data)
 
 
-def _journal_session_end(session_key, event_name, data):
+def _journal_session_end(session_key, event_name, data, *, session_ctx=None, ide=None):
     def journal(latest):
+        if session_ctx and _execution_owner(latest) != _execution_owner(session_ctx):
+            _queue_closed_session_observation(session_key, ide, session_ctx, event_name, data)
+            return False
         key = f'{session_key}_session'
         existing = next((entry for entry in _load_batch_events(key)
                          if entry.get('data', {}).get('_hook_event_id') == data.get('_hook_event_id')), None)
         if existing is None:
             _append_batch_event(key, event_name, data)
+            latest['observation_revision'] = latest.get('observation_revision', 0) + 1
         latest.setdefault('end_time_ns', data['_hook_event_time_ns'])
         latest.setdefault('end_reason', 'session_end')
-    _update_session_context(session_key, journal)
+        return True
+    latest, journaled = _update_session_context(session_key, journal)
+    if latest is None and session_ctx:
+        with _acquire_lock(_session_lock_path(session_key)):
+            _queue_closed_session_observation(session_key, ide, session_ctx, event_name, data)
+        return False
+    return journaled
 
 
 def _prepare_streaming_session_event(
@@ -1989,14 +2160,16 @@ def _prepare_streaming_session_event(
     event_name: str,
     data: dict,
     ide: str,
+    *, expected_context=None,
 ) -> BufferedEventDecision:
     """Apply the same persisted dedupe/correlation policy without writing a batch."""
     now_ns = time.time_ns()
 
     def mutate(session_ctx: dict) -> BufferedEventDecision:
-        if session_ctx.get("finalizing"):
-            return BufferedEventDecision(None, data, duplicate=True)
-        prepared = correlate_claude_subagent_launch(
+        deferred = _defer_finalizing_callback(session_key, session_ctx, event_name, data)
+        if deferred:
+            return deferred
+        prepared = correlate_native_subagent_launch(
             session_ctx, ide, event_name, data, now_ns, ttl_seconds=_state_ttl_seconds(),
         )
         return prepare(session_ctx, prepared)
@@ -2004,9 +2177,12 @@ def _prepare_streaming_session_event(
     def prepare(session_ctx: dict, data: dict) -> BufferedEventDecision:
         explicit_gen = _generation_key_from_data(data)
         launch_generation = data.get('_hook_launch_generation_key')
+        branch_generation = _active_agent_generation(session_ctx, event_name, data)
+        if branch_generation and event_name != 'SubagentStart':
+            data['_hook_agent_branch'] = True
         async_scope = active_agent_scope(session_ctx, event_name, data)
-        if async_scope or launch_generation:
-            gen_key = async_scope['generation_key'] if async_scope else launch_generation
+        if async_scope or launch_generation or branch_generation:
+            gen_key = async_scope['generation_key'] if async_scope else launch_generation or branch_generation
         elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (
@@ -2045,15 +2221,16 @@ def _prepare_streaming_session_event(
         session_ctx["last_seen_at_ns"] = now_ns
         return decision
 
-    _ctx, decision = _update_session_context(session_key, mutate)
+    _ctx, decision = _update_callback_context(session_key, event_name, data, ide, expected_context, mutate)
     return decision or BufferedEventDecision(None, data)
 
 
-def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation_key):
+def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
     """Persist scope and callback identities before retryable SDK export."""
     data.setdefault('_hook_observed_time_ns', time.time_ns())
     current, records = _update_session_context(
-        session_key, lambda latest: (list(latest.get('stream_outbox', [])) if data.get('_replay_only')
+        session_key, lambda latest: (None if expected_execution is not None and _execution_signature(latest) != expected_execution
+                                     else list(latest.get('stream_outbox', [])) if data.get('_replay_only')
                                      else plan_streaming(latest, event_name, data, generation_key)),
     )
     if not current or records is None:
@@ -2123,6 +2300,7 @@ def _complete_generation_state(session_key: str, gen_key: str, memory: Optional[
         if isinstance(invocations, list):
             session_ctx["tool_invocations"] = [
                 item for item in invocations if item.get("generation_key") != gen_key or item.get("state") == "open"
+                or item.get("spawned_agent_id") and not item.get("invoked_agent_id")
             ]
         agents = session_ctx.get("agent_invocations")
         if isinstance(agents, list):
@@ -2582,6 +2760,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             span.end(end_time=next_ts)
 
         terminal = next((entry for entry in reversed(batch) if entry.get('event') in {'Stop', 'StopFailure', 'Interrupt'}
+                         and not (entry.get('data') or {}).get('_hook_generation_pending')
                          and event_branch(entry.get('data') or {}) == event_branch(first_event_data)), None)
         if terminal:
             _apply_operation_status(gen_span, terminal['event'], terminal['data'])
@@ -2633,12 +2812,12 @@ def _flush_generation(tracer, gen_key: str, session_ctx: Optional[dict], ide: st
         return _flush_generation_unlocked(tracer, gen_key, session_ctx, ide, flush=flush)
 
 
-def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush: bool = True) -> bool:
+def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush: bool = True, *, session_events=None) -> bool:
     """Emit the root session span covering the full session duration."""
     start_ns = session_ctx.get("start_time_ns") or time.time_ns()
     end_ns = session_ctx.get("end_time_ns") or time.time_ns()
     session_batch = sorted(
-        _load_batch_events(f"{session_key}_session"),
+        _load_batch_events(f"{session_key}_session") if session_events is None else session_events,
         key=lambda e: e.get("timestamp_ns") or 0,
     )
     first_event_data = session_batch[0].get("data") if session_batch else {}
@@ -2665,6 +2844,7 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
                 hook_span = tracer.start_span(
                     f"o11y.client.hook.{event}", kind=span_kind,
                     context=trace.set_span_in_context(session_span), start_time=timestamp,
+                    links=_event_span_links(data, session_ctx),
                 )
             with _span_context(hook_span):
                 _populate_span(hook_span, event, data, ide, session_ctx=session_ctx)
@@ -2681,6 +2861,12 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
         _set_client_identity_attributes(session_span, ide, data=first_event_data, session_ctx=session_ctx)
         session_span.set_attribute("o11y.client.generation_count", session_ctx.get("generation_count", 0))
         session_span.set_attribute("o11y.client.session.duration_ms", (end_ns - start_ns) // 1_000_000)
+        reason = session_ctx.get('end_reason')
+        basis = 'maintenance_timeout' if reason == 'timeout' else 'matching_callback' if reason == 'session_end' else 'observation'
+        session_span.set_attribute('o11y.timing.basis', basis)
+        session_span.set_attribute('o11y.timing.inferred', reason != 'session_end')
+        if reason == 'timeout':
+            session_span.set_attribute('o11y.timing.missing_end', True)
         _apply_enrichment_attributes(session_span, first_event_data, session_ctx=session_ctx)
         _apply_memory_summary_attrs(session_span, "o11y.client.memory", session_ctx.get("memory", {}))
         _log_with_span(_LOGGER, logging.INFO, session_span, "Session span: session=%s", session_key)
@@ -2690,6 +2876,189 @@ def _flush_session(tracer, session_key: str, session_ctx: dict, ide: str, flush:
     trace_id = session_ctx.get("trace_id", "unknown")
     _LOGGER.info("Flushed session %s (trace_id=%s)", session_key, trace_id)
     return success
+
+
+def _drain_closed_session_observations(tracer, ide):
+    """Retry late callbacks under the accepted root, without exporting it again."""
+    directory = os.path.join(os.path.dirname(_SESSION_DIR), 'closed-events')
+    if not os.path.isdir(directory):
+        return
+    # Serialize exporters, not producers: observations persist without waiting
+    # for the network and each accepted immutable file acknowledges only itself.
+    with _acquire_lock(os.path.join(_LOCK_DIR, 'closed-events-export.lock')):
+        matched = 0
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name)
+            if not name.endswith('.json'):
+                continue
+            try:
+                with open(path, encoding='utf-8') as stream:
+                    record = json.load(stream)
+                if not isinstance(record, dict) or not isinstance(record.get('ide'), str):
+                    raise ValueError('invalid callback record')
+                if record['ide'] != ide:
+                    continue
+                context, data = record.get('context'), record.get('data')
+                if (not isinstance(context, dict) or not isinstance(data, dict)
+                        or not isinstance(record.get('session_id'), str)
+                        or not ProviderEventAdapter._native_trace_id(context.get('trace_id'))
+                        or not ProviderEventAdapter._native_span_id(context.get('session_span_id'))
+                        or not ProviderEventAdapter._native_span_id(record.get('span_id'))
+                        or not isinstance(record.get('event'), str) or not record['event']
+                        or type(record.get('timestamp_ns')) is not int or record['timestamp_ns'] <= 0
+                        or type(record.get('attempts', 0)) is not int or record.get('attempts', 0) < 0):
+                    raise ValueError('invalid callback record')
+            except (ValueError, TypeError, RecursionError):
+                os.replace(path, path + '.invalid')
+                _LOGGER.error('Invalid late callback record retained separately')
+                continue
+            if matched >= 16:
+                break
+            matched += 1
+            if _local_spans_enabled():
+                _enable_file_exporter(_local_span_path(record['session_id']),
+                                      expected_session_key=record['session_id'])
+            with export_identity(context['trace_id'], record['span_id']):
+                span = tracer.start_span('o11y.client.hook.' + record['event'],
+                                         context=_session_trace_context(context),
+                                         start_time=record['timestamp_ns'], kind=SpanKind.INTERNAL,
+                                         attributes=_initial_span_attributes('callback', record['event'], data, session_ctx=context),
+                                         links=_event_span_links(data, context))
+            with _span_context(span):
+                _populate_span(span, record['event'], data, record['ide'], session_ctx=context)
+            span.end(end_time=record['timestamp_ns'])
+            if _force_flush_provider(authoritative_signal='traces'):
+                os.remove(path)
+            else:
+                record['attempts'] = record.get('attempts', 0) + 1
+                if record['attempts'] >= _CAPTURE_POLICY.max_export_attempts:
+                    _atomic_write_json(os.path.join(_BATCH_DIR, record['span_id'] + '.quarantine.json'), {
+                        'record': record, 'policy_id': _CAPTURE_POLICY.fingerprint,
+                        'reason': 'export_attempts_exhausted',
+                    })
+                    os.remove(path)
+                    _LOGGER.error('Late callback export attempts exhausted; policy-filtered record quarantined')
+                else:
+                    _atomic_write_json(path, record)
+                return
+
+
+def _execution_owner(context):
+    return (context.get('session_span_id'), context.get('execution_epoch', 0))
+
+
+def _execution_signature(context):
+    return (context.get('session_span_id'), context.get('execution_epoch', 0), context.get('observation_revision', 0))
+
+
+def _ack_session_root(session_key, filename, expected):
+    with open(os.path.join(_BATCH_DIR, filename), encoding='utf-8') as stream:
+        accepted_context = json.load(stream)['context']
+    with _acquire_lock(_session_lock_path(session_key)):
+        latest = _load_session_context(session_key)
+        if latest and _execution_signature(latest) == expected:
+            _remember_closed_session(session_key, accepted_context)
+            _clear_batch_events(f'{session_key}_session')
+            _clear_session_context(session_key)
+        elif latest and latest.get('session_span_id') != expected[0]:
+            _remember_closed_session(session_key, accepted_context)
+            # A new execution already owns the native session ID. Retire only
+            # this accepted prior root, never its successor's callback journal.
+            pending = latest.get('pending_session_exports', [])
+            latest['pending_session_exports'] = [item for item in pending if item != filename]
+            _atomic_write_json(_session_path(session_key), latest)
+        elif latest:
+            return False  # A producer appended more observations to this root.
+        else:
+            _remember_closed_session(session_key, accepted_context)
+    os.remove(os.path.join(_BATCH_DIR, filename))
+    return True
+
+
+def _resume_session_context(session_key, data, ide, event_name, *, expected_context=None):
+    """Accept new observations while retaining immutable failed root exports."""
+    def resume(latest):
+        if expected_context and _execution_owner(latest) != _execution_owner(expected_context):
+            return False
+        if not latest.get('finalizing') and not latest.get('root_end_requested') and latest.get('end_reason') != 'session_end':
+            return True
+        root_identities = (None, latest.get('root_agent_id'), session_key)
+        if event_name not in _SESSION_START_EVENTS | _GENERATION_START_EVENTS or data.get('agent_id') not in root_identities:
+            return True
+        if latest.get('root_export_file'):
+            pending = [*latest.get('pending_session_exports', []), latest['root_export_file']]
+            fresh = _new_session_context(data, ide)
+            fresh.update(session_id=session_key, pending_session_exports=pending,
+                         execution_epoch=latest.get('execution_epoch', 0) + 1)
+            latest.clear()
+            latest.update(fresh)
+            _clear_batch_events(f'{session_key}_session')
+        else:
+            latest.pop('finalizing', None)
+            latest.pop('end_time_ns', None)
+            latest.pop('end_reason', None)
+            latest.pop('root_end_requested', None)
+            latest['execution_epoch'] = latest.get('execution_epoch', 0) + 1
+        return True
+    if event_name not in _SESSION_END_EVENTS:
+        context, owned = _update_session_context(session_key, resume)
+        return expected_context if expected_context and not owned else context
+    return expected_context or _load_session_context(session_key)
+
+
+def _observe_session_start(session_key, data, ide, *, expected_context=None):
+    if expected_context is None:
+        _create_session_context(session_key, data, ide)
+    def observe(latest):
+        epoch = latest.get('execution_epoch', 0)
+        if latest.get('observed_start_epoch') == epoch:
+            return False
+        latest['observed_start_epoch'] = epoch
+        timestamp = data.get('_hook_event_time_ns') or data.get('_hook_observed_time_ns')
+        if timestamp:
+            latest['start_time_ns'] = min(latest.get('start_time_ns') or timestamp, timestamp)
+        _append_batch_event(f'{session_key}_session', 'SessionStart', data)
+        latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+        return True
+    return _update_callback_context(session_key, 'SessionStart', data, ide, expected_context, observe)
+
+
+def _root_export_snapshot(session_key, session_ctx, expected):
+    def freeze(latest):
+        if _execution_signature(latest) != expected:
+            return None
+        filename = latest.get('root_export_file') or new_span_id() + '.session-export.json'
+        path = os.path.join(_BATCH_DIR, filename)
+        if latest.get('root_export_file'):
+            with open(path, encoding='utf-8') as stream:
+                snapshot = json.load(stream)
+        else:
+            snapshot = {'context': dict(session_ctx), 'events': []}
+        # The root's identity/times stay frozen. Later observations of that
+        # execution retain their own stable callback identities in its journal.
+        known = {_batch_record_key(item) for item in snapshot['events']}
+        snapshot['events'].extend(item for item in _load_batch_events(f'{session_key}_session')
+                                  if _batch_record_key(item) not in known)
+        _atomic_write_json(path, snapshot)
+        latest['root_export_file'] = filename
+        return filename, snapshot
+    _, result = _update_session_context(session_key, freeze)
+    return result
+
+
+def _drain_prior_session_exports(tracer, session_key, session_ctx, ide, flush):
+    for filename in list(session_ctx.get('pending_session_exports', [])):
+        path = os.path.join(_BATCH_DIR, filename)
+        with open(path, encoding='utf-8') as stream:
+            snapshot = json.load(stream)
+        if not _flush_session(tracer, session_key, snapshot['context'], ide, flush=flush,
+                              session_events=snapshot['events']):
+            return False
+        session_ctx['pending_session_exports'].remove(filename)
+        _update_session_context(session_key, lambda latest: latest.__setitem__(
+            'pending_session_exports', [item for item in latest.get('pending_session_exports', []) if item != filename]))
+        os.remove(path)
+    return True
 
 
 def _finalize_session(
@@ -2705,6 +3074,17 @@ def _finalize_session(
     safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_key)
     finalize_lock = os.path.join(_LOCK_DIR, f"finalize_{safe_key}.lock")
     with _acquire_lock(finalize_lock):
+        latest = _load_session_context(session_key)
+        if end_data is not None and session_ctx and latest and _execution_owner(latest) != _execution_owner(session_ctx):
+            return False
+        if (ide == 'copilot' and end_data is not None and latest
+                and any(item.get('state') == 'open' for item in latest.get('agent_invocations', []))):
+            _update_session_context(session_key, lambda current: current.update({
+                'root_end_requested': True,
+                'end_time_ns': current.get('end_time_ns') or end_data.get('_hook_event_time_ns') or time.time_ns(),
+                'end_reason': 'session_end',
+            }))
+            return False
         current_ctx, _result = _update_session_context(
             session_key,
             lambda latest: latest.update({'finalizing': True,
@@ -2714,6 +3094,7 @@ def _finalize_session(
         if not current_ctx:
             return True
         session_ctx = current_ctx
+        expected_execution = _execution_signature(session_ctx)
         pending = _pending_batch_keys_for_session(session_key, session_ctx)
         session_ctx, _result = _update_session_context(session_key, lambda latest: latest.__setitem__(
             'generation_count', max(latest.get('generation_count', 0), len(pending))))
@@ -2724,19 +3105,26 @@ def _finalize_session(
         # A batch handoff can install scopes and drain late terminals. Close
         # unresolved scopes only after those observations have been applied.
         session_ctx = _load_session_context(session_key) or session_ctx
+        if _execution_signature(session_ctx) != expected_execution:
+            return False
         if any(session_ctx.get(key) for key in ('stream_scopes', 'stream_outbox', 'stream_generations')):
             # Maintenance closes missing scope callbacks, without fabricating a
             # callback log or changing the original observed timestamps.
             if not _emit_streaming_event(tracer, session_key, 'SessionEnd', {
                 'session_id': session_key, '_hook_observed_time_ns': session_ctx['end_time_ns'],
                 '_scope_closure_only': True, '_hook_timeout': session_ctx['end_reason'] == 'timeout',
-            }, ide, None):
+            }, ide, None, expected_execution=expected_execution):
                 return False
-        if not _flush_session(tracer, session_key, session_ctx, ide, flush=flush):
+        if not _drain_prior_session_exports(tracer, session_key, session_ctx, ide, flush):
             return False
-        _clear_batch_events(f"{session_key}_session")
-        _clear_session_context(session_key)
-        return True
+        frozen = _root_export_snapshot(session_key, session_ctx, expected_execution)
+        if frozen is None:
+            return False
+        filename, snapshot = frozen
+        if not _flush_session(tracer, session_key, snapshot['context'], ide, flush=flush,
+                              session_events=snapshot['events']):
+            return False
+        return _ack_session_root(session_key, filename, expected_execution)
 
 
 # ---------------------------------------------------------------------------
@@ -2754,7 +3142,9 @@ def main() -> int:
         # A bad capture policy must neither export unfiltered data nor prevent
         # the harness from continuing its work.
         _LOGGER.error("Hook telemetry disabled: %s", exc)
-        data = _normalize_input_data(_load_input())
+        raw_input = _load_input()
+        data = _normalize_input_data({key: value for key, value in raw_input.items() if not key.startswith('_')}
+                                     if isinstance(raw_input, dict) else {})
         ide = _detect_ide(data)
         event = _event_adapter_for(ide).canonical_event_name(_get_event_name(data, override=_CLI_HOOK_EVENT))
         _emit_stdout_response(event, ide, data)
@@ -2780,12 +3170,24 @@ def main() -> int:
     # could otherwise hide changed values through Python's True == 1 equality.
     input_unchanged = parser_input == input_data
     data = _normalize_input_data(parser_input)
+    if ide == 'copilot':
+        with _acquire_lock(os.path.join(_LOCK_DIR, 'session_ownership.lock')):
+            data = NativeSessionOwners(os.path.join(os.path.dirname(_SESSION_DIR), 'owners')).resolve(
+                ide, _event_adapter_for(ide).canonical_event_name(raw_event), data,
+            )
     short_hook = ide == "codex" and raw_event in {"SessionEnd", "Interrupt"}
     # Leave one second of Codex's three-second budget for startup and local I/O.
     _EXPORT_DEADLINE = started + 2.0 if short_hook else None
     if not short_hook:
         _cleanup_state()
-    initial_session_key = _session_key(data)
+    initial_session_key = None if data.get('_hook_unresolved_session_owner') else _session_key(data)
+    arguments = dict(input_data=input_data, original_data=original_data, data=data, ide=ide, raw_event=raw_event,
+                     captured_payload=captured_payload, input_unchanged=input_unchanged,
+                     observed_time_ns=observed_time_ns, initial_session_key=initial_session_key)
+    return _process_callback(**arguments)
+
+
+def _process_callback(*, input_data, original_data, data, ide, raw_event, captured_payload, input_unchanged, observed_time_ns, initial_session_key) -> int:
     initial_session_ctx = _load_session_context(initial_session_key)
     adapter = _event_adapter_for(ide)
     canonical_event = adapter.parse(
@@ -2804,13 +3206,17 @@ def main() -> int:
          '_hook_original_event': raw_event},
         initial_session_ctx, ide=ide,
     )
-    if observed_engine:
-        data['_hook_observed_agent_engine'] = observed_engine
+    data['_hook_observed_agent_engine'] = observed_engine or ide
     # Pure parsing can retain identity and length/hash facts from omitted
     # conversation content, without persisting that content.
     observed = canonical_event if input_unchanged else adapter.parse(
-        raw_event, original_data, session_ctx=initial_session_ctx,
+        raw_event, {key: value for key, value in original_data.items() if not key.startswith('_')},
+        session_ctx=initial_session_ctx,
     )
+    if observed.to_lifecycle_data().get('_hook_generation_pending'):
+        data['_hook_generation_pending'] = True
+    if observed.to_lifecycle_data().get('_hook_spawned_agent_id'):
+        data['_hook_spawned_agent_id'] = observed.to_lifecycle_data()['_hook_spawned_agent_id']
     if canonical_event.event_id_source != "provider":
         # Content equality is not callback identity. Generate once at observation,
         # then persist it with the record for replay.
@@ -2859,14 +3265,32 @@ def main() -> int:
         else:
             data['_hook_log_body'] = captured_payload
     data = bound_runtime_payload(data, _CAPTURE_POLICY)
-    sk = _session_key(data)
+    sk = None if data.get('_hook_unresolved_session_owner') else _session_key(data)
     session_ctx = initial_session_ctx if sk == initial_session_key else _load_session_context(sk)
+    closed_observation = False
+    if sk:
+        session_ctx, closed_observation = _prepare_session_observation(sk, ide, event_name, data, session_ctx)
+    end_owner = dict(session_ctx) if session_ctx and event_name in _SESSION_END_EVENTS else None
     async_decision = None
     batch_end_decision = None
+    generation_terminal = event_name in _GENERATION_END_EVENTS and not data.get('_hook_generation_pending')
+    if sk and session_ctx is not None and not closed_observation:
+        session_ctx = _resume_session_context(sk, data, ide, event_name, expected_context=session_ctx)
     if sk and session_ctx is None and event_name not in _SESSION_START_EVENTS:
         session_ctx = _create_session_context(sk, data, ide)
-    session_ctx = _maybe_bind_session_to_upstream_context(sk, session_ctx, data)
-    session_ctx = _maybe_enrich_session_context(sk, session_ctx, data)
+    observation_owner = dict(session_ctx) if session_ctx else None
+    if sk and event_name in _SESSION_START_EVENTS and not closed_observation:
+        session_ctx, start_observation = _observe_session_start(sk, data, ide, expected_context=observation_owner)
+        closed_observation = bool(getattr(start_observation, 'data', {}).get('_hook_closed_observation'))
+    if sk and not closed_observation:
+        updated, _ = _update_session_context(sk, lambda latest: latest.__setitem__(
+            'observation_revision', latest.get('observation_revision', 0) + 1)
+            if not observation_owner or _execution_owner(latest) == _execution_owner(observation_owner) else None)
+        if updated and (not observation_owner or _execution_owner(updated) == _execution_owner(observation_owner)):
+            session_ctx = updated
+    if not closed_observation:
+        session_ctx = _maybe_bind_session_to_upstream_context(sk, session_ctx, data)
+        session_ctx = _maybe_enrich_session_context(sk, session_ctx, data)
     agent_engine = _resolved_agent_engine(data, session_ctx, ide=ide)
 
     if _safe_bool(os.getenv("IDE_OTEL_LOG_EVENTS", "")):
@@ -2877,26 +3301,25 @@ def main() -> int:
 
     # Fast path for buffered batch events (no span emission yet):
     # avoid loading OpenTelemetry SDK for events that only append to batch files.
-    if _batch_enabled():
+    if _batch_enabled() and not closed_observation:
         if event_name in _SESSION_START_EVENTS:
-            if sk:
-                _create_session_context(sk, data, ide)
-                if initial_session_ctx is None:
-                    _append_batch_event(f"{sk}_session", event_name, data)
             _emit_stdout_response(event_name, ide, data)
             return 0
 
-        if sk and event_name not in _GENERATION_END_EVENTS and event_name not in _SESSION_END_EVENTS:
-            buffered = _buffer_session_event(sk, event_name, data, ide)
-            if not buffered.data.get('_batch_async_scope'):
+        child_terminal = generation_terminal and _active_agent_generation(session_ctx or {}, event_name, data)
+        if sk and (child_terminal or not generation_terminal and event_name not in _SESSION_END_EVENTS):
+            buffered = _buffer_session_event(sk, event_name, data, ide, expected_context=observation_owner)
+            closed_observation = bool(buffered.data.get('_hook_closed_observation'))
+            if not closed_observation and not buffered.data.get('_batch_async_scope'):
                 _emit_stdout_response(event_name, ide, data)
                 return 0
-            async_decision = buffered
+            async_decision = None if closed_observation else buffered
             data = buffered.data
-        elif sk and event_name in _GENERATION_END_EVENTS:
-            batch_end_decision = _buffer_generation_end(sk, event_name, data, ide)
+        elif sk and generation_terminal:
+            batch_end_decision = _buffer_generation_end(sk, event_name, data, ide, expected_context=observation_owner)
+            closed_observation = bool(batch_end_decision.data.get('_hook_closed_observation'))
         elif sk and event_name in _SESSION_END_EVENTS:
-            _journal_session_end(sk, event_name, data)
+            closed_observation = not _journal_session_end(sk, event_name, data, session_ctx=end_owner, ide=ide)
 
     try:
         initialized = _init_tracing(
@@ -2925,17 +3348,25 @@ def main() -> int:
         )
 
     try:
+        _drain_closed_session_observations(tracer, ide)
+        if closed_observation:
+            _emit_stdout_response(event_name, ide, data)
+            return 0
         if sk and session_ctx:
             model = _first_present(data, ("request_model", "model", "model_name"))
 
             def update_observations(latest: dict) -> None:
+                if observation_owner and _execution_owner(latest) != _execution_owner(observation_owner):
+                    return
                 if agent_engine and agent_engine != ide:
                     latest["agent_engine"] = agent_engine
                     latest["agent_engine_confirmed"] = True
                 if model:
                     latest["last_known_model"] = model
 
-            session_ctx, _result = _update_session_context(sk, update_observations)
+            updated, _result = _update_session_context(sk, update_observations)
+            if updated and (not observation_owner or _execution_owner(updated) == _execution_owner(observation_owner)):
+                session_ctx = updated
 
         # ── Batch mode: session-level trace hierarchy ──
         if _batch_enabled():
@@ -2955,7 +3386,7 @@ def main() -> int:
                 return 0
 
             # Stop: flush generation
-            if event_name in _GENERATION_END_EVENTS:
+            if generation_terminal:
                 decision = batch_end_decision
                 gen_key = decision.generation_key if decision else None
                 session_ctx = _load_session_context(sk)
@@ -2968,7 +3399,7 @@ def main() -> int:
             # SessionEnd: emit session root span, clean up
             if event_name in _SESSION_END_EVENTS:
                 if sk:
-                    _finalize_session(tracer, sk, session_ctx, ide, end_data=data)
+                    _finalize_session(tracer, sk, end_owner, ide, end_data=data)
                 _emit_stdout_response(event_name, ide, data)
                 return 0
 
@@ -2991,12 +3422,10 @@ def main() -> int:
 
         # Create session context on SessionStart even in streaming mode
         if event_name in _SESSION_START_EVENTS and sk:
-            duplicate_start = session_ctx is not None
-            session_ctx = _create_session_context(sk, data, ide)
-            parent_ctx = _event_parent_trace_context(data, session_ctx)
-            if duplicate_start:
-                _emit_stdout_response(event_name, ide, data)
-                return 0
+            # The observed callback is durably journaled even when a prompt
+            # created the context first; the root export emits it once.
+            _emit_stdout_response(event_name, ide, data)
+            return 0
 
         if event_name in _SESSION_END_EVENTS and sk and not session_ctx:
             _emit_stdout_response(event_name, ide, data)
@@ -3004,17 +3433,34 @@ def main() -> int:
 
         streaming_decision = None
         if sk and event_name not in _SESSION_START_EVENTS and event_name not in _SESSION_END_EVENTS:
-            streaming_decision = _prepare_streaming_session_event(sk, event_name, data, ide)
+            streaming_decision = _prepare_streaming_session_event(sk, event_name, data, ide,
+                                                                  expected_context=observation_owner)
+            if streaming_decision.data.get('_hook_closed_observation'):
+                _drain_closed_session_observations(tracer, ide)
+                _emit_stdout_response(event_name, ide, data)
+                return 0
             if streaming_decision.duplicate:
                 if not (session_ctx or {}).get('stream_outbox'):
                     _emit_stdout_response(event_name, ide, streaming_decision.data)
                     return 0
                 streaming_decision.data['_replay_only'] = True
             data = streaming_decision.data
+            if data.get('_hook_deferred_callback'):
+                _emit_stdout_response(event_name, ide, data)
+                return 0
             session_ctx = _load_session_context(sk) or session_ctx
             if streaming_decision.correlated:
                 data = dict(data)
                 data["_mcp_correlated_evidence"] = True
+
+        if sk and event_name in _SESSION_END_EVENTS:
+            if not _journal_session_end(sk, event_name, data, session_ctx=end_owner, ide=ide):
+                _drain_closed_session_observations(tracer, ide)
+                _emit_stdout_response(event_name, ide, data)
+                return 0
+            _finalize_session(tracer, sk, end_owner, ide, end_data=data)
+            _emit_stdout_response(event_name, ide, data)
+            return 0
 
         if sk:
             if not _emit_streaming_event(tracer, sk, event_name, data, ide,
@@ -3031,16 +3477,13 @@ def main() -> int:
                 _populate_span(span, event_name, data, ide, session_ctx=session_ctx)
 
         if (
-            event_name in _GENERATION_END_EVENTS
+            generation_terminal
             and sk
             and streaming_decision
             and streaming_decision.generation_key
+            and not data.get('_hook_agent_branch')
         ):
             _complete_generation_state(sk, streaming_decision.generation_key)
-
-        # Clean up session on SessionEnd
-        if event_name in _SESSION_END_EVENTS and sk:
-            _finalize_session(tracer, sk, session_ctx, ide, end_data=data)
 
         # Flush in streaming mode to ensure spans are exported
         _force_flush_provider()
