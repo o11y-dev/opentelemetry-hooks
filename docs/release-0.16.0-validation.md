@@ -5,6 +5,26 @@ lifecycle findings from the review of PR #99. The telemetry schema remains 3.
 The [upgrade checklist](upgrades.md#upgrading-from-0150-to-0160) lists consumer
 query and protected-mapping migrations; standard fields need no custom mapping.
 
+## Verified candidate
+
+The code at `11f06bc` passed the complete serial Linux suite: **812 passed,
+3 platform skips**, plus Ruff, three OpenCode contract tests, 20 release-metadata
+checks, wheel/source builds and `twine check`. The independent final review's
+masking, snapshot handoff, nested/retry delivery, completeness, identity and
+original-fact findings have failing-then-passing SDK regressions. SDK startup
+and dependency validation are unchanged.
+
+The installed **0.15.0 → 0.16.0** receiver matrix passed **15 scenarios**, including
+escaped/JSON-encoded Copilot arguments, both OTLP transports and mask/unmask
+controls. The tested wheel SHA-256 is
+`45c168dbda33f4402e65f67fd9c532bd33b0d6beb2f27d13ca6e94714762ff25`.
+[Raw aggregate results and provenance](release-0.16.0-validation.json) distinguish
+the tested wheel from the controller checkout.
+
+The synthetic callback maxima range from 0.302 to 0.524 seconds except one
+unmasked Copilot/gRPC outlier of 4.089 seconds. These samples establish no p95 or
+whole-callback SLA; the live canary must assess terminal latency on target hosts.
+
 ## Installed upgrade and receivers
 
 `scripts/validate_release_upgrade.py` installs the published 0.15.0 wheel and then

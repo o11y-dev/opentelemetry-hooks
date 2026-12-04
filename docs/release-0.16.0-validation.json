@@ -1,0 +1,258 @@
+{
+  "date": "2026-12-04",
+  "source_commit": "11f06bcff24c0004c8afe49d606dd8aaaf81abad",
+  "candidate_version": "0.16.0",
+  "linux": {
+    "passed": 812,
+    "skipped": 3,
+    "seconds": 337.03,
+    "python": "3.12",
+    "mode": "serial, installed candidate CLI on PATH, real filesystem"
+  },
+  "ruff": "passed",
+  "opencode_contracts": {
+    "passed": 3
+  },
+  "release_metadata_tests": {
+    "passed": 20
+  },
+  "packaging": {
+    "wheel": "passed",
+    "sdist": "passed",
+    "twine": "passed"
+  },
+  "receiver_upgrade": {
+    "baseline_version": "0.15.0",
+    "candidate_version": "0.16.0",
+    "candidate_wheel_sha256": "45c168dbda33f4402e65f67fd9c532bd33b0d6beb2f27d13ca6e94714762ff25",
+    "baseline_wheel_sha256": "316711ae34d4236ad2d2f28b31b24692042eedcd6adfebc610aac3ecba1e392c",
+    "controller_checkout_sha": "11f06bcff24c0004c8afe49d606dd8aaaf81abad",
+    "config_preserved_on_install": true,
+    "registrations_preserved_on_install": true,
+    "setup_idempotent": true,
+    "unrelated_settings_preserved": true,
+    "cases": [
+      {
+        "case": "baseline-full-http",
+        "span_count": 16,
+        "log_count": 12,
+        "authentication_preserved": true,
+        "trace_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "log_credentials": [],
+        "max_hook_seconds": 0.432
+      },
+      {
+        "case": "candidate-upgraded-http/protobuf-mask-False",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.374
+      },
+      {
+        "case": "candidate-upgraded-http/protobuf-mask-True",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.458
+      },
+      {
+        "case": "candidate-full-http/protobuf-mask-True",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.375
+      },
+      {
+        "case": "candidate-unmasked-http/protobuf",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "log_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "max_hook_seconds": 0.366
+      },
+      {
+        "case": "candidate-excluded-http/protobuf-mask-True",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.459
+      },
+      {
+        "case": "candidate-copilot-masked-http/protobuf",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.524
+      },
+      {
+        "case": "candidate-copilot-unmasked-http/protobuf",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "log_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "max_hook_seconds": 0.361
+      },
+      {
+        "case": "candidate-upgraded-grpc-mask-False",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.366
+      },
+      {
+        "case": "candidate-upgraded-grpc-mask-True",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.386
+      },
+      {
+        "case": "candidate-full-grpc-mask-True",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.374
+      },
+      {
+        "case": "candidate-unmasked-grpc",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "log_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "max_hook_seconds": 0.342
+      },
+      {
+        "case": "candidate-excluded-grpc-mask-True",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.302
+      },
+      {
+        "case": "candidate-copilot-masked-grpc",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [],
+        "log_credentials": [],
+        "max_hook_seconds": 0.323
+      },
+      {
+        "case": "candidate-copilot-unmasked-grpc",
+        "span_count": 18,
+        "log_count": 16,
+        "authentication_preserved": true,
+        "trace_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "log_credentials": [
+          "password",
+          "github_token",
+          "aws_key_id",
+          "api_key",
+          "structured_password",
+          "quoted_password",
+          "assignment",
+          "header"
+        ],
+        "max_hook_seconds": 4.089
+      }
+    ]
+  },
+  "limits": [
+    "Synthetic CLI inputs and loopback receivers are not authenticated live vendor sessions.",
+    "Callback maxima are diagnostic samples, not p95 or a latency SLA.",
+    "One unmasked Copilot/gRPC callback took 4.089 seconds; verify live terminal latency before distribution.",
+    "Final-head Windows/macOS CI and the documented live canary remain release gates.",
+    "Published 0.16.0 install and rollback verification require published artifacts."
+  ]
+}
