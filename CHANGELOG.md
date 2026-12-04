@@ -27,7 +27,9 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Preserve native client identity before capture filtering removes provider evidence, so Claude MessageDisplay callbacks with shared turn IDs remain Claude in metadata-only and excluded-content capture without retaining transcript paths.
 - Keep hook-generated streaming generation IDs separate from provider identity evidence so Claude and Gemini generation spans retain their client identity; preserve native Cursor wrappers and retry identities.
+- Mask recognized assignments inside native tool-error text even when preceded by overlapping prose labels; advance the redaction policy revision to isolate earlier pending candidate queues, which remain preserved for review.
 - Redact recognized credentials consistently in captured previews, recursive source attributes and JSON log bodies when masking is enabled, before truncation or persistence. Cover curl basic authentication, Authorization headers, sensitive assignments/structured fields and AWS/GitHub credentials. Preserve original observation hashes/sizes and valid correlation IDs; isolate old queues by redaction revision. Thanks to @sauravGit for the detailed investigation in #97.
 - Preserve exact model/provider/tool/agent identities under preview limits and retain native Windsurf MCP and Gemini model attribution in metadata-only capture.
 - Use the same effective model/provider for sampling, semantic attributes and inclusive usage accounting, including session/generation/configuration fallback. Suppress incomplete structured tool results after terminal merges.

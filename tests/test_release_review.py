@@ -124,6 +124,148 @@ def test_streaming_generation_preserves_native_cursor_wrapper_identity(runtime, 
     assert attrs['o11y.client.generation_id'] == 'native-cursor-generation'
 
 
+@pytest.mark.parametrize("policy", [
+    CapturePolicy(),
+    CapturePolicy(mode='selected_content', include=('delta',)),
+    CapturePolicy(mode='full', exclude=('transcript_path',)),
+    CapturePolicy(mode='full', mask=True),
+])
+@pytest.mark.parametrize("identity_fields,expected", [
+    ({}, 'claude'),
+    ({'conversation_id': 'native-cursor-conversation'}, 'cursor'),
+    ({'agent_engine': 'gemini'}, 'gemini'),
+])
+def test_native_claude_message_identity_survives_capture(runtime, monkeypatch, policy, identity_fields, expected):
+    _, exporter, send, tmp_path = runtime
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
+    # Native Claude Code 2.1.336 MessageDisplay includes turn_id and a
+    # transcript path, but no permission_mode. Removing the path for privacy
+    # must not turn the retained turn_id into evidence of a Codex wrapper.
+    send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
+         cwd='/private/claude/project', prompt_id='prompt', turn_id='turn',
+         message_id='message', index=0, final=True, delta='DONE',
+         _hook_observed_agent_engine='windsurf', **identity_fields)
+    send('Stop', 20)
+    send('SessionEnd', 30)
+    callbacks = [span for span in by_role(exporter, 'callback')
+                 if span.attributes.get('o11y.client.hook_event_name') == 'MessageDisplay'
+                 or span.name.endswith('.MessageDisplay')]
+    assert len(callbacks) == 1
+    attrs = callbacks[0].attributes
+    assert attrs['o11y.client.name'] == expected
+    if expected == 'claude':
+        assert 'o11y.client.wrapper' not in attrs
+        assert 'o11y.client.agent_engine' not in attrs
+    else:
+        assert attrs['o11y.client.wrapper'] == 'claude'
+        assert attrs['o11y.client.agent_engine'] == expected
+    if policy.mode != 'full' or policy.exclude:
+        assert '/private/claude/session.jsonl' not in json.dumps([
+            dict(span.attributes) for span in exporter.get_finished_spans()])
+        assert all('/private/claude/session.jsonl' not in path.read_text()
+                   for path in tmp_path.rglob('*.json'))
+
+
+def test_native_claude_message_identity_survives_batch_retry(runtime, monkeypatch):
+    tracer, exporter, send, _ = runtime
+    send('UserPromptSubmit', 5)
+    send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
+         turn_id='turn', message_id='message', final=True, delta='DONE')
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    send('Stop', 20)
+    before = next(span for span in by_role(exporter, 'callback') if span.name.endswith('.MessageDisplay'))
+    queued = next(entry['data'] for entry in hook._load_batch_events('s_gen_1')
+                  if entry['event'] == 'MessageDisplay')
+    assert queued['_hook_observed_agent_engine'] == 'claude'
+    assert 'transcript_path' not in queued
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    assert hook._flush_generation(tracer, 's_gen_1', hook._load_session_context('s'), 'claude')
+    after = [span for span in by_role(exporter, 'callback') if span.name.endswith('.MessageDisplay')][-1]
+    assert after.attributes['o11y.client.name'] == 'claude'
+    assert after.context == before.context
+    assert (after.start_time, after.end_time) == (before.start_time, before.end_time)
+    assert not hook._load_batch_events('s_gen_1')
+
+
+@pytest.mark.parametrize('with_prompt', [False, True])
+def test_native_claude_message_identity_survives_streaming_retry(runtime, monkeypatch, with_prompt):
+    tracer, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
+    if with_prompt:
+        send('UserPromptSubmit', 5)
+    # A session can attach after prompt submission; MessageDisplay is then
+    # the first observed generation callback and contributes a shared turn_id.
+    send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
+         turn_id='turn', message_id='message', final=True, delta='DONE')
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    send('Stop', 20)
+    before = by_role(exporter, 'generation')[-1]
+    assert before.attributes['o11y.client.name'] == 'claude'
+    queued = next(record for record in hook._load_session_context('s')['stream_outbox']
+                  if record['role'] == 'generation')
+    assert queued['data']['_hook_observed_agent_engine'] == 'claude'
+    assert 'transcript_path' not in queued['data']
+    generation_key = queued['generation_key']
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    assert hook._emit_streaming_event(tracer, 's', 'Stop', {'_replay_only': True}, 'claude', None)
+    after = by_role(exporter, 'generation')[-1]
+    assert after.attributes['o11y.client.name'] == 'claude'
+    assert after.attributes['o11y.client.generation_id'] == generation_key
+    assert after.context == before.context
+    assert (after.start_time, after.end_time) == (before.start_time, before.end_time)
+    assert not hook._load_session_context('s')['stream_outbox']
+    send('SessionEnd', 30)
+    assert all(span.attributes['o11y.client.name'] == 'claude' for span in exporter.get_finished_spans())
+
+
+@pytest.mark.parametrize('masked', [False, True])
+def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkeypatch, masked):
+    import logging
+    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+
+    _, exporter, send, root = runtime
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=masked))
+    monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
+    log_exporter = InMemoryLogRecordExporter()
+    log_provider = LoggerProvider()
+    log_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    logger = logging.Logger('native-blocked-command', level=logging.INFO)
+    handler = LoggingHandler(logger_provider=log_provider)
+    logger.addHandler(handler)
+    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
+    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    secret = 'canary-fake-value'
+    command = f'API_KEY={secret} printf "native-canary-ok\\n"'
+    response = '<tool_use_error>Blocked: sleep 35 followed by: ' + command + '</tool_use_error>'
+    try:
+        send('UserPromptSubmit', 5)
+        send('PostToolUseFailure', 10, tool_name='Bash', tool_use_id='call', tool_response=response)
+        send('PostToolBatch', 15, tool_calls=[{'tool_name': 'Bash', 'tool_use_id': 'call',
+                                            'tool_input': {'command': command}, 'tool_response': response}])
+        # Buffered state must be safe before any SDK export or later masking.
+        persisted = '\n'.join(path.read_text() for path in root.rglob('*.json*'))
+        assert (secret not in persisted) is masked
+        queued = next(entry['data'] for entry in hook._load_batch_events('s_gen_1')
+                      if entry['event'] == 'PostToolUseFailure')
+        assert queued['tool_response_length'] == len(response)
+        assert queued['tool_response_sha256'] == hashlib.sha256(response.encode()).hexdigest()
+        send('Stop', 20)
+        send('SessionEnd', 30)
+        spans = json.dumps([dict(span.attributes) for span in exporter.get_finished_spans()])
+        logs = log_exporter.get_finished_logs()
+        assert logs
+        bodies = json.dumps([item.log_record.body for item in logs])
+        assert (secret not in spans) is masked
+        assert (secret not in bodies) is masked
+        batch = next(item.log_record for item in logs if item.log_record.body.get('hook_event_name') == 'PostToolBatch')
+        assert batch.span_id in {span.context.span_id for span in exporter.get_finished_spans()}
+        assert ('[REDACTED]' in batch.body['tool_calls'][0]['tool_response']) is masked
+    finally:
+        handler.close()
+        log_provider.shutdown()
+
+
 def test_nested_late_batch_child_owns_its_terminal(runtime):
     _, exporter, send, _ = runtime
     send('UserPromptSubmit', 10)

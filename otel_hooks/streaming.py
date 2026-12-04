@@ -69,7 +69,7 @@ def plan(state, event, data, generation_key):
                 ('conversation_id', 'generation_id', 'agent_name', 'agent_type', 'agent_version', 'agent_resource_id', 'model', 'request_model',
                  'provider_name', 'provider', 'model_provider', 'vendor', 'agent_engine', 'agentEngine', 'engine', 'engine_name',
                  'ide_name', 'ide', 'client', 'source_app', 'o11y.client.name', 'service.name', 'service_name',
-                 'agent_action_name', 'trajectory_id', 'turn_id') if k in data},
+                 'agent_action_name', 'trajectory_id', 'turn_id', '_hook_observed_agent_engine') if k in data},
                 'session_id': data.get('session_id'), '_hook_event_time_ns': now,
                 '_hook_observed_time_ns': data.get('_hook_observed_time_ns', now)},
         }

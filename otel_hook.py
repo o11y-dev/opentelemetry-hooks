@@ -2779,6 +2779,17 @@ def main() -> int:
     )
     event_name = canonical_event.event_name
     data = canonical_event.to_lifecycle_data()
+    # Resolve provider evidence before capture can omit discriminating fields
+    # (for example Claude transcript_path alongside a shared turn_id). Persist
+    # only the canonical identity, never the omitted source value. Incoming
+    # private fields cannot supply this runtime-owned observation.
+    observed_engine = _resolved_agent_engine(
+        {**{key: value for key, value in original_data.items() if not key.startswith('_')},
+         '_hook_original_event': raw_event},
+        initial_session_ctx, ide=ide,
+    )
+    if observed_engine:
+        data['_hook_observed_agent_engine'] = observed_engine
     # Pure parsing can retain identity and length/hash facts from omitted
     # conversation content, without persisting that content.
     observed = canonical_event if input_unchanged else adapter.parse(

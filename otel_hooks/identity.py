@@ -250,6 +250,12 @@ def _resolved_agent_engine(
     ide: Optional[str] = None,
 ) -> Optional[str]:
     payload = data or {}
+    # This canonical value is generated from the original payload before
+    # capture filtering. It survives persistence/replay without retaining the
+    # private path/content that distinguished the native provider.
+    observed = _normalize_ide_name(payload.get('_hook_observed_agent_engine'))
+    if observed:
+        return observed
     resolved = _detect_agent_engine(payload)
     if resolved and ide and resolved != ide and not _has_strong_engine_signal(payload, resolved):
         resolved = None

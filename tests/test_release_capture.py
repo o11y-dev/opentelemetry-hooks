@@ -80,6 +80,9 @@ def test_partial_exclusion_keeps_original_conversation_facts(runtime, monkeypatc
     ("curl -H 'Authorization: Bearer shorttoken' https://example.test", ['shorttoken']),
     ('curl --header "Proxy-Authorization: Basic abc=" https://example.test', ['abc=']),
     ('API_KEY=shortvalue TOKEN="two words" python app.py', ['shortvalue', 'two words']),
+    ('<tool_use_error>Blocked: sleep 35 followed by: API_KEY=canary-fake-value printf "ok"</tool_use_error>', ['canary-fake-value']),
+    ('note: "API_KEY=shortvalue TOKEN=another-short"', ['shortvalue', 'another-short']),
+    ('first=second=API_KEY=shortvalue', ['shortvalue']),
     ('aws configure AKIAIOSFODNN7EXAMPLE', ['AKIAIOSFODNN7EXAMPLE']),
     ('git clone https://ghp_abcdefghijklmnopqrstuvwxyz0123456789@example.test/repo',
      ['ghp_abcdefghijklmnopqrstuvwxyz0123456789']),
@@ -123,6 +126,12 @@ def test_masking_covers_all_persisted_surfaces_and_preserves_observation_facts(
     assert data['_payload_facts']['tool_input']['length'] == len(original)
     assert data['_payload_facts']['tool_input']['sha256'] == hashlib.sha256(original.encode()).hexdigest()
     assert data['tool_input']['benign'] == 'hello'
+
+
+def test_large_nested_labels_keep_sensitive_assignment_visible_to_masking():
+    prefix = 'a=' * 20000
+    command = prefix + 'API_KEY=shortvalue'
+    assert _mask_text(command) == prefix + 'API_KEY=[REDACTED]'
 
 
 def test_masking_runs_before_preview_truncation():
@@ -197,10 +206,15 @@ def test_redaction_revision_prevents_reusing_queues_from_old_masking_policy():
     assert policy.fingerprint != old
 
 
-def test_serialized_redaction_fix_isolates_earlier_candidate_queues(runtime, monkeypatch):
+@pytest.mark.parametrize('previous_revision', [1, 2])
+def test_serialized_redaction_fix_isolates_earlier_candidate_queues(runtime, monkeypatch, previous_revision):
     config = {'capture': {'mode': 'full', 'mask': True}, 'batch': {'on_stop': True}}
+    policy = CapturePolicy.from_config(config)
+    previous_policy = hashlib.sha256(json.dumps({
+        'schema_version': 3, 'redaction_revision': previous_revision, **policy.__dict__,
+    }, sort_keys=True).encode()).hexdigest()[:16]
     hook._apply_config_env(config)
-    previous = Path(hook._BATCH_DIR).parent.parent / 'de349c3d9cc474c4' / 'batches'
+    previous = Path(hook._BATCH_DIR).parent.parent / previous_policy / 'batches'
     previous.mkdir(parents=True, exist_ok=True)
     old_batch = previous / 's_gen_1.jsonl'
     original = json.dumps({'event': 'PreToolUse', 'data': {'session_id': 's', 'tool_args': 'API_KEY=old-secret'}}) + '\n'
