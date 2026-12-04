@@ -453,6 +453,9 @@ class ToolInvocationCorrelator:
         elif event_name in {"PostToolUse", "PostToolUseFailure"} and invocation_id:
             prepared = self._close_tool(event_name, prepared, invocation_id)
 
+        if self.ide == 'cursor' and event_name in {'BeforeShellExecution', 'AfterShellExecution'}:
+            prepared = self._correlate_cursor_shell(prepared, invocation_id)
+
         return self._decision(prepared)
 
     def _decision(
@@ -547,6 +550,18 @@ class ToolInvocationCorrelator:
             invocation["mcp_after_seen"] = True
             _store_mcp_result(invocation, prepared, capture_content=self.capture_content)
             invocation.setdefault("mcp_status", "success")
+        return prepared
+
+    def _correlate_cursor_shell(self, data: dict, invocation_id: Optional[str]) -> dict:
+        """Retain dedicated Shell callbacks under one exact generic invocation."""
+        prepared = {key: value for key, value in data.items() if key != '_hook_tool_alias'}
+        candidates = [item for item in self.invocations
+                      if invocation_id and item.get('tool_use_id') == invocation_id
+                      and item.get('provider') == 'cursor' and item.get('tool_name') == 'Shell'
+                      and item.get('generation_key') == self.generation_key
+                      and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))]
+        if len(candidates) == 1 and data.get('tool_name') in (None, 'Shell'):
+            prepared['_hook_tool_alias'] = True
         return prepared
 
     def _close_tool(self, event_name: str, data: dict, invocation_id: str) -> dict:

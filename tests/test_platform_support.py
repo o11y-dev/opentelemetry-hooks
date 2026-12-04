@@ -200,6 +200,19 @@ def test_installed_cli_replays_unicode_session_outside_checkout(tmp_path):
     assert "résumé" not in json.dumps(spans, ensure_ascii=False)
 
 
+def test_equal_session_and_generation_ids_allow_batch_append_and_ack(tmp_path, monkeypatch):
+    monkeypatch.setattr(otel_hook, "_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setattr(otel_hook, "_BATCH_DIR", str(tmp_path / "batches"))
+    identity = "shared-native-id"
+    payload = {"session_id": identity, "generation_id": identity, "tool_use_id": "fixture-call"}
+    with otel_hook._acquire_lock(otel_hook._session_lock_path(identity)):
+        otel_hook._append_batch_event(identity, "PreToolUse", payload)
+        records = otel_hook._load_batch_events(identity)
+        assert len(records) == 1 and records[0]["data"] == payload
+        otel_hook._ack_batch_snapshot(identity, {otel_hook._batch_record_key(records[0])})
+    assert otel_hook._load_batch_events(identity) == []
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Executes native Windows shells")
 @pytest.mark.parametrize("agent,shell", [("copilot", "powershell.exe"), ("codex", "cmd.exe")])
 def test_native_windows_shell_executes_registered_command(agent, shell, tmp_path):

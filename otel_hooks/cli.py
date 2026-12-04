@@ -802,7 +802,7 @@ def _pending_state_summary(runtime) -> dict:
 
     sessions = files(runtime._SESSION_DIR, "*.json")
     batches = files(runtime._BATCH_DIR, "*.jsonl")
-    locks = files(runtime._LOCK_DIR, "*.lock")
+    locks = files(runtime._LOCK_DIR, "*.lock") + files(os.path.join(runtime._LOCK_DIR, "batches"), "*.lock")
     mtimes = [os.path.getmtime(path) for path in sessions + batches if os.path.exists(path)]
     oldest_age = max(0, int(time.time() - min(mtimes))) if mtimes else 0
     return {

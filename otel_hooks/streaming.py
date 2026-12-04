@@ -49,6 +49,14 @@ def bound_scopes(state, now):
                            scope_only=not scope.get('batch_scope')))
 
 
+def _cursor_shell_invocations(state, data, generation_key):
+    return [item for item in state.get('tool_invocations', [])
+            if data.get('tool_use_id') and item.get('tool_use_id') == data['tool_use_id']
+            and item.get('provider') == 'cursor' and item.get('tool_name') == 'Shell'
+            and item.get('generation_key') == generation_key
+            and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))]
+
+
 def plan(state, event, data, generation_key):
     now = data.get('_hook_event_time_ns') or data['_hook_observed_time_ns']
     generations = state.setdefault('stream_generations', {})
@@ -87,11 +95,15 @@ def plan(state, event, data, generation_key):
     existing_tool = next((p for p in reversed(pending) if p['event'] != 'SubagentStart'
                           and invocation and p.get('invocation') == invocation
                           and branch(p['data']) == branch(data)), None)
-    if existing_tool and event in {'BeforeMCPExecution', 'AfterMCPExecution'}:
+    if existing_tool and (event in {'BeforeMCPExecution', 'AfterMCPExecution'} or data.get('_hook_tool_alias')):
         parent = existing_tool['span_id']
     owner = matching or agent_scope or existing_tool or {}
     batch_delivery = bool(handoff or owner.get('batch_delivery') or owner.get('batch_scope'))
-    if event in _START_END and event != 'SubagentStart' and not invocation:
+    if data.get('_hook_tool_alias'):
+        aliases = _cursor_shell_invocations(state, data, generation_key)
+        if len(aliases) == 1 and aliases[0].get('stream_scope_span_id'):
+            parent = aliases[0]['stream_scope_span_id']
+    elif event in _START_END and event != 'SubagentStart' and not invocation:
         pass  # No reliable invocation identity: retain callback evidence only.
     elif event in _START_END and existing_tool and event == 'BeforeMCPExecution':
         pass  # A correlated alias is another callback, not another invocation.
@@ -104,6 +116,10 @@ def plan(state, event, data, generation_key):
                  'batch_delivery': batch_delivery}
         pending.append(scope)
         parent = scope['span_id']
+        if event == 'PreToolUse' and data.get('_hook_provider_adapter') == 'cursor':
+            aliases = _cursor_shell_invocations(state, data, generation_key)
+            if len(aliases) == 1:
+                aliases[0]['stream_scope_span_id'] = scope['span_id']
     elif matching:
         parent = matching['span_id']
         closed = dict(matching, end=now, basis='matching_callback', missing=False)

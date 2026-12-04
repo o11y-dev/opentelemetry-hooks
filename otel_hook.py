@@ -1871,13 +1871,19 @@ def _batch_path(key: str) -> str:
     return os.path.join(_BATCH_DIR, f"{safe_key}.jsonl")
 
 
+def _batch_lock_path(key: str) -> str:
+    # Native generation IDs may equal their session ID. Keep their append/ack
+    # locks in a separate domain from the owning session context lock.
+    safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
+    return os.path.join(_LOCK_DIR, "batches", f"{safe_key}.lock")
+
+
 def _append_batch_event(key: str, event_name: str, data: dict) -> None:
     os.makedirs(_BATCH_DIR, exist_ok=True)
     observed = data.get('_hook_observed_time_ns') or time.time_ns()
     record = {"event": event_name, "timestamp_ns": data.get('_hook_event_time_ns') or observed,
               "observed_time_ns": observed, "span_id": new_span_id(), "data": data}
-    lock_path = os.path.join(_LOCK_DIR, f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', key)}.lock")
-    with _acquire_lock(lock_path):
+    with _acquire_lock(_batch_lock_path(key)):
         with open(_batch_path(key), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=True) + "\n")
 
@@ -1895,8 +1901,7 @@ def _ack_batch_snapshot(key, consumed, *, retire=False):
     quarantining it, retire only those records and retain unattempted callbacks.
     No session lock is acquired while this file lock is held.
     """
-    safe_key = re.sub(r'[^A-Za-z0-9_.-]+', '_', key)
-    with _acquire_lock(os.path.join(_LOCK_DIR, f'{safe_key}.lock')):
+    with _acquire_lock(_batch_lock_path(key)):
         current = _load_batch_events(key)
         remaining = [record for record in current if _batch_record_key(record) not in consumed]
         if remaining and not retire:
@@ -2713,15 +2718,16 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             agent_id = evt_data.get('agent_id') or evt_data.get('subagent_id')
             tool_id = evt_data.get('tool_use_id') or evt_data.get('tool_call_id') or evt_data.get('call_id')
             parent_id = agent_parents.get(agent_id) if evt != 'SubagentStart' else agent_parents.get(evt_data.get('parent_agent_id'))
-            if tool_id and evt in {'PostToolUse', 'PostToolUseFailure', 'AfterMCPExecution', 'AfterShellExecution'}:
+            if tool_id and (evt in {'PostToolUse', 'PostToolUseFailure', 'AfterMCPExecution', 'AfterShellExecution'}
+                            or evt_data.get('_hook_tool_alias')):
                 parent_id = tool_parents.get((agent_id, tool_id)) or parent_id
             if parent_id:
                 callback_parent = _make_trace_context(identity['trace_id'], parent_id)
             if evt == 'SubagentStart' and agent_id:
                 agent_parents[agent_id] = entry['span_id']
-            if evt in {'PreToolUse', 'BeforeMCPExecution', 'BeforeShellExecution'} and tool_id:
+            if evt in {'PreToolUse', 'BeforeMCPExecution', 'BeforeShellExecution'} and tool_id and not evt_data.get('_hook_tool_alias'):
                 tool_parents[(agent_id, tool_id)] = entry['span_id']
-            role = ('callback' if evt_data.get('_mcp_correlated_evidence') else scope_role(evt))
+            role = ('callback' if evt_data.get('_mcp_correlated_evidence') or evt_data.get('_hook_tool_alias') else scope_role(evt))
             if session_ctx and session_ctx.get('finalizing') and role in {'subagent', 'tool'} and not terminals[idx]:
                 next_ts = session_ctx.get('end_time_ns') or last_ts
                 timing_basis, missing_end = session_ctx.get('end_reason', 'timeout'), True
@@ -3282,16 +3288,25 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
     if sk and event_name in _SESSION_START_EVENTS and not closed_observation:
         session_ctx, start_observation = _observe_session_start(sk, data, ide, expected_context=observation_owner)
         closed_observation = bool(getattr(start_observation, 'data', {}).get('_hook_closed_observation'))
+    agent_engine = _resolved_agent_engine(data, session_ctx, ide=ide)
+    model = _first_present(data, ("request_model", "model", "model_name"))
     if sk and not closed_observation:
-        updated, _ = _update_session_context(sk, lambda latest: latest.__setitem__(
-            'observation_revision', latest.get('observation_revision', 0) + 1)
-            if not observation_owner or _execution_owner(latest) == _execution_owner(observation_owner) else None)
+        def update_observations(latest: dict) -> None:
+            if observation_owner and _execution_owner(latest) != _execution_owner(observation_owner):
+                return
+            latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+            if agent_engine and agent_engine != ide:
+                latest["agent_engine"] = agent_engine
+                latest["agent_engine_confirmed"] = True
+            if isinstance(model, str) and model:
+                latest["last_known_model"] = model
+
+        updated, _ = _update_session_context(sk, update_observations)
         if updated and (not observation_owner or _execution_owner(updated) == _execution_owner(observation_owner)):
             session_ctx = updated
     if not closed_observation:
         session_ctx = _maybe_bind_session_to_upstream_context(sk, session_ctx, data)
         session_ctx = _maybe_enrich_session_context(sk, session_ctx, data)
-    agent_engine = _resolved_agent_engine(data, session_ctx, ide=ide)
 
     if _safe_bool(os.getenv("IDE_OTEL_LOG_EVENTS", "")):
         _LOGGER.info(
@@ -3352,22 +3367,6 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
         if closed_observation:
             _emit_stdout_response(event_name, ide, data)
             return 0
-        if sk and session_ctx:
-            model = _first_present(data, ("request_model", "model", "model_name"))
-
-            def update_observations(latest: dict) -> None:
-                if observation_owner and _execution_owner(latest) != _execution_owner(observation_owner):
-                    return
-                if agent_engine and agent_engine != ide:
-                    latest["agent_engine"] = agent_engine
-                    latest["agent_engine_confirmed"] = True
-                if model:
-                    latest["last_known_model"] = model
-
-            updated, _result = _update_session_context(sk, update_observations)
-            if updated and (not observation_owner or _execution_owner(updated) == _execution_owner(observation_owner)):
-                session_ctx = updated
-
         # ── Batch mode: session-level trace hierarchy ──
         if _batch_enabled():
 

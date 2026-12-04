@@ -27,6 +27,7 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Handle equal Cursor session/generation IDs without lock collisions, correlate dedicated Shell callbacks with their generic invocation, and retain resolved model identity when Auto/default placeholders follow it.
 - Support the optional OpenTelemetry logging bridge after SDK handler removal, preserving typed JSON bodies and nanosecond observation times.
 - Preserve native subagent ownership, resumed-session observations and repeated terminal callbacks across lifecycle transitions; retain immutable retry identities and fence delivery acknowledgments against newer state.
 - Correlate native Codex launches and Gemini tools without conflating concurrent invocations or truncating nested tool durations.
