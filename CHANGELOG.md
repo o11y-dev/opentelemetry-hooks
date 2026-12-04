@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+## 0.16.0 (2026-12-04)
+
 ### Added
-- Current OTel cache-write and tool identity attributes alongside legacy names, an explicit project total-token attribute, and a source-pinned Coralogix/OTel compatibility audit with remaining conformance validation.
+- Current OTel cache-write and tool identity attributes, an explicit project total-token attribute, and a source-pinned Coralogix/OTel compatibility audit. Standard attributes require no custom extraction mappings; legacy telemetry names are removed.
 - Jamf/Intune offline hash-locked deployment, explicit machine/user registration, SDK-independent detection, shared Claude managed telemetry configuration, enforced exporter policy and operator lifecycle documentation.
 - Original observation/event timing, provider-aware inclusive token accounting, UTF-8 payload facts, capture-policy provenance, protected identity/usage mappings and shared canonical/recursive attribute budgets.
 - Optional `logs.max_body_bytes` and bounded `batch.max_export_attempts` with retained policy-local quarantine records.
@@ -25,6 +27,10 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Redact recognized credentials consistently in captured previews, recursive source attributes and JSON log bodies when masking is enabled, before truncation or persistence. Cover curl basic authentication, Authorization headers, sensitive assignments/structured fields and AWS/GitHub credentials. Preserve original observation hashes/sizes and valid correlation IDs; isolate old queues by redaction revision. Thanks to @sauravGit for the detailed investigation in #97.
+- Preserve exact model/provider/tool/agent identities under preview limits and retain native Windsurf MCP and Gemini model attribution in metadata-only capture.
+- Use the same effective model/provider for sampling, semantic attributes and inclusive usage accounting, including session/generation/configuration fallback. Suppress incomplete structured tool results after terminal merges.
+- Retain asynchronous subagent scopes across root generation completion, honor nested parent-agent relationships and preserve scope IDs/timestamps across retries and SDK initialization failures. Distinguish observed session ends from maintenance timeouts.
 - Retain OpenAI Responses cache/reasoning usage details and explicit provider aliases through default capture, and emit integer `gen_ai.request.top_k` values.
 - Preserve Cursor subagent/parent relationship IDs, Claude elicitation IDs and failure duration, and OpenCode tool invocation IDs in canonical attributes.
 - Detect PowerShell-only Copilot registrations in `doctor` and retry incomplete bootstrap installs until dependency provisioning succeeds.

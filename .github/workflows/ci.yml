@@ -113,6 +113,8 @@ jobs:
             "tests/test_platform_support.py",
             "tests/test_contracts.py",
             "tests/test_capture.py",
+            "tests/test_release_capture.py",
+            "tests/test_timing_index.py",
             "tests/test_parser_reuse.py",
             "tests/test_mcp_normalization.py",
             "tests/test_cli_boundaries.py",

@@ -33,6 +33,37 @@ and verify which batches replay before resuming collection. See
 [configuration and state behavior](configuration.md).
 
 
+## Upgrading from 0.15.0 to 0.16.0
+
+Standard OTel identity and usage fields are built in. No new `capture.mappings`
+entries are required. Keep mappings only for additional source evidence, with
+custom targets outside reserved `gen_ai.*`, `o11y.*`, `error.*`, `otel.*` and
+trace/span ID fields. Remove mappings that tried to populate standard attributes;
+the runtime now owns those values. Existing configuration is preserved and is
+never silently rewritten. Invalid protected mappings fail closed for telemetry,
+and the harness still receives its passive continuation response.
+
+| Previous consumer field | Use in 0.16.0 |
+|---|---|
+| `gen_ai.system` | `gen_ai.provider.name` |
+| `gen_ai.usage.total_tokens` | `o11y.usage.total_tokens` |
+| `gen_ai.usage.cache_creation.input_tokens` | `gen_ai.usage.cache_write.input_tokens` |
+| `gen_ai.client.*` | `o11y.client.*` |
+
+With masking enabled, recognized credentials are redacted from all captured
+surfaces, including source attributes and JSON log bodies. Original hashes and
+sizes still describe the observation before filtering/masking. Known semantic
+identities remain exact or are omitted; they never become misleading prefixes.
+The redaction-policy revision isolates earlier queues. Review and retain old
+queues/quarantine under the policy that created them; do not copy them into the
+new policy directory.
+
+Back up config and registrations, remove protected mapping targets, install
+`opentelemetry-hooks==0.16.0`, rerun setup in the original scope, and run `doctor`.
+Then complete the canary below before expanding rollout. Package installation
+preserves endpoints/authentication and unrelated registrations; setup is
+idempotent. Consumer query changes are intentional and require explicit migration.
+
 ## Schema version 3 rollout
 
 Review the [current schema contract](telemetry-reference.md#schema-version-3) and
@@ -64,5 +95,5 @@ so pending earlier-schema records are isolated rather than translated.
 
 For rollback, stop the canary, preserve policy-specific queues/quarantine for
 investigation, restore the prior package and configuration, rerun setup, and
-verify delivery. Do not copy schema-v2 records into an older policy queue or
+verify delivery. Do not copy records between schema/policy queues or
 assume rollback deletes previously exported data.

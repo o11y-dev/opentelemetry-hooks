@@ -29,7 +29,7 @@ Build the approved PR/release wheel in CI, then resolve the target bundle:
 ```bash
 python -m build
 python scripts/build_mdm_bundle.py \
-  --wheel dist/opentelemetry_hooks-0.15.0-py3-none-any.whl \
+  --wheel dist/opentelemetry_hooks-0.16.0-py3-none-any.whl \
   --constraints examples/mdm/runtime-constraints.txt \
   --platform macosx_11_0_arm64 --python-version 3.12 \
   --output bundle-macos-arm64
@@ -45,7 +45,7 @@ set; they do not prove that every platform has compatible binaries.
 Deliver the lock, wheels and scripts through a trusted management channel. Keep
 the lock with the release record: replacing both a wheel and its approved lock
 defeats hash verification. Distinguish different builds of PR #99 by wheel hash,
-even when the package version remains `0.15.0`.
+even when the package version remains `0.16.0`.
 
 ## Deliver policy and credentials
 
@@ -100,7 +100,7 @@ Run on macOS as root:
 
 ```bash
 O11Y_DEPLOY_PYTHON=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 \
-  /bin/bash deploy-jamf.sh install /staged/bundle/wheels /staged/bundle/requirements.lock 0.15.0
+  /bin/bash deploy-jamf.sh install /staged/bundle/wheels /staged/bundle/requirements.lock 0.16.0
 ```
 
 Run on Windows as Administrator/SYSTEM:
@@ -108,7 +108,7 @@ Run on Windows as Administrator/SYSTEM:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy-intune.ps1 `
   -Action install -Wheelhouse C:\Staged\bundle\wheels `
-  -LockFile C:\Staged\bundle\requirements.lock -Version 0.15.0 `
+  -LockFile C:\Staged\bundle\requirements.lock -Version 0.16.0 `
   -Python 'C:\Program Files\Python312\python.exe'
 ```
 
@@ -145,22 +145,22 @@ settings apply or the organization must schedule user-context setup at onboardin
 
 ## Detection and remediation
 
-Jamf detection: `deploy-jamf.sh detect '' '' 0.15.0`. Intune detection:
-`deploy-intune.ps1 -Action detect -Version 0.15.0`. Capture exit status; zero means
+Jamf detection: `deploy-jamf.sh detect '' '' 0.16.0`. Intune detection:
+`deploy-intune.ps1 -Action detect -Version 0.16.0`. Capture exit status; zero means
 the expected version, dependency metadata and registrations were found. Use
 action `remediate` with the installation arguments to repair. The SDK-independent
 underlying command is:
 
 ```bash
 otel-hook managed status --scope machine --agent cursor \
-  --executable /absolute/path/to/otel-hook --expected-version 0.15.0
+  --executable /absolute/path/to/otel-hook --expected-version 0.16.0
 ```
 
 The report identifies scope, path, version and issues. A sanitized abbreviated
 example is:
 
 ```json
-{"status":"installed","scope":"machine","issues":[],"version":"0.15.0","backend_delivery":"unverified"}
+{"status":"installed","scope":"machine","issues":[],"version":"0.16.0","backend_delivery":"unverified"}
 ```
 
 As the developer, run `otel-hook --claude doctor --agent claude --json` to inspect

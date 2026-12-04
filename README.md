@@ -171,6 +171,21 @@ Changing capture policy isolates pending state from the previous policy to avoid
 replaying previously permitted content. It can split an active session's trace.
 Old files and already exported data are not retroactively deleted.
 
+## Upgrading to 0.16.0
+
+Standard model, provider, tool and token attributes are generated automatically;
+you do not need to add capture mappings. This version adopts semantic schema 3
+without legacy telemetry aliases. Update queries that use retired names and
+remove custom mappings into reserved `gen_ai.*`, `o11y.*`, `error.*` or `otel.*`
+namespaces before upgrading. Invalid mappings disable telemetry while allowing
+the agent to continue. See the [migration checklist](docs/upgrades.md#upgrading-from-0150-to-0160).
+
+Capture defaults remain metadata-only with hook logs off. With `capture.mask=true`
+(or `IDE_OTEL_MASK_PROMPTS=true`), recognized credentials are redacted from
+permitted previews, source attributes and JSON log bodies before persistence.
+Masking is best effort; use exclusions for content that must never be retained.
+The [capture policy](docs/configuration.md) documents the controls and limits.
+
 ## Performance
 
 Buffered timing reconstruction indexes branch boundaries and matching terminal
