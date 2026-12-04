@@ -15,6 +15,8 @@ This capture pipeline changes defaults and consumer contracts. Before upgrading:
    Omitting the mode selects `metadata_only`; hook logs default off. Use
    `logs.enabled` to enable the log signal. Existing runtime aliases remain
    supported; old per-content and per-event log switches do not restore capture.
+   For optional hook logs, install `opentelemetry-hooks[logs]` with the package
+   manager that owns `otel-hook`.
 3. Update consumers that rely on separate shell/MCP/tool/conversation logs or old
    flattened fields. Validate their interpretation against the
    [telemetry contract](telemetry-reference.md), not just successful export.

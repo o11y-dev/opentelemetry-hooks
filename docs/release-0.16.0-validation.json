@@ -1,84 +1,137 @@
 {
   "candidate_version": "0.16.0",
   "schema_version": 3,
-  "source_commit": null,
+  "source_commit": "b54d92956300656d5ea729f011d07db3d8ffbfb9",
+  "release_ready": false,
+  "defaults": {
+    "capture_mode": "metadata_only",
+    "hook_logs_enabled": false
+  },
   "validation": {
-    "status": "pending_final_source_verification",
-    "python_suite": "pending_final_source_verification",
-    "lint": "pending_final_source_verification",
-    "bun_contract_tests": "pending_final_source_verification",
-    "packaging": "candidate_passed_final_source_pending",
-    "installed_assets_match_source": "candidate_passed_final_source_pending",
-    "installed_upgrade_scenarios": {
-      "candidate_passed": 15,
-      "final_source_status": "pending"
+    "python_suite": {
+      "sdk_version": "1.46.0",
+      "passed": 1116,
+      "skipped": 3
     },
-    "fresh_install_upgrade_and_rollback": "candidate_passed_final_source_pending",
-    "ci": "pending_final_source_verification"
+    "lint": "passed",
+    "bun_contract_tests": {
+      "passed": 4
+    },
+    "packaging": "passed",
+    "wheel_record": "verified",
+    "installed_assets_match_source": true,
+    "installed_upgrade_scenarios": {
+      "passed": 15
+    },
+    "fresh_install_upgrade_and_rollback": "passed",
+    "config_and_unrelated_registrations_preserved": true,
+    "span_only_install": {
+      "sdk_version": "1.46.0",
+      "optional_logging_dependency_installed": false,
+      "span_count": 8,
+      "log_count": 0,
+      "schema_version": 3,
+      "status": "passed"
+    },
+    "optional_logs": {
+      "sdk_versions": [
+        "1.45.3",
+        "1.46.0"
+      ],
+      "typed_json": "passed",
+      "nanosecond_timestamps": "passed",
+      "native_delivery": "passed"
+    },
+    "ci": {
+      "pull_request": {
+        "run_id": 47406100053,
+        "status": "passed",
+        "jobs_passed": 6
+      },
+      "push": {
+        "run_id": 47406085146,
+        "status": "passed",
+        "jobs_passed": 6
+      }
+    }
   },
   "native_canaries": {
-    "required_supported_cases": [
+    "sdk_version": "1.45.3",
+    "supported_cases_passed": 53,
+    "capture_and_lifecycle_implementation_matches_validated_source": true,
+    "optional_log_compatibility_checked_separately": true,
+    "matrix_scope": [
       "metadata_only",
       "masked_content",
       "synthetic_unmasked_control",
       "exclusions",
-      "complete_session_ancestry",
-      "nested_and_async_completion",
+      "original_payload_facts",
+      "complete_trace_ancestry",
+      "supported_nested_and_async_completion",
       "long_generation",
       "unavailable_receiver",
-      "collector_rejection"
+      "collector_rejection",
+      "stable_retry_identity_and_timing"
     ],
     "adapters": [
       {
         "adapter": "claude",
-        "status": "pending_final_source_verification"
+        "version": "2.1.336",
+        "status": "passed",
+        "supported_cases_passed": 10
       },
       {
         "adapter": "codex",
-        "status": "partial_candidate_verification",
-        "verified": [
-          "capture_controls",
-          "receiver_recovery"
-        ],
-        "pending": [
-          "nested_ancestry_recheck",
-          "final_source_verification"
-        ]
+        "version": "0.174.0",
+        "status": "passed",
+        "supported_cases_passed": 12
       },
       {
         "adapter": "copilot",
-        "status": "supported_candidate_matrix_passed_final_source_pending"
+        "version": "1.0.120",
+        "status": "passed",
+        "supported_cases_passed": 12
       },
       {
         "adapter": "gemini",
-        "status": "partial_candidate_verification",
-        "verified": [
-          "capture_controls",
-          "receiver_controls"
+        "version": "0.72.0",
+        "status": "passed",
+        "supported_cases_passed": 10,
+        "limits": [
+          "Nested and asynchronous local-agent contracts are not exposed."
         ],
-        "pending": [
-          "terminal_closure_recheck",
-          "final_source_verification"
+        "verified": [
+          "synchronous_agent_tool_timing",
+          "background_shell_completion",
+          "distinct_repeated_session_end_observations_in_one_trace"
+        ]
+      },
+      {
+        "adapter": "opencode",
+        "version": "1.19.6",
+        "status": "passed",
+        "supported_cases_passed": 1,
+        "verified": [
+          "two_native_turns",
+          "session_end_delivery_after_session_deletion",
+          "complete_trace_ancestry"
+        ]
+      },
+      {
+        "adapter": "antigravity",
+        "version": "1.5.24",
+        "status": "passed",
+        "supported_cases_passed": 8,
+        "limits": [
+          "The six-event native contract has no SessionEnd."
+        ],
+        "verified": [
+          "idle_maintenance_closure_with_inferred_missing_end"
         ]
       },
       {
         "adapter": "cursor",
         "status": "native_validation_pending"
-      },
-      {
-        "adapter": "opencode",
-        "status": "partial_candidate_verification",
-        "verified": [
-          "session_end_delivery",
-          "trace_ancestry"
-        ],
-        "pending": [
-          "final_source_verification"
-        ]
-      },
-      {
-        "adapter": "antigravity",
-        "status": "supported_candidate_matrix_passed_final_source_pending"
       },
       {
         "adapter": "windsurf",
@@ -87,7 +140,7 @@
     ]
   },
   "product_limits": [
-    "Masking recognizes supported credential patterns and is best effort; use metadata-only capture or exclusions for content that must not be retained.",
+    "Masking recognizes supported credential patterns and is best effort; metadata-only capture and explicit exclusions reduce content retention.",
     "SDK export success does not establish per-record collector acceptance; inspect collector rejection metrics.",
     "Callback timing samples are diagnostic, not a latency SLA.",
     "Native coverage depends on each harness's exposed events and does not establish complete model, usage, billing or transcript data."
