@@ -171,6 +171,29 @@ Changing capture policy isolates pending state from the previous policy to avoid
 replaying previously permitted content. It can split an active session's trace.
 Old files and already exported data are not retroactively deleted.
 
+## Performance
+
+Buffered timing reconstruction indexes branch boundaries and matching terminal
+callbacks once per loaded batch. This replaces quadratic suffix scans with linear
+indexed matching for normal session and invocation IDs. The index is rebuilt for
+every flush and retry; it is never cached across callbacks. Unusual identity
+values retain the existing comparison-based matching behavior.
+
+A local Linux/Python 3.12 benchmark used 4,000 alternating tool-start/tool-end
+callbacks in one generation, with a distinct invocation ID per pair. Median
+timing-reconstruction time across three runs:
+
+| Implementation | Time for 4,000 callbacks |
+|---|---:|
+| Previous suffix scans | 3,227.32 ms |
+| Indexed matching | 4.99 ms |
+
+These measurements cover timing reconstruction in an isolated Python process.
+Total callback latency also includes Python/SDK startup, capture processing, state
+locks, serialization and export. SDK dependency validation and recovery remain
+unchanged. See the [benchmark samples and method](docs/callback-timing-benchmark.json)
+for the measured baseline, memory usage and individual runs.
+
 ## Upgrade and rollback
 
 Back up the configuration, managed policy and hook registrations before upgrading.

@@ -31,7 +31,10 @@ from typing import Optional
 from otel_hooks import bootstrap, enrichment
 from otel_hooks.streaming import plan as plan_streaming
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
-from otel_hooks.timing import PersistedIdGenerator, export_identity, new_span_id, boundaries, matching_terminal, branch as event_branch
+from otel_hooks.timing import (
+    PersistedIdGenerator, export_identity, new_span_id, batch_timing, branch as event_branch,
+    boundaries as boundaries, matching_terminal as matching_terminal,
+)
 from otel_hooks.lifecycle import BufferedEventDecision, ToolInvocationCorrelator, enrich_buffered_event
 from otel_hooks.workspace import _collect_repository_attributes, _resolve_repository_context
 from otel_hooks.identity import (
@@ -2356,7 +2359,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
         owner = _session_key(batch[0].get('data') or {})
         if owner:
             _update_session_context(owner, lambda latest: latest.__setitem__('identity_committed', True))
-    intervals = boundaries(batch)
+    intervals, terminals = batch_timing(batch)
     first_ts = batch[0].get("timestamp_ns") or time.time_ns()
     last_ts = batch[-1].get("timestamp_ns") or time.time_ns()
 
@@ -2437,7 +2440,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             if missing_end:
                 span.set_attribute('o11y.timing.missing_end', True)
             with _span_context(span):
-                terminal = matching_terminal(batch, idx) if role in {'tool', 'subagent'} else None
+                terminal = terminals[idx] if role in {'tool', 'subagent'} else None
                 scope_data = completed_data(evt_data, terminal['data'], terminal['event']) if terminal else evt_data
                 _populate_span(span, evt, scope_data, ide, session_ctx=session_ctx, batch_model=batch_model, span_role=role)
                 _remember_agent_span_context(

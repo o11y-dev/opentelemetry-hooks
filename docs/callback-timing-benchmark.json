@@ -1,0 +1,39 @@
+{
+  "baseline_commit": "1d7b094090dd6684f58c72ac40f2f9823c458b82",
+  "candidate": "indexed batch timing; local perf/safe-callbacks branch",
+  "environment": {
+    "os": "Linux",
+    "python": "3.12"
+  },
+  "method": {
+    "callbacks": 4000,
+    "pattern": "alternating PreToolUse/PostToolUse in one branch, distinct invocation ID per pair",
+    "runs_per_implementation": 3,
+    "statistic": "median",
+    "clock": "time.perf_counter",
+    "scope": "timing reconstruction only, no SDK or network export",
+    "memory_scope": "peak RSS of isolated timing benchmark process; includes interpreter and input batch"
+  },
+  "measurements": {
+    "base": {
+      "callbacks": 4000,
+      "median_ms": 3227.322,
+      "samples_ms": [
+        3469.508,
+        3227.322,
+        3205.381
+      ],
+      "peak_rss_kib": 13312
+    },
+    "optimized": {
+      "callbacks": 4000,
+      "median_ms": 4.99,
+      "samples_ms": [
+        6.254,
+        4.99,
+        4.875
+      ],
+      "peak_rss_kib": 14080
+    }
+  }
+}

@@ -18,6 +18,7 @@
 - Native Windows installed-wheel CI covering parser contracts, UTF-8 input, local session capture and PowerShell/cmd command execution.
 
 ### Changed
+- Index buffered callback timing and terminal matches once per flush, preserving branch/matching semantics while avoiding quadratic scans on long generations. Rebuild the index on every flush/retry; unusual identity values retain the existing equality-based fallback.
 - Adopt semantic schema 3 without backward aliases: reserve `gen_ai.*` for current OTel fields, move hook metadata to `o11y.*`, remove deprecated system/cache/total attributes, and name reconstructed tool/agent invocations with their semantic operation. Validate structured content against pinned upstream JSON schemas and propagate matching terminal failures to invocation spans.
 - Use one capture pipeline for every configuration; metadata-only capture and disabled hook logs are the defaults.
 - Remove separate MCP, shell, tool and conversation log emitters and duplicate tool/metadata flattening. Consumers must migrate old log queries and configure their own attribute mappings.
