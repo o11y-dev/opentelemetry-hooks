@@ -35,7 +35,9 @@ from otel_hooks.timing import (
     PersistedIdGenerator, export_identity, new_span_id, batch_timing, branch as event_branch,
     boundaries as boundaries, matching_terminal as matching_terminal,
 )
-from otel_hooks.lifecycle import BufferedEventDecision, ToolInvocationCorrelator, enrich_buffered_event
+from otel_hooks.lifecycle import (
+    BufferedEventDecision, ToolInvocationCorrelator, enrich_buffered_event, correlate_claude_subagent_launch,
+)
 from otel_hooks.workspace import _collect_repository_attributes, _resolve_repository_context
 from otel_hooks.identity import (
     _detect_payload_client_name, _get_event_name, _get_os_info, _normalize_ide_name,
@@ -1864,10 +1866,17 @@ def _buffer_session_event(session_key: str, event_name: str, data: dict, ide: st
     def mutate(session_ctx: dict) -> BufferedEventDecision:
         if session_ctx.get("finalizing"):
             return BufferedEventDecision(None, data, duplicate=True)
+        prepared = correlate_claude_subagent_launch(
+            session_ctx, ide, event_name, data, now_ns, ttl_seconds=_state_ttl_seconds(),
+        )
+        return prepare(session_ctx, prepared)
+
+    def prepare(session_ctx: dict, data: dict) -> BufferedEventDecision:
         explicit_gen = _generation_key_from_data(data)
+        launch_generation = data.get('_hook_launch_generation_key')
         async_generation = _batch_generation_owner(session_ctx, event_name, data)
-        if async_generation:
-            gen_key = async_generation
+        if async_generation or launch_generation:
+            gen_key = async_generation or launch_generation
         elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (
@@ -1987,10 +1996,17 @@ def _prepare_streaming_session_event(
     def mutate(session_ctx: dict) -> BufferedEventDecision:
         if session_ctx.get("finalizing"):
             return BufferedEventDecision(None, data, duplicate=True)
+        prepared = correlate_claude_subagent_launch(
+            session_ctx, ide, event_name, data, now_ns, ttl_seconds=_state_ttl_seconds(),
+        )
+        return prepare(session_ctx, prepared)
+
+    def prepare(session_ctx: dict, data: dict) -> BufferedEventDecision:
         explicit_gen = _generation_key_from_data(data)
+        launch_generation = data.get('_hook_launch_generation_key')
         async_scope = active_agent_scope(session_ctx, event_name, data)
-        if async_scope:
-            gen_key = async_scope['generation_key']
+        if async_scope or launch_generation:
+            gen_key = async_scope['generation_key'] if async_scope else launch_generation
         elif event_name in _GENERATION_START_EVENTS:
             event_id = data.get("_hook_event_id")
             if (

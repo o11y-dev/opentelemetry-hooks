@@ -266,6 +266,69 @@ def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkey
         log_provider.shutdown()
 
 
+@pytest.mark.parametrize('mode', ['metadata_only', 'full'])
+@pytest.mark.parametrize('retry_child', [False, True])
+@pytest.mark.parametrize('batch', [False, True])
+def test_native_claude_nested_launch_retains_parent_and_generation(runtime, monkeypatch, mode, retry_child, batch):
+    tracer, exporter, send, root = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode=mode, mask=True))
+    outer_input = {'subagent_type': 'canary', 'prompt': 'NATIVE_TASK_CONTENT'}
+    child_input = {'subagent_type': 'fork', 'prompt': 'NATIVE_TASK_CONTENT'}
+    send('UserPromptSubmit', 10)
+    send('PreToolUse', 15, tool_name='Agent', tool_use_id='launch-outer', tool_input=outer_input)
+    send('SubagentStart', 20, agent_id='outer', agent_type='canary')
+    send('PostToolUse', 25, tool_name='Agent', tool_use_id='launch-outer',
+         tool_input=outer_input, tool_response={'isAsync': True, 'agentId': 'outer'})
+    send('Stop', 30)
+    send('PreToolUse', 40, agent_id='outer', agent_type='canary', tool_name='Agent',
+         tool_use_id='launch-child', tool_input=child_input)
+    # Native Claude omits parent and launch-tool IDs on this callback.
+    send('SubagentStart', 50, agent_id='child', agent_type='fork')
+    state = hook._load_session_context('s')
+    child = next(item for item in state['agent_invocations'] if item['agent_id'] == 'child')
+    assert child['parent_agent_id'] == 'outer'
+    assert child['generation_key'] == 's_gen_1'
+    assert child['launch_tool_use_id'] == 'launch-child'
+    assert child['parent_agent_id_source'] == 'unique_open_agent_launch'
+    assert state['generation_count'] == 1
+    launch = next(item for item in state['tool_invocations'] if item['tool_use_id'] == 'launch-child')
+    assert launch['invoked_agent_id'] == 'child'
+    assert 'NATIVE_TASK_CONTENT' not in json.dumps([state['tool_invocations'], state['agent_invocations']])
+    if mode == 'metadata_only':
+        assert 'NATIVE_TASK_CONTENT' not in '\n'.join(path.read_text() for path in root.rglob('*.json*'))
+    send('PreToolUse', 60, agent_id='child', tool_name='Bash', tool_use_id='bash')
+    send('PostToolUse', 70, agent_id='child', tool_name='Bash', tool_use_id='bash')
+    if retry_child:
+        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    send('SubagentStop', 80, agent_id='child', agent_type='fork')
+    if retry_child:
+        before = next(span for span in by_role(exporter, 'subagent')
+                      if span.attributes['o11y.client.agent_id'] == 'child')
+        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {'_replay_only': True}, 'claude', None)
+        after = [span for span in by_role(exporter, 'subagent')
+                 if span.attributes['o11y.client.agent_id'] == 'child'][-1]
+        assert after.context == before.context
+        assert (after.start_time, after.end_time) == (before.start_time, before.end_time)
+        assert not hook._load_session_context('s')['stream_outbox']
+    send('PostToolUse', 90, agent_id='outer', tool_name='Agent', tool_use_id='launch-child',
+         tool_input=child_input, tool_response={'status': 'completed', 'agentId': 'child'})
+    send('SubagentStop', 100, agent_id='outer', agent_type='canary')
+    send('SessionEnd', 110)
+    scopes = {span.attributes['o11y.client.agent_id']: span for span in by_role(exporter, 'subagent')}
+    assert scopes['child'].parent.span_id == scopes['outer'].context.span_id
+    assert (scopes['child'].start_time, scopes['child'].end_time) == (50, 80)
+    assert (scopes['outer'].start_time, scopes['outer'].end_time) == (20, 100)
+    bash = next(span for span in by_role(exporter, 'tool') if span.attributes['gen_ai.tool.call.id'] == 'bash')
+    assert bash.parent.span_id == scopes['child'].context.span_id
+    assert all('o11y.timing.missing_end' not in span.attributes for span in scopes.values())
+    generations = {span.context.span_id for span in by_role(exporter, 'generation')}
+    assert len(generations) == 1
+    identities = {span.context.span_id for span in exporter.get_finished_spans()}
+    assert all(span.parent is None or span.parent.span_id in identities for span in exporter.get_finished_spans())
+
+
 def test_nested_late_batch_child_owns_its_terminal(runtime):
     _, exporter, send, _ = runtime
     send('UserPromptSubmit', 10)

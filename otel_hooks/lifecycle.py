@@ -132,6 +132,59 @@ class SessionEventDeduplicator:
         return False
 
 
+def correlate_claude_subagent_launch(
+    session_ctx: dict, ide: str, event_name: str, data: dict, now_ns: int, *, ttl_seconds: int,
+) -> dict:
+    """Claim a unique native launch before allocating its child's generation.
+
+    Callers hold the session-state lock. Native starts omit their launch ID, so
+    ambiguous launches remain unmatched rather than choosing by order or type.
+    """
+    if ide != 'claude' or event_name != 'SubagentStart' or not data.get('agent_id'):
+        return data
+    _prune_session_event_state(session_ctx, now_ns, ttl_seconds)
+    prepared = {key: value for key, value in data.items() if key not in {
+        '_hook_launch_tool_use_id', '_hook_launch_generation_key', '_hook_launch_source', '_hook_parent_agent_id_source',
+    }}
+    child_id = prepared['agent_id']
+    explicit_parent = prepared.get('parent_agent_id')
+    existing = next((item for item in session_ctx.get('agent_invocations', [])
+                     if item.get('agent_id') == child_id), None)
+    if existing and existing.get('launch_tool_use_id'):
+        if explicit_parent and explicit_parent != existing.get('parent_agent_id'):
+            return prepared
+        prepared['parent_agent_id'] = existing['parent_agent_id']
+        prepared['_hook_launch_tool_use_id'] = existing['launch_tool_use_id']
+        prepared['_hook_launch_generation_key'] = existing['generation_key']
+        prepared['_hook_launch_source'] = existing['launch_source']
+        prepared['_hook_parent_agent_id_source'] = existing['parent_agent_id_source']
+        return prepared
+    if existing:
+        # An earlier unmatched start cannot consume a later launch on replay.
+        return prepared
+    candidates = [item for item in session_ctx.get('tool_invocations', [])
+                  if item.get('provider') == 'claude' and item.get('tool_name') == 'Agent'
+                  and item.get('state') == 'open' and not item.get('invoked_agent_id')]
+    if len(candidates) != 1:
+        return prepared
+    launch = candidates[0]
+    parent = launch.get('agent_id') or session_ctx.get('root_agent_id')
+    if not parent or parent == child_id or not launch.get('generation_key'):
+        return prepared
+    if launch.get('agent_id') and not any(item.get('agent_id') == parent and item.get('state') == 'open'
+                                          for item in session_ctx.get('agent_invocations', [])):
+        return prepared
+    if explicit_parent and explicit_parent != parent:
+        return prepared
+    launch['invoked_agent_id'] = child_id
+    prepared['parent_agent_id'] = parent
+    prepared['_hook_launch_tool_use_id'] = launch['tool_use_id']
+    prepared['_hook_launch_generation_key'] = launch['generation_key']
+    prepared['_hook_launch_source'] = 'unique_open_agent_launch'
+    prepared['_hook_parent_agent_id_source'] = 'provider' if explicit_parent else 'unique_open_agent_launch'
+    return prepared
+
+
 class SubagentInvocationCorrelator:
     """Correlate concurrent subagent callbacks before applying deduplication."""
 
@@ -186,6 +239,9 @@ class SubagentInvocationCorrelator:
             "agent_id": agent_id,
             "agent_id_source": prepared.get("agent_id_source"),
             "parent_agent_id": parent_id,
+            **{key: prepared['_hook_' + key] for key in (
+                'launch_tool_use_id', 'launch_source', 'parent_agent_id_source',
+            ) if '_hook_' + key in prepared},
             "agent_type": agent_type,
             "task": _stringify(task) if task is not None else None,
             "generation_key": self.generation_key,
@@ -410,6 +466,7 @@ class ToolInvocationCorrelator:
         server, tool = data.get("mcp_server"), data.get("mcp_tool")
         self.invocations.append({
             "tool_use_id": invocation_id,
+            "provider": self.ide,
             "agent_id": data.get("agent_id"),
             "tool_name": data.get("tool_name"),
             "tool_key": _event_tool_key(data),

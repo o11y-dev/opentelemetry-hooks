@@ -27,6 +27,8 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Deliver OpenCode callbacks through supported Bun Blob input redirection instead of the unsupported stdin method; keep payloads out of command arguments and hook output private.
+- Correlate native Claude subagent starts with a single unclaimed open Agent launch, preserving its owning parent and generation across root completion. Keep explicit parents authoritative and leave ambiguous launches unmatched; retain only launch IDs and provenance in correlation state.
 - Preserve native client identity before capture filtering removes provider evidence, so Claude MessageDisplay callbacks with shared turn IDs remain Claude in metadata-only and excluded-content capture without retaining transcript paths.
 - Keep hook-generated streaming generation IDs separate from provider identity evidence so Claude and Gemini generation spans retain their client identity; preserve native Cursor wrappers and retry identities.
 - Mask recognized assignments inside native tool-error text even when preceded by overlapping prose labels; advance the redaction policy revision to isolate earlier pending candidate queues, which remain preserved for review.

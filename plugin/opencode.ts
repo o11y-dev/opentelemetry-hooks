@@ -31,10 +31,9 @@ export const OtelHookPlugin: Plugin = async ({ $, directory }) => {
   async function invoke(payload: Record<string, unknown>): Promise<void> {
     const json = JSON.stringify(payload)
     try {
-      await $`otel-hook`
-        .stdin(json)
-        .quiet()
-        .nothrow()
+      // Bun shell accepts buffered Blob input redirection, not .stdin(json).
+      // Keep callback content out of command arguments and close stdin at EOF.
+      await $`otel-hook < ${new Blob([json])}`.quiet().nothrow()
     } catch {
       // pass
     }
