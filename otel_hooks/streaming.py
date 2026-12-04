@@ -1,6 +1,7 @@
 """Persistable streaming scope planner; I/O and SDK emission belong to runtime."""
 from .timing import branch, new_span_id
 from .semconv import completed_data, scope_role, span_name
+from .parsers.events import _GENERATION_START_EVENTS
 
 _START_END = {'PreToolUse': {'PostToolUse', 'PostToolUseFailure'},
               'BeforeShellExecution': {'AfterShellExecution'},
@@ -74,13 +75,16 @@ def plan(state, event, data, generation_key):
             'name': span_name('generation', event, data), 'role': 'generation', 'span_id': new_span_id(), 'trace_id': trace_id,
             'parent_span_id': session_parent, 'start': now, 'generation_key': generation_key,
             'data': {**{k: data[k] for k in
-                ('conversation_id', 'generation_id', 'agent_name', 'agent_type', 'agent_version', 'agent_resource_id', 'model', 'request_model',
+                ('conversation_id', 'generation_id', 'agent_id', 'subagent_id', 'parent_agent_id',
+                 'agent_name', 'agent_type', 'agent_version', 'agent_resource_id', 'model', 'request_model',
                  'provider_name', 'provider', 'model_provider', 'vendor', 'agent_engine', 'agentEngine', 'engine', 'engine_name',
                  'ide_name', 'ide', 'client', 'source_app', 'o11y.client.name', 'service.name', 'service_name',
-                 'agent_action_name', 'trajectory_id', 'turn_id', '_hook_observed_agent_engine') if k in data},
+                 'agent_action_name', 'trajectory_id', 'turn_id', '_hook_observed_agent_engine', '_hook_provider_adapter') if k in data},
                 'session_id': data.get('session_id'), '_hook_event_time_ns': now,
                 '_hook_observed_time_ns': data.get('_hook_observed_time_ns', now)},
         }
+        if event not in _GENERATION_START_EVENTS and '_hook_model_identity' in data:
+            generation['data']['_hook_model_identity'] = data['_hook_model_identity']
     handoff = state.get('batch_handoffs', {}).get(generation_key, {})
     parent = generation['span_id'] if generation else handoff.get('span_id') or session_parent
     agent = data.get('agent_id') or data.get('subagent_id')
@@ -95,6 +99,9 @@ def plan(state, event, data, generation_key):
     existing_tool = next((p for p in reversed(pending) if p['event'] != 'SubagentStart'
                           and invocation and p.get('invocation') == invocation
                           and branch(p['data']) == branch(data)), None)
+    identity_owner = matching or existing_tool
+    if identity_owner and '_hook_model_identity' in identity_owner['data']:
+        data = {**data, '_hook_model_identity': identity_owner['data']['_hook_model_identity']}
     if existing_tool and (event in {'BeforeMCPExecution', 'AfterMCPExecution'} or data.get('_hook_tool_alias')):
         parent = existing_tool['span_id']
     owner = matching or agent_scope or existing_tool or {}

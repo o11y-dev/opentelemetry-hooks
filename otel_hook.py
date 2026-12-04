@@ -1523,8 +1523,7 @@ def _new_session_context(data: dict, ide: str) -> dict:
         if upstream_ctx.get("tracestate"):
             ctx["tracestate"] = upstream_ctx["tracestate"]
         ctx["context_origin"] = "upstream"
-    if model := _first_present(data, ("request_model", "model", "model_name")):
-        ctx["last_known_model"] = model
+    enrichment.remember_model_observation(ctx, data, capture_policy=_CAPTURE_POLICY)
     if isinstance(data.get('conversation_id'), str) and data['conversation_id']:
         ctx['conversation_id'] = data['conversation_id']
 
@@ -2233,11 +2232,19 @@ def _prepare_streaming_session_event(
 def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
     """Persist scope and callback identities before retryable SDK export."""
     data.setdefault('_hook_observed_time_ns', time.time_ns())
-    current, records = _update_session_context(
-        session_key, lambda latest: (None if expected_execution is not None and _execution_signature(latest) != expected_execution
-                                     else list(latest.get('stream_outbox', [])) if data.get('_replay_only')
-                                     else plan_streaming(latest, event_name, data, generation_key)),
-    )
+
+    def prepare(latest):
+        if expected_execution is not None and _execution_signature(latest) != expected_execution:
+            return None
+        records = (list(latest.get('stream_outbox', [])) if data.get('_replay_only')
+                   else plan_streaming(latest, event_name, data, generation_key))
+        for record in records:
+            if not record['data'].get('_hook_model_exported'):
+                record['data'] = enrichment.freeze_model_identity(record['data'], latest, capture_policy=_CAPTURE_POLICY)
+                record['data']['_hook_model_exported'] = True
+        return records
+
+    current, records = _update_session_context(session_key, prepare)
     if not current or records is None:
         return False
     for record in records:
@@ -2660,6 +2667,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
     intervals, terminals = batch_timing(batch)
     first_ts = batch[0].get("timestamp_ns") or time.time_ns()
     last_ts = batch[-1].get("timestamp_ns") or time.time_ns()
+    generation_timing = identity.setdefault('generation_timing', {'start': first_ts, 'end': last_ts})
 
     # Use session trace context if available, so this generation shares the trace_id
     parent_ctx = _session_trace_context(session_ctx)
@@ -2674,13 +2682,45 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
     repo_root = (session_ctx or {}).get("repo_root")
     memory_summary = aggregate_generation_memory(batch, repo_root=repo_root)
     first_event_data = batch[0].get("data") if batch else {}
+    # A prompt may precede native BeforeModel evidence. Resolve generation
+    # identity at first export, then persist it with the stable export IDs.
+    generation_data = {key: value for key, value in first_event_data.items()
+                       if key != '_hook_model_identity' or batch[0].get('event') not in _GENERATION_START_EVENTS}
+    generation_identity = identity.setdefault('model_identity', enrichment.freeze_model_identity(
+        generation_data, session_ctx, batch_model, capture_policy=_CAPTURE_POLICY)['_hook_model_identity'])
+    generation_data['_hook_model_identity'] = generation_identity
+    generation_data['_hook_model_exported'] = True
+    model_identities = identity.setdefault('model_identities', {})
+    scope_timings = identity.setdefault('scope_timings', {})
+    deferred_ids = set(((session_ctx or {}).get('batch_scope_sources') or {}).get(gen_key, []))
+    for idx, terminal in enumerate(terminals):
+        start_identity = (batch[idx].get('data') or {}).get('_hook_model_identity')
+        if terminal and start_identity is not None and scope_role(batch[idx].get('event')) in {'tool', 'subagent'}:
+            terminal['data'] = {**terminal['data'], '_hook_model_identity': start_identity}
+    for idx, entry in enumerate(batch):
+        evt, evt_data = entry.get('event') or 'unknown', entry.get('data') or {}
+        role = 'callback' if evt_data.get('_mcp_correlated_evidence') or evt_data.get('_hook_tool_alias') else scope_role(evt)
+        terminal = terminals[idx] if role in {'tool', 'subagent'} else None
+        scope_data = completed_data(evt_data, terminal['data'], terminal['event']) if terminal else evt_data
+        if (entry['span_id'] in deferred_ids or session_ctx and not terminal
+                and (evt_data.get('agent_id') or evt_data.get('subagent_id')) and role in {'tool', 'subagent'}):
+            continue  # Unemitted scopes may still receive direct terminal facts.
+        snapshot = model_identities.setdefault(entry['span_id'], enrichment.freeze_model_identity(
+            scope_data, session_ctx, batch_model, capture_policy=_CAPTURE_POLICY)['_hook_model_identity'])
+        entry['export_data'] = {**scope_data, '_hook_model_identity': snapshot, '_hook_model_exported': True}
+        end, basis, missing = intervals[idx]
+        if session_ctx and session_ctx.get('finalizing') and role in {'tool', 'subagent'} and not terminal:
+            end, basis, missing = session_ctx.get('end_time_ns') or last_ts, session_ctx.get('end_reason', 'timeout'), True
+        scope_timings.setdefault(entry['span_id'], {'start': entry.get('timestamp_ns') or time.time_ns(),
+                                                   'end': end, 'basis': basis, 'missing': missing})
+    _atomic_write_json(identity_path, identity)
 
     span_kind = SpanKind.INTERNAL if SpanKind is not None else None
     with export_identity(identity['trace_id'], identity['span_id']):
         gen_span = tracer.start_span(
             operation_span_name('generation', 'UserPromptSubmit', first_event_data), kind=span_kind,
-            attributes=_initial_span_attributes('generation', 'UserPromptSubmit', first_event_data, batch_model, session_ctx=session_ctx),
-            context=parent_ctx, start_time=first_ts,
+            attributes=_initial_span_attributes('generation', 'UserPromptSubmit', generation_data, batch_model, session_ctx=session_ctx),
+            context=parent_ctx, start_time=generation_timing['start'],
         )
     gen_ctx = trace.set_span_in_context(gen_span)
     agent_parents = {item['agent_id']: item['start_span_id']
@@ -2690,7 +2730,6 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                     for item in (session_ctx or {}).get('tool_invocations', [])
                     if item.get('tool_use_id') and item.get('start_span_id')}
     deferred = []
-    deferred_ids = set(((session_ctx or {}).get('batch_scope_sources') or {}).get(gen_key, []))
     with _span_context(gen_span):
         gen_span.set_attribute("o11y.span.role", "generation")
         gen_span.set_attribute("o11y.client.generation_id", gen_key)
@@ -2728,9 +2767,6 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             if evt in {'PreToolUse', 'BeforeMCPExecution', 'BeforeShellExecution'} and tool_id and not evt_data.get('_hook_tool_alias'):
                 tool_parents[(agent_id, tool_id)] = entry['span_id']
             role = ('callback' if evt_data.get('_mcp_correlated_evidence') or evt_data.get('_hook_tool_alias') else scope_role(evt))
-            if session_ctx and session_ctx.get('finalizing') and role in {'subagent', 'tool'} and not terminals[idx]:
-                next_ts = session_ctx.get('end_time_ns') or last_ts
-                timing_basis, missing_end = session_ctx.get('end_reason', 'timeout'), True
             if entry['span_id'] in deferred_ids:
                 continue
             if (session_ctx and not terminals[idx]
@@ -2740,10 +2776,13 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                                  'parent_span_id': parent_id or identity['span_id'], 'start': ts, 'data': evt_data,
                                  'invocation': tool_id, 'generation_key': gen_key, 'batch_scope': True, 'batch_delivery': True})
                 continue
+            timing = scope_timings[entry['span_id']]
+            ts, next_ts, timing_basis, missing_end = timing['start'], timing['end'], timing['basis'], timing['missing']
+            scope_data = entry['export_data']
             with export_identity(identity['trace_id'], entry['span_id']):
                 span = tracer.start_span(
                     operation_span_name(role, evt, evt_data), kind=span_kind,
-                    attributes=_initial_span_attributes(role, evt, evt_data, batch_model, session_ctx=session_ctx),
+                    attributes=_initial_span_attributes(role, evt, scope_data, batch_model, session_ctx=session_ctx),
                     context=callback_parent, start_time=ts,
                     links=_event_span_links(evt_data, session_ctx),
                 )
@@ -2752,8 +2791,6 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
             if missing_end:
                 span.set_attribute('o11y.timing.missing_end', True)
             with _span_context(span):
-                terminal = terminals[idx] if role in {'tool', 'subagent'} else None
-                scope_data = completed_data(evt_data, terminal['data'], terminal['event']) if terminal else evt_data
                 _populate_span(span, evt, scope_data, ide, session_ctx=session_ctx, batch_model=batch_model, span_role=role)
                 _remember_agent_span_context(
                     _session_key(evt_data),
@@ -2770,7 +2807,7 @@ def _flush_generation_unlocked(tracer, gen_key: str, session_ctx: Optional[dict]
                          and event_branch(entry.get('data') or {}) == event_branch(first_event_data)), None)
         if terminal:
             _apply_operation_status(gen_span, terminal['event'], terminal['data'])
-        gen_span.end(end_time=last_ts)
+        gen_span.end(end_time=generation_timing['end'])
 
     owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
     if owner:
@@ -3023,6 +3060,8 @@ def _observe_session_start(session_key, data, ide, *, expected_context=None):
         timestamp = data.get('_hook_event_time_ns') or data.get('_hook_observed_time_ns')
         if timestamp:
             latest['start_time_ns'] = min(latest.get('start_time_ns') or timestamp, timestamp)
+        enrichment.prune_model_observations(latest, data.get('_hook_observed_time_ns') or time.time_ns(), _state_ttl_seconds())
+        data.update(enrichment.freeze_model_identity(data, latest, capture_policy=_CAPTURE_POLICY))
         _append_batch_event(f'{session_key}_session', 'SessionStart', data)
         latest['observation_revision'] = latest.get('observation_revision', 0) + 1
         return True
@@ -3295,15 +3334,22 @@ def _process_callback(*, input_data, original_data, data, ide, raw_event, captur
             if observation_owner and _execution_owner(latest) != _execution_owner(observation_owner):
                 return
             latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+            enrichment.prune_model_observations(latest, observed_time_ns, _state_ttl_seconds())
             if agent_engine and agent_engine != ide:
                 latest["agent_engine"] = agent_engine
                 latest["agent_engine_confirmed"] = True
             if isinstance(model, str) and model:
-                latest["last_known_model"] = model
+                enrichment.remember_model_observation(latest, data, capture_policy=_CAPTURE_POLICY)
+            # Resolve before releasing this observation's ownership lock: a
+            # later callback must not supply identity to an earlier operation.
+            if event_name not in _GENERATION_START_EVENTS:
+                data.update(enrichment.freeze_model_identity(data, latest, capture_policy=_CAPTURE_POLICY))
 
         updated, _ = _update_session_context(sk, update_observations)
         if updated and (not observation_owner or _execution_owner(updated) == _execution_owner(observation_owner)):
             session_ctx = updated
+    elif event_name not in _GENERATION_START_EVENTS:
+        data = enrichment.freeze_model_identity(data, session_ctx, capture_policy=_CAPTURE_POLICY)
     if not closed_observation:
         session_ctx = _maybe_bind_session_to_upstream_context(sk, session_ctx, data)
         session_ctx = _maybe_enrich_session_context(sk, session_ctx, data)

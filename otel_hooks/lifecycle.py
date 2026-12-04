@@ -253,6 +253,7 @@ class SubagentInvocationCorrelator:
             "state": "open",
             "started_at_ns": self.now_ns,
             "updated_at_ns": self.now_ns,
+            **{key: prepared[key] for key in ('_hook_model_identity',) if key in prepared},
         })
         del self.invocations[:-_AGENT_INVOCATION_LIMIT]
         return prepared
@@ -292,6 +293,8 @@ class SubagentInvocationCorrelator:
             return prepared, False
 
         invocation = candidates[0]
+        if '_hook_model_identity' in invocation:
+            prepared['_hook_model_identity'] = invocation['_hook_model_identity']
         prepared.setdefault("agent_id", invocation.get("agent_id"))
         prepared.setdefault("agent_id_source", invocation.get("agent_id_source"))
         prepared.setdefault("parent_agent_id", invocation.get("parent_agent_id"))
@@ -335,6 +338,10 @@ def _store_mcp_result(invocation: dict, data: dict, *, capture_content: bool) ->
 def _merge_invocation_data(data: dict, invocation: dict) -> dict:
     """Fill absent canonical fields without replacing callback evidence."""
     merged = dict(data)
+    if ('_hook_model_identity' in invocation
+            and invocation.get('provider') in (None, data.get('_hook_provider_adapter'))
+            and invocation.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))):
+        merged['_hook_model_identity'] = invocation['_hook_model_identity']
     for key in (
         "tool_use_id",
         "mcp_server",
@@ -487,13 +494,14 @@ class ToolInvocationCorrelator:
         return {**data, 'tool_use_id': candidates[0]['tool_use_id'], '_hook_tool_id_source': 'hook'}
 
     def _record_open_tool(self, data: dict, invocation_id: str) -> None:
-        if any(item.get("tool_use_id") == invocation_id for item in self.invocations):
+        if any(item.get("tool_use_id") == invocation_id and item.get('provider') == self.ide
+               and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id')) for item in self.invocations):
             return
         server, tool = data.get("mcp_server"), data.get("mcp_tool")
         self.invocations.append({
             "tool_use_id": invocation_id,
             "provider": self.ide,
-            "agent_id": data.get("agent_id"),
+            "agent_id": data.get("agent_id") or data.get('subagent_id'),
             "tool_name": data.get("tool_name"),
             "tool_key": _event_tool_key(data),
             "tool_input_sha256": (data.get('_payload_facts') or {}).get('tool_input', {}).get('sha256'),
@@ -505,6 +513,7 @@ class ToolInvocationCorrelator:
             "state": "open",
             "started_at_ns": self.now_ns,
             "updated_at_ns": self.now_ns,
+            **{key: data[key] for key in ('_hook_model_identity',) if key in data},
         })
         del self.invocations[:-_SESSION_INVOCATION_LIMIT]
 
@@ -515,6 +524,8 @@ class ToolInvocationCorrelator:
         prepared = dict(data)
         invocation_id = candidates[0]["tool_use_id"]
         prepared["tool_use_id"] = invocation_id
+        if '_hook_model_identity' in candidates[0]:
+            prepared['_hook_model_identity'] = candidates[0]['_hook_model_identity']
         duplicate = self.deduplicator.seen(f"tool:{event_name}:{invocation_id}")
         return prepared, duplicate
 
@@ -539,6 +550,8 @@ class ToolInvocationCorrelator:
         invocation = candidates[0]
         prepared = dict(data)
         prepared["tool_use_id"] = invocation["tool_use_id"]
+        if '_hook_model_identity' in invocation:
+            prepared['_hook_model_identity'] = invocation['_hook_model_identity']
         server, tool = prepared.get("mcp_server"), prepared.get("mcp_tool")
         invocation["mcp_server"] = server or invocation.get("mcp_server")
         invocation["mcp_tool"] = tool or invocation.get("mcp_tool")
@@ -562,11 +575,15 @@ class ToolInvocationCorrelator:
                       and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))]
         if len(candidates) == 1 and data.get('tool_name') in (None, 'Shell'):
             prepared['_hook_tool_alias'] = True
+            if '_hook_model_identity' in candidates[0]:
+                prepared['_hook_model_identity'] = candidates[0]['_hook_model_identity']
         return prepared
 
     def _close_tool(self, event_name: str, data: dict, invocation_id: str) -> dict:
         invocation = next(
-            (item for item in self.invocations if item.get("tool_use_id") == invocation_id),
+            (item for item in self.invocations if item.get("tool_use_id") == invocation_id
+             and item.get('provider') == self.ide
+             and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))),
             None,
         )
         if invocation is None:
@@ -593,6 +610,8 @@ def enrich_buffered_event(data: dict, session_ctx: Optional[dict]) -> dict:
         (
             item for item in session_ctx.get("tool_invocations", [])
             if item.get("tool_use_id") == invocation_id
+            and item.get('provider') in (None, data.get('_hook_provider_adapter'))
+            and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))
         ),
         None,
     )

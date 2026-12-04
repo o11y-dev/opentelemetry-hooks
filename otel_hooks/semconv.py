@@ -88,7 +88,13 @@ def completed_data(start, end, event):
         'status', 'exit_code', 'error', 'error_length', 'error_type', 'error_code',
         'is_interrupt', '_hook_failure_observed', 'tool_response', 'tool_output',
         'mcp_output', 'result_json', 'tool_response_truncated', 'is_partial', 'truncated',
+        'response_model',
     ) if key in end}}
+    # Matching native model facts can resolve a previously unknown/fallback
+    # request identity; a directly observed start model remains authoritative.
+    if not any(text(start.get(key)) for key in ('request_model', 'model', 'model_name')):
+        result.update({key: end[key] for key in ('request_model', 'model', 'model_name',
+                                               'provider_name', 'provider', 'model_provider', 'vendor') if key in end})
     result['_payload_facts'] = {**start.get('_payload_facts', {}), **end.get('_payload_facts', {})}
     dropped = (start.get('_canonical_dropped_fields') or 0) + (end.get('_canonical_dropped_fields') or 0)
     if dropped:
