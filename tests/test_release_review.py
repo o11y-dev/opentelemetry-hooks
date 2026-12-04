@@ -52,6 +52,78 @@ def by_role(exporter, role):
     return [span for span in exporter.get_finished_spans() if span.attributes.get('o11y.span.role') == role]
 
 
+@pytest.mark.parametrize("provider,prompt,terminal", [("claude", "UserPromptSubmit", "Stop"), ("gemini", "BeforeAgent", "AfterAgent")])
+@pytest.mark.parametrize("with_prompt", [False, True])
+def test_streaming_generation_identity_uses_provider_evidence(runtime, monkeypatch, provider, prompt, terminal, with_prompt):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: provider)
+    send('SessionStart', 10)
+    if with_prompt:
+        send(prompt, 20, prompt='synthetic prompt')
+    send(terminal, 30)
+    generations = by_role(exporter, 'generation')
+    assert len(generations) == 1
+    generation = generations[0]
+    assert generation.attributes['o11y.client.name'] == provider
+    assert generation.attributes['o11y.client.generation_id'] == 's_gen_1'
+    assert 'o11y.client.agent_engine' not in generation.attributes
+    assert 'o11y.client.wrapper' not in generation.attributes
+
+
+@pytest.mark.parametrize("provider,fields", [
+    ("windsurf", {"agent_action_name": "pre_user_prompt", "trajectory_id": "trajectory", "execution_id": "native-generation"}),
+    ("claude", {"client": "Claude Code", "generation_id": "native-generation"}),
+    ("claude", {"agent_engine": "claude", "generation_id": "native-generation"}),
+])
+def test_streaming_generation_retains_native_identity_precedence(runtime, monkeypatch, provider, fields):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full'))
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
+    monkeypatch.setattr(hook, '_detect_ide', lambda data: provider)
+    send('UserPromptSubmit', 10, **fields)
+    send('Stop', 20, **fields)
+    generations = by_role(exporter, 'generation')
+    assert len(generations) == 1
+    assert generations[0].attributes['o11y.client.name'] == provider
+    assert 'o11y.client.wrapper' not in generations[0].attributes
+
+
+def test_streaming_generation_identity_and_key_survive_export_retry(runtime, monkeypatch):
+    tracer, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
+    send('UserPromptSubmit', 10)
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    send('Stop', 20)
+    before = by_role(exporter, 'generation')[-1]
+    queued = hook._load_session_context('s')['stream_outbox']
+    generation = next(record for record in queued if record['role'] == 'generation')
+    assert generation['generation_key'] == 's_gen_1'
+    assert 'generation_id' not in generation['data']
+    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    assert hook._emit_streaming_event(tracer, 's', 'Stop', {'_replay_only': True}, 'claude', None)
+    after = by_role(exporter, 'generation')[-1]
+    assert after.context == before.context
+    assert (after.start_time, after.end_time) == (before.start_time, before.end_time)
+    assert after.attributes['o11y.client.name'] == 'claude'
+    assert after.attributes['o11y.client.generation_id'] == 's_gen_1'
+    assert not hook._load_session_context('s')['stream_outbox']
+
+
+def test_streaming_generation_preserves_native_cursor_wrapper_identity(runtime, monkeypatch):
+    _, exporter, send, _ = runtime
+    monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
+    send('UserPromptSubmit', 10, generation_id='native-cursor-generation')
+    send('Stop', 20, generation_id='native-cursor-generation')
+    generations = by_role(exporter, 'generation')
+    assert len(generations) == 1
+    attrs = generations[0].attributes
+    assert attrs['o11y.client.name'] == 'cursor'
+    assert attrs['o11y.client.wrapper'] == 'claude'
+    assert attrs['o11y.client.agent_engine'] == 'cursor'
+    assert attrs['o11y.client.generation_id'] == 'native-cursor-generation'
+
+
 def test_nested_late_batch_child_owns_its_terminal(runtime):
     _, exporter, send, _ = runtime
     send('UserPromptSubmit', 10)

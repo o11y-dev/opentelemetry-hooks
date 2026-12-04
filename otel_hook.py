@@ -2064,6 +2064,8 @@ def _emit_streaming_event(tracer, session_key, event_name, data, ide, generation
                 _populate_span(span, record['event'], record['data'], ide, session_ctx=current, span_role=role)
                 _remember_agent_span_context(session_key, current, record['event'], record['data'], span)
         span.set_attribute('o11y.span.role', role)
+        if role == 'generation' and record.get('generation_key'):
+            span.set_attribute('o11y.client.generation_id', record['generation_key'])
         if record['end'] < record['start']:
             span.set_attribute('o11y.timing.end_before_start', True)
         span.end(end_time=record['end'])

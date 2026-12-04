@@ -60,12 +60,16 @@ def plan(state, event, data, generation_key):
     finished = state.setdefault('stream_finished_generations', [])
     generation = generations.get(generation_key)
     owns_pending_scope = any(scope.get('generation_key') == generation_key for scope in pending)
+    # A hook-generated key is scope identity, not native Cursor identity evidence.
     if generation_key and generation is None and generation_key not in finished and not owns_pending_scope:
         generation = generations[generation_key] = {
             'name': span_name('generation', event, data), 'role': 'generation', 'span_id': new_span_id(), 'trace_id': trace_id,
-            'parent_span_id': session_parent, 'start': now, 'data': {**{k: data[k] for k in
-                ('conversation_id', 'agent_name', 'agent_type', 'agent_version', 'agent_resource_id', 'model', 'request_model',
-                 'provider_name', 'provider', 'model_provider', 'vendor') if k in data}, 'generation_id': generation_key,
+            'parent_span_id': session_parent, 'start': now, 'generation_key': generation_key,
+            'data': {**{k: data[k] for k in
+                ('conversation_id', 'generation_id', 'agent_name', 'agent_type', 'agent_version', 'agent_resource_id', 'model', 'request_model',
+                 'provider_name', 'provider', 'model_provider', 'vendor', 'agent_engine', 'agentEngine', 'engine', 'engine_name',
+                 'ide_name', 'ide', 'client', 'source_app', 'o11y.client.name', 'service.name', 'service_name',
+                 'agent_action_name', 'trajectory_id', 'turn_id') if k in data},
                 'session_id': data.get('session_id'), '_hook_event_time_ns': now,
                 '_hook_observed_time_ns': data.get('_hook_observed_time_ns', now)},
         }

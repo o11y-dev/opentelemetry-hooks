@@ -27,6 +27,7 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Keep hook-generated streaming generation IDs separate from provider identity evidence so Claude and Gemini generation spans retain their client identity; preserve native Cursor wrappers and retry identities.
 - Redact recognized credentials consistently in captured previews, recursive source attributes and JSON log bodies when masking is enabled, before truncation or persistence. Cover curl basic authentication, Authorization headers, sensitive assignments/structured fields and AWS/GitHub credentials. Preserve original observation hashes/sizes and valid correlation IDs; isolate old queues by redaction revision. Thanks to @sauravGit for the detailed investigation in #97.
 - Preserve exact model/provider/tool/agent identities under preview limits and retain native Windsurf MCP and Gemini model attribution in metadata-only capture.
 - Use the same effective model/provider for sampling, semantic attributes and inclusive usage accounting, including session/generation/configuration fallback. Suppress incomplete structured tool results after terminal merges.
