@@ -14,16 +14,14 @@ class AntigravityEventAdapter(BaseParser):
     event_text_fields = {**BaseParser.event_text_fields,
                          "PreInvocation": ("prompt", "user", ("lastUserInput",))}
 
-    def normalize(self, original_event_name, event_name, data, session_ctx=None):
-        event = super().normalize(original_event_name, event_name, data, session_ctx=session_ctx)
-        event.lifecycle_data.pop("_hook_native_antigravity", None)
-        event.lifecycle_data.pop("_hook_generation_pending", None)
+    def _finalize_provider_fields(self, original_event_name, event_name, original_data, normalized_data):
+        normalized_data.pop("_hook_native_antigravity", None)
+        normalized_data.pop("_hook_generation_pending", None)
         if original_event_name in _ANTIGRAVITY_NATIVE_EVENTS:
             # Determined from the observed callback name, not a provider private key.
-            event.lifecycle_data["_hook_native_antigravity"] = True
-            if original_event_name == "Stop" and data.get("fullyIdle") is False:
-                event.lifecycle_data["_hook_generation_pending"] = True
-        return event
+            normalized_data["_hook_native_antigravity"] = True
+            if original_event_name == "Stop" and original_data.get("fullyIdle") is False:
+                normalized_data["_hook_generation_pending"] = True
 
     def _normalize_provider_fields(self, event_name: str, data: dict) -> None:
         call = data.pop("toolCall", None)

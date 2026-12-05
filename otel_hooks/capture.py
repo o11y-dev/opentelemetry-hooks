@@ -10,6 +10,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from .redaction import REDACTION_REVISION, REDACTED, mask_text, sensitive_key
+from .payloads import payload_facts as payload_facts
 
 
 def attribute_name(value: str) -> str:
@@ -96,6 +97,9 @@ class CapturePolicy:
     mask: bool = False
     logs_enabled: bool = False
     user_identity: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'mappings', dict(self.mappings))
 
     @property
     def content_enabled(self) -> bool:
@@ -323,40 +327,18 @@ class CapturePolicy:
         return result
 
 
-def payload_facts(data: dict) -> dict:
-    """Measure original canonical payloads without retaining their content."""
-    from .parsers.common import _hash_text, _stringify
-    facts = {}
-    for label in ('tool_input', 'tool_output', 'tool_response', 'mcp_input', 'mcp_output', 'result_json', 'output'):
-        if data.get(label) is not None:
-            text = _stringify(data[label])
-            facts[label] = {'length': len(text), 'bytes': len(text.encode('utf-8')),
-                            'sha256': _hash_text(text), 'hash_basis': 'legacy_stringify_utf8',
-                            'serialization_version': '1'}
-            canonical = (json.dumps(data[label], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-                         if isinstance(data[label], (dict, list)) else text)
-            facts[label]['bytes'] = len(canonical.encode('utf-8'))
-            facts[label]['fingerprint.sha256'] = _hash_text(canonical)
-            facts[label]['fingerprint.basis'] = 'sorted_compact_json_utf8' if isinstance(data[label], (dict, list)) else 'utf8_text'
-    return facts
-
-
 def bound_runtime_payload(data: dict, policy: CapturePolicy) -> dict:
     """Bound parsed canonical previews before persistence; log bodies have their own limit.
 
     Observation fingerprints are computed before this operation. JSON structures
     remain valid; omitted fields and shortened previews are separately marked.
     """
-    from .parsers.common import _safe_bool
-    from dataclasses import replace
-    import os
-
     facts = data.get('_payload_facts') or payload_facts(data)
     used, dropped = 0, 0
     incomplete = set(data.get('_canonical_incomplete_payloads', []))
     payloads = {'tool_input', 'mcp_input', 'tool_response', 'tool_output', 'mcp_output', 'result_json', 'output'}
-    masked = policy.mask or _safe_bool(os.getenv('IDE_OTEL_MASK_PROMPTS', ''))
-    redactor = policy if policy.mask else replace(policy, mask=masked)
+    masked = policy.mask
+    redactor = policy
 
     def drop(path, count=1):
         nonlocal dropped

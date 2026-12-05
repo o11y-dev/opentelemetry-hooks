@@ -2,8 +2,7 @@
 from typing import Optional
 from typing import Tuple
 import os
-import json
-import hashlib
+from .. import payloads
 from ..redaction import (
     _EMAIL_RE as _EMAIL_RE, _TOKEN_RE as _TOKEN_RE, _HOME_RE as _HOME_RE,
     _WINDOWS_HOME_RE as _WINDOWS_HOME_RE, mask_text,
@@ -14,14 +13,12 @@ from .events import (
 )
 
 
+_stringify = payloads.stringify
+_hash_text = payloads.hash_text
+
+
 def _safe_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _stringify(value) -> str:
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=True)
-    return str(value)
 
 
 def _first_present(data: dict, keys: tuple):
@@ -43,32 +40,8 @@ def _normalize_input_data(data: dict) -> dict:
 
 
 def _bound_tool_response_payload(data: dict, *, retain_content: bool = False) -> None:
-    """Keep buffered tool responses small while preserving exact size evidence."""
-    value = data.get("tool_response")
-    if value is None:
-        return
-
-    text = _stringify(value)
-    data["tool_response_length"] = len(text)
-    data["tool_response_sha256"] = _hash_text(text)
-
-    # Provider aliases are normalized before this boundary. Keeping both copies
-    # defeats the payload bound for camelCase callbacks.
-    data.pop("toolResponse", None)
-
-    max_chars = _text_max_chars()
-    if len(text) <= max_chars:
-        return
-
-    data["tool_response_truncated"] = True
-    if retain_content and max_chars > 0:
-        data["tool_response"] = text[:max_chars]
-    else:
-        data.pop("tool_response", None)
-
-
-def _hash_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """Compatibility boundary for callers using the legacy preview setting."""
+    payloads.bound_tool_response_payload(data, retain_content=retain_content, max_chars=_text_max_chars())
 
 
 def _mask_text(text: str) -> str:

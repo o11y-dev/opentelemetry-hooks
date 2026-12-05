@@ -471,10 +471,8 @@ def test_claude_batch_and_compaction_content_not_persisted(monkeypatch, isolated
         assert span.attributes[f"o11y.client.compaction.{label}.length"] == len("PRIVATE_FIXTURE")
 
 
-def test_claude_batch_capture_is_explicit_masked_and_bounded(monkeypatch):
-    policy = otel_hook.CapturePolicy(mode="full")
-    monkeypatch.setenv("IDE_OTEL_MASK_PROMPTS", "true")
-    monkeypatch.setenv("IDE_OTEL_TEXT_MAX_CHARS", "32")
+def test_claude_batch_capture_is_explicit_masked_and_bounded():
+    policy = otel_hook.CapturePolicy(mode="full", mask=True, max_string_length=32)
     original = "fixture@example.test " + "x" * 100
     event = otel_hook.ClaudeEventAdapter(capture_policy=policy).normalize("PostToolBatch", None, {
         "tool_calls": [{"tool_response": original}],

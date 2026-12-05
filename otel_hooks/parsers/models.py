@@ -1,5 +1,6 @@
 """Models hook parsing; independent of the telemetry runtime."""
 from dataclasses import dataclass
+from copy import deepcopy
 from typing import Optional
 from .common import (
     _hash_text,
@@ -79,6 +80,9 @@ class CanonicalHookEvent:
     native: NativeTelemetryContext
     lifecycle_data: dict
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'lifecycle_data', deepcopy(self.lifecycle_data))
+
     def to_lifecycle_data(self) -> dict:
         """Return the normalized, privacy-safe payload used by lifecycle services."""
-        return dict(self.lifecycle_data)
+        return deepcopy(self.lifecycle_data)

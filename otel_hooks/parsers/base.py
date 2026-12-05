@@ -12,13 +12,13 @@ from .common import (
     _stringify,
     _first_present,
     _normalize_input_data,
-    _bound_tool_response_payload,
     _hash_text,
     _session_key,
     _generation_key_from_data,
     _normalize_mcp_event_data,
 )
-from ..capture import CapturePolicy, payload_facts
+from ..capture import CapturePolicy
+from ..payloads import payload_facts, bound_tool_response_payload
 from .models import (
     ConversationRecord,
     AgentRelationship,
@@ -55,6 +55,11 @@ class BaseParser:
         # Runtime supplies the effective policy after filtering. Standalone
         # parsers retain hashes only unless explicitly configured otherwise.
         self.capture_policy = capture_policy or CapturePolicy()
+        self._preview_limit = None
+
+    @property
+    def _text_preview_limit(self) -> int:
+        return self.capture_policy.max_string_length if self._preview_limit is None else self._preview_limit
 
     def parse(self, event_name: str, data: dict, session_ctx: Optional[dict] = None) -> CanonicalHookEvent:
         """Parse one callback without initializing telemetry or writing state."""
@@ -112,7 +117,9 @@ class BaseParser:
             for source, target in _INPUT_ALIASES.items():
                 if target not in normalized:
                     normalized.pop(source, None)
-        _bound_tool_response_payload(normalized, retain_content=self.capture_policy.content_enabled)
+        bound_tool_response_payload(normalized, retain_content=self.capture_policy.content_enabled,
+                                    max_chars=self._text_preview_limit)
+        self._finalize_provider_fields(original_event_name, event_name, data, normalized)
         return CanonicalHookEvent(
             provider=self.provider,
             original_event_name=original_event_name,
@@ -133,6 +140,11 @@ class BaseParser:
     def _normalize_provider_fields(self, event_name: str, data: dict) -> None:
         """Normalize shared encoded MCP syntax before lifecycle processing."""
         data.update(_normalize_mcp_event_data(data, event_name, self.provider))
+
+    def _finalize_provider_fields(
+        self, original_event_name: str, event_name: str, original_data: dict, normalized_data: dict,
+    ) -> None:
+        """Finalize provider facts before the canonical event takes ownership."""
 
     def _conversation_records(self, event_name: str, data: dict):
         if event_name in self.event_text_fields:

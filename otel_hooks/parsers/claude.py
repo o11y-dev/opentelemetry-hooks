@@ -1,11 +1,8 @@
 """Claude hook parsing; independent of the telemetry runtime."""
-import os
 from .common import (
-    _safe_bool,
     _stringify,
     _hash_text,
     _mask_text,
-    _text_max_chars,
 )
 from .base import BaseParser
 
@@ -31,9 +28,9 @@ class ClaudeEventAdapter(BaseParser):
                     safe_call[f"{key}_length"] = len(text)
                     safe_call[f"{key}_sha256"] = _hash_text(text)
                     if capture:
-                        if _safe_bool(os.getenv("IDE_OTEL_MASK_PROMPTS", "")):
+                        if self.capture_policy.mask:
                             text = _mask_text(text)
-                        safe_call[key] = text[:_text_max_chars()]
+                        safe_call[key] = text[:self._text_preview_limit]
                 calls.append(safe_call)
             data["tool_calls"] = calls
         if event_name == "StopFailure":
