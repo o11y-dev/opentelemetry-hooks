@@ -1,0 +1,296 @@
+{
+  "candidate_version": "0.16.0",
+  "schema_version": 3,
+  "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
+  "release_ready": false,
+  "defaults": {
+    "capture_mode": "metadata_only",
+    "hook_logs_enabled": false
+  },
+  "validation": {
+    "python_suite": {
+      "sdk_version": "1.46.1",
+      "status": "passed",
+      "passed": 1618,
+      "skipped": 3,
+      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
+    },
+    "lint": "passed",
+    "bun_contract_tests": {
+      "status": "passed",
+      "passed": 4
+    },
+    "packaging": "passed",
+    "wheel_record": "verified",
+    "installed_assets_match_source": true,
+    "installed_upgrade_scenarios": {
+      "status": "passed",
+      "passed": 15,
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+    },
+    "fresh_install_upgrade_and_rollback": "passed",
+    "config_and_unrelated_registrations_preserved": true,
+    "span_only_install": {
+      "sdk_version": "1.46.0",
+      "optional_logging_dependency_installed": false,
+      "span_count": 8,
+      "log_count": 0,
+      "schema_version": 3,
+      "status": "passed",
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+    },
+    "optional_logs": {
+      "sdk_versions": [
+        "1.45.3",
+        "1.46.0",
+        "1.46.1"
+      ],
+      "typed_json": "passed",
+      "nanosecond_timestamps": "passed",
+      "native_delivery": "passed",
+      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+      "native_sdk_version": "1.46.0"
+    },
+    "ci": {
+      "pull_request": {
+        "run_id": 47537770468,
+        "status": "passed",
+        "jobs_passed": 6,
+        "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
+      },
+      "push": {
+        "run_id": 47537765725,
+        "status": "passed",
+        "jobs_passed": 6,
+        "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
+      }
+    },
+    "model_and_delivery_regression": {
+      "sdk_versions": [
+        "1.45.3",
+        "1.46.0",
+        "1.46.1"
+      ],
+      "status": "passed",
+      "verified": [
+        "operation_scoped_model_identity",
+        "unknown_identity_preservation",
+        "parent_child_isolation",
+        "immutable_retry_identity_and_timing",
+        "standalone_callback_durability",
+        "exact_child_result_correlation",
+        "child_delivery_and_late_context_links",
+        "resumed_tool_scope_preservation",
+        "parent_sampling_and_tracestate",
+        "atomic_execution_owner_fences",
+        "parser_and_runtime_instance_isolation",
+        "owned_sdk_providers",
+        "transactional_snapshot_acknowledgments",
+        "unrelated_registration_preservation"
+      ],
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+    },
+    "packaged_python_and_typescript_files": 58,
+    "installed_runtime_files_matched": 55,
+    "installed_sdk_versions": [
+      "1.45.3",
+      "1.46.0"
+    ],
+    "captured_native_callback_replay": {
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
+      "sdk_version": "1.46.0",
+      "status": "passed",
+      "verified": [
+        "recorded_trace_ancestry",
+        "original_input_hash_observed",
+        "resolved_model_attribution",
+        "schema3_metadata_without_logs"
+      ]
+    },
+    "installed_source_assets_matched": 96,
+    "runtime_differential_replay": {
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
+      "status": "passed",
+      "adapters": 8,
+      "cases": 48,
+      "spans_compared": 501,
+      "logs_compared": 192,
+      "responses_state_and_telemetry_match": true
+    },
+    "runtime_performance_regression": {
+      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
+      "status": "passed",
+      "latency": "passed",
+      "peak_memory": "passed",
+      "encoded_payload_sizes": "unchanged",
+      "help_loads_sdk": false
+    },
+    "managed_linux_bundle": {
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
+      "status": "passed",
+      "sdk_version": "1.45.1",
+      "hash_locked_offline_install": true,
+      "span_count": 8,
+      "log_count": 0
+    },
+    "sdk_compatibility": {
+      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
+      "sdk_version": "1.46.0",
+      "status": "passed",
+      "passed": 852
+    },
+    "packaging_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+  },
+  "native_canaries": {
+    "supported_cases_passed": 53,
+    "optional_log_compatibility_checked_separately": true,
+    "matrix_scope": [
+      "metadata_only",
+      "selected_content",
+      "masked_content",
+      "synthetic_unmasked_control",
+      "exclusions",
+      "original_payload_facts",
+      "complete_trace_ancestry",
+      "supported_nested_and_async_completion",
+      "long_generation",
+      "unavailable_receiver",
+      "collector_rejection",
+      "stable_retry_identity_and_timing"
+    ],
+    "adapters": [
+      {
+        "adapter": "claude",
+        "version": "2.1.336",
+        "status": "native_validation_incomplete",
+        "supported_cases_passed": 10,
+        "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+        "sdk_version": "1.46.0",
+        "attempted_profiles": 11,
+        "verified": [
+          "metadata_only_spans_without_optional_logging_package",
+          "selected_content",
+          "masked_full_content",
+          "synthetic_unmasked_control",
+          "exclusions",
+          "masked_tool_failure_and_error_severity",
+          "typed_correlated_json_logs_and_nanosecond_timestamps",
+          "original_tool_input_hashes_and_lengths",
+          "completed_sibling_subagents",
+          "background_child_completion_after_root_stop",
+          "long_tool_interval",
+          "unavailable_and_rejecting_receiver_recovery",
+          "all_committed_retry_ids_times_models_and_parents"
+        ],
+        "limits": [
+          "Deep native subagent delegation remains unverified; completed sibling and background work were verified."
+        ]
+      },
+      {
+        "adapter": "codex",
+        "version": "0.174.0",
+        "status": "passed",
+        "supported_cases_passed": 12,
+        "source_commit": "bc5903fc533d9795a93a6e0a69216db3249cc676",
+        "sdk_version": "1.45.3"
+      },
+      {
+        "adapter": "copilot",
+        "version": "1.0.120",
+        "status": "passed",
+        "supported_cases_passed": 12,
+        "source_commit": "bc5903fc533d9795a93a6e0a69216db3249cc676",
+        "sdk_version": "1.45.3"
+      },
+      {
+        "adapter": "gemini",
+        "version": "0.72.0",
+        "status": "passed",
+        "supported_cases_passed": 10,
+        "limits": [
+          "Nested and asynchronous local-agent contracts are not exposed."
+        ],
+        "verified": [
+          "synchronous_agent_tool_timing",
+          "background_shell_completion",
+          "distinct_repeated_session_end_observations_in_one_trace"
+        ],
+        "source_commit": "bc5903fc533d9795a93a6e0a69216db3249cc676",
+        "sdk_version": "1.45.3"
+      },
+      {
+        "adapter": "opencode",
+        "version": "1.19.6",
+        "status": "passed",
+        "supported_cases_passed": 1,
+        "verified": [
+          "two_native_turns",
+          "session_end_delivery_after_session_deletion",
+          "complete_trace_ancestry"
+        ],
+        "source_commit": "bc5903fc533d9795a93a6e0a69216db3249cc676",
+        "sdk_version": "1.45.3"
+      },
+      {
+        "adapter": "antigravity",
+        "version": "1.5.24",
+        "status": "passed",
+        "supported_cases_passed": 8,
+        "limits": [
+          "The six-event native contract has no SessionEnd."
+        ],
+        "verified": [
+          "idle_maintenance_closure_with_inferred_missing_end"
+        ],
+        "source_commit": "bc5903fc533d9795a93a6e0a69216db3249cc676",
+        "sdk_version": "1.45.3"
+      },
+      {
+        "adapter": "cursor",
+        "status": "native_validation_incomplete",
+        "version": "2026.12.02-8b70b6c",
+        "source_commit": "6d84b947913e0a4447ea1f20f2279e180ca58259",
+        "sdk_version": "1.46.0",
+        "supported_cases_passed": 0,
+        "limits": [
+          "Complete native end-to-end lifecycle and background completion remain unverified for the candidate."
+        ],
+        "candidate_replay_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
+        "auto_model_attribution": {
+          "status": "passed",
+          "native_observations": 7,
+          "callback_matches": 7,
+          "generation_matches": 7,
+          "hook_log_count": 0
+        },
+        "verified": [
+          "resolved_auto_model_on_callback_and_generation_spans",
+          "recorded_callback_replay"
+        ]
+      },
+      {
+        "adapter": "windsurf",
+        "status": "outside_native_validation_scope"
+      }
+    ],
+    "coverage_applies_to_listed_source_commits": true,
+    "native_matrix_complete": false
+  },
+  "product_limits": [
+    "Masking recognizes supported credential patterns and is best effort; metadata-only capture and explicit exclusions reduce content retention.",
+    "SDK export success does not establish per-record collector acceptance; inspect collector rejection metrics.",
+    "Callback timing samples are diagnostic, not a latency SLA.",
+    "Native coverage depends on each harness's exposed events and does not establish complete model, usage, billing or transcript data.",
+    "Routing placeholders do not identify the served model. Native model coverage depends on the callbacks exposed by the harness.",
+    "Foreground Cursor child completion may be inferred from an exact successful native child-tool result and is marked native_tool_result; a background launch does not prove completion.",
+    "Late child delegation context preserves already committed trace identity and adds a delegation link instead of changing parentage.",
+    "Current Claude native evidence verifies completed sibling and background subagents, but does not establish deep nested delegation."
+  ],
+  "publication_verification": {
+    "merged": false,
+    "published": false,
+    "github_and_pypi_artifacts": "pending",
+    "published_installation": "pending",
+    "published_upgrade_and_rollback": "pending"
+  }
+}

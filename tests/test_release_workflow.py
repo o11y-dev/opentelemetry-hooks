@@ -297,3 +297,249 @@ def test_stamp_changelog_warning_mentions_actual_path(tmp_path: Path):
         bump_version.stamp_changelog("0.2.1", changelog, today="2026-04-14")
 
     assert str(changelog) in stderr.getvalue()
+
+
+RELEASE_SHA = 'a' * 40
+RELEASE_REPO = 'example/hooks'
+
+
+def release_api(*, jobs=None, runs=None, branch='main', latest_sha=RELEASE_SHA):
+    if jobs is None:
+        jobs = [{'name': name, 'status': 'completed', 'conclusion': 'success'}
+                for name in ('lint', 'test (3.12)', 'plugin-test', 'windows', 'macos-managed', 'build')]
+    if runs is None:
+        runs = [{'id': 42, 'head_sha': RELEASE_SHA, 'head_branch': branch,
+                 'event': 'push', 'status': 'completed', 'conclusion': 'success'}]
+
+    def fetch(path):
+        if path == f'repos/{RELEASE_REPO}':
+            return {'default_branch': branch}
+        if path == f'repos/{RELEASE_REPO}/git/ref/heads/{branch}':
+            return {'object': {'sha': latest_sha}}
+        if '/actions/workflows/ci.yml/runs?' in path:
+            return {'workflow_runs': runs}
+        if path == f'repos/{RELEASE_REPO}/actions/runs/42/jobs?filter=latest&per_page=100':
+            return {'total_count': len(jobs), 'jobs': jobs}
+        raise AssertionError(f'Unexpected API request: {path}')
+
+    return Mock(side_effect=fetch)
+
+
+def test_release_readiness_requires_all_six_successful_jobs_without_mutation():
+    api = release_api()
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=api) == 42
+    assert all(call.args[0].startswith(f'repos/{RELEASE_REPO}') for call in api.call_args_list)
+    assert api.call_args_list[-1].args[0] == f'repos/{RELEASE_REPO}/git/ref/heads/main'
+
+
+def test_release_readiness_accepts_repository_default_branch_name():
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/trunk', RELEASE_SHA, api=release_api(branch='trunk')) == 42
+
+
+@pytest.mark.parametrize('ref', ['refs/heads/feature', 'refs/tags/v0.16.0', 'main'])
+def test_release_readiness_rejects_non_default_branch_before_ci(ref):
+    api = release_api()
+    with pytest.raises(ValueError, match='default branch'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, ref, RELEASE_SHA, api=api)
+    assert api.call_count == 1
+
+
+@pytest.mark.parametrize('missing', ['lint', 'test (3.12)', 'plugin-test', 'windows', 'macos-managed', 'build'])
+def test_release_readiness_rejects_each_missing_required_job(missing):
+    jobs = [{'name': name, 'status': 'completed', 'conclusion': 'success'}
+            for name in release_workflow.REQUIRED_CI_JOBS if name != missing]
+    with pytest.raises(ValueError, match='Required CI job'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(jobs=jobs))
+
+
+@pytest.mark.parametrize(('status', 'conclusion'), [
+    ('completed', 'failure'), ('completed', 'skipped'), ('completed', 'cancelled'),
+    ('completed', 'timed_out'), ('in_progress', None), ('queued', None),
+])
+def test_release_readiness_rejects_unsuccessful_platform_job(status, conclusion):
+    jobs = [{'name': name, 'status': 'completed', 'conclusion': 'success'}
+            for name in release_workflow.REQUIRED_CI_JOBS]
+    next(job for job in jobs if job['name'] == 'macos-managed').update(status=status, conclusion=conclusion)
+    with pytest.raises(ValueError, match='Required CI job macos-managed'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(jobs=jobs))
+
+
+def test_release_readiness_rejects_missing_ci():
+    with pytest.raises(ValueError, match='No CI push run'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(runs=[]))
+
+
+@pytest.mark.parametrize('change', [
+    {'head_sha': 'b' * 40}, {'head_branch': 'feature'}, {'event': 'pull_request'},
+])
+def test_release_readiness_does_not_accept_other_commit_or_branch_ci(change):
+    run = {'id': 42, 'head_sha': RELEASE_SHA, 'head_branch': 'main',
+           'event': 'push', 'status': 'completed', 'conclusion': 'success', **change}
+    with pytest.raises(ValueError, match='No CI push run'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(runs=[run]))
+
+
+@pytest.mark.parametrize(('status', 'conclusion'), [('completed', 'failure'), ('completed', 'skipped'),
+                                                    ('in_progress', None), ('queued', None)])
+def test_release_readiness_does_not_fall_back_from_latest_run_to_older_success(status, conclusion):
+    runs = [{'id': run_id, 'head_sha': RELEASE_SHA, 'head_branch': 'main', 'event': 'push',
+             'status': run_status, 'conclusion': result}
+            for run_id, run_status, result in [(41, 'completed', 'success'), (42, status, conclusion)]]
+    with pytest.raises(ValueError, match='Latest CI run'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(runs=runs))
+
+
+def test_release_readiness_rejects_branch_head_that_has_advanced():
+    with pytest.raises(ValueError, match='current default branch head'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(latest_sha='b' * 40))
+
+
+def test_release_readiness_rechecks_branch_after_ci_inspection():
+    api = release_api()
+    calls = 0
+    original = api.side_effect
+
+    def advancing(path):
+        nonlocal calls
+        if '/git/ref/' in path:
+            calls += 1
+            if calls == 2:
+                return {'object': {'sha': 'b' * 40}}
+        return original(path)
+
+    api.side_effect = advancing
+    with pytest.raises(ValueError, match='current default branch head'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=api)
+
+
+def test_github_release_inspection_uses_get_only():
+    runner = Mock(return_value=Mock(returncode=0, stdout='{"default_branch":"main"}', stderr=''))
+    assert release_workflow._github_json('repos/example/hooks', runner=runner) == {'default_branch': 'main'}
+    assert runner.call_args.args[0] == ['gh', 'api', '--method', 'GET', 'repos/example/hooks']
+
+
+def test_github_release_inspection_fails_closed_without_raw_auth_output():
+    runner = Mock(return_value=Mock(returncode=1, stdout='', stderr='sensitive diagnostic text'))
+    with pytest.raises(ValueError, match='Unable to read GitHub release prerequisites') as error:
+        release_workflow._github_json('repos/example/hooks', runner=runner)
+    assert 'sensitive diagnostic text' not in str(error.value)
+
+
+def test_release_workflow_requires_readiness_before_tag_and_does_not_delete_branches():
+    workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/release.yml').read_text()
+    assert 'needs: [verify, test]' in workflow
+    release_job = workflow.split('\n  release:\n', 1)[1].split('\n  publish:\n', 1)[0]
+    assert release_job.index('verify-readiness') < release_job.index('Create and push tag')
+    assert 'git diff --quiet' in release_job
+    assert 'git push origin HEAD' not in release_job
+    assert 'Delete merged branches' not in workflow
+    assert 'gh api -X DELETE' not in workflow
+
+
+@pytest.mark.parametrize('payload', ['not JSON', '[]', 'null'])
+def test_github_release_inspection_rejects_malformed_response(payload):
+    runner = Mock(return_value=Mock(returncode=0, stdout=payload, stderr=''))
+    with pytest.raises(ValueError, match='Invalid GitHub release prerequisite response'):
+        release_workflow._github_json('repos/example/hooks', runner=runner)
+
+
+def test_release_readiness_rejects_truncated_jobs():
+    original = release_api()
+
+    def truncated(path):
+        response = original(path)
+        if path.endswith('/jobs?filter=latest&per_page=100'):
+            return {**response, 'total_count': 101}
+        return response
+
+    with pytest.raises(ValueError, match='Incomplete CI job response'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=truncated)
+
+
+def test_release_readiness_rejects_duplicate_required_job():
+    jobs = [{'name': name, 'status': 'completed', 'conclusion': 'success'}
+            for name in release_workflow.REQUIRED_CI_JOBS]
+    jobs.append(dict(jobs[0]))
+    with pytest.raises(ValueError, match='Required CI job lint'):
+        release_workflow.verify_release_readiness(RELEASE_REPO, 'refs/heads/main', RELEASE_SHA,
+                                                  api=release_api(jobs=jobs))
+
+
+@pytest.mark.parametrize('annotated', [False, True])
+def test_release_tag_must_resolve_to_checked_commit(annotated):
+    tag_sha = 'b' * 40
+    responses = {f'repos/{RELEASE_REPO}/git/ref/tags/v0.16.0': {
+        'object': {'type': 'tag' if annotated else 'commit', 'sha': tag_sha if annotated else RELEASE_SHA}}}
+    if annotated:
+        responses[f'repos/{RELEASE_REPO}/git/tags/{tag_sha}'] = {'object': {'type': 'commit', 'sha': RELEASE_SHA}}
+    api = Mock(side_effect=lambda path: responses[path])
+    assert release_workflow.verify_release_tag(RELEASE_REPO, '0.16.0', RELEASE_SHA, api=api) == RELEASE_SHA
+
+
+@pytest.mark.parametrize('annotated', [False, True])
+def test_release_tag_that_moved_is_rejected(annotated):
+    tag_sha = 'b' * 40
+    responses = {f'repos/{RELEASE_REPO}/git/ref/tags/v0.16.0': {
+        'object': {'type': 'tag' if annotated else 'commit', 'sha': tag_sha}}}
+    if annotated:
+        responses[f'repos/{RELEASE_REPO}/git/tags/{tag_sha}'] = {'object': {'type': 'commit', 'sha': 'c' * 40}}
+    with pytest.raises(ValueError, match='release tag does not match the checked commit'):
+        release_workflow.verify_release_tag(RELEASE_REPO, '0.16.0', RELEASE_SHA,
+                                            api=Mock(side_effect=lambda path: responses[path]))
+
+
+@pytest.mark.parametrize('target', [None, {}, {'type': 'tree', 'sha': RELEASE_SHA},
+                                     {'type': 'commit', 'sha': 'invalid'}])
+def test_release_tag_requires_complete_commit_provenance(target):
+    with pytest.raises(ValueError, match='Invalid release tag target'):
+        release_workflow.verify_release_tag(RELEASE_REPO, '0.16.0', RELEASE_SHA,
+                                            api=Mock(return_value={'object': target}))
+
+
+def test_release_tag_cycle_fails_closed():
+    api = Mock(return_value={'object': {'type': 'tag', 'sha': 'b' * 40}})
+    with pytest.raises(ValueError, match='Invalid release tag target'):
+        release_workflow.verify_release_tag(RELEASE_REPO, '0.16.0', RELEASE_SHA, api=api)
+    assert api.call_count == 2
+
+
+def test_release_workflow_all_checkouts_and_uploads_keep_checked_source():
+    workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/release.yml').read_text()
+    for checkout in workflow.split('- uses: actions/checkout@v4\n')[1:]:
+        assert 'ref: ${{ github.sha }}' in checkout.split('\n      -', 1)[0]
+    publish = workflow.split('\n  publish:\n', 1)[1]
+    assert publish.index('verify-tag') < publish.index('Publish to PyPI')
+    release = workflow.split('\n  release:\n', 1)[1].split('\n  publish:\n', 1)[0]
+    assert 'git rev-parse HEAD' in release
+    assert release.index('verify-tag') < release.index('Create GitHub Release')
+
+
+@pytest.mark.parametrize('payload', ['$(touch injected-marker)', '\"; touch injected-marker; #'])
+def test_release_version_input_cannot_execute_shell_code(tmp_path, payload):
+    import os
+    import shutil
+    import subprocess
+    import textwrap
+
+    root = Path(__file__).resolve().parent.parent
+    workflow = (root / '.github/workflows/release.yml').read_text()
+    step = workflow.split('      - name: Determine version\n', 1)[1].split('      - name:', 1)[0]
+    script = textwrap.dedent(step.split('        run: |\n', 1)[1])
+    assert '${{ inputs.' not in script
+    (tmp_path / 'scripts').mkdir()
+    shutil.copy(root / 'scripts/release_workflow.py', tmp_path / 'scripts/release_workflow.py')
+    result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=tmp_path,
+                            env={**os.environ, 'RELEASE_VERSION_INPUT': payload,
+                                 'RELEASE_FORCE_INPUT': '', 'GITHUB_OUTPUT': str(tmp_path / 'outputs')},
+                            text=True, capture_output=True)
+    assert result.returncode != 0
+    assert 'version must be in semver format' in result.stderr
+    assert not (tmp_path / 'injected-marker').exists()

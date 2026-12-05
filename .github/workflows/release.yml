@@ -22,13 +22,38 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify default branch and complete source CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: >-
+          python scripts/release_workflow.py verify-readiness
+          --repository "$RELEASE_REPOSITORY" --ref "$RELEASE_REF" --commit "$RELEASE_SHA"
+
   test:
+    needs: verify
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -42,16 +67,18 @@ jobs:
         run: python -m pytest tests/ -v
 
   release:
-    needs: test
+    needs: [verify, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     outputs:
       version: ${{ steps.release_meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -61,15 +88,28 @@ jobs:
       - name: Install build tools
         run: python -m pip install build twine python-semantic-release
 
+      - name: Recheck default branch and complete source CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: >-
+          python scripts/release_workflow.py verify-readiness
+          --repository "$RELEASE_REPOSITORY" --ref "$RELEASE_REF" --commit "$RELEASE_SHA"
+
       - name: Determine version
         id: semver
+        env:
+          RELEASE_VERSION_INPUT: ${{ inputs.version }}
+          RELEASE_FORCE_INPUT: ${{ inputs.force }}
         run: |
           ARGS=()
-          if [ -n "${{ inputs.version }}" ]; then
-            ARGS+=(--version "${{ inputs.version }}")
+          if [ -n "$RELEASE_VERSION_INPUT" ]; then
+            ARGS+=(--version "$RELEASE_VERSION_INPUT")
           fi
-          if [ -n "${{ inputs.force }}" ]; then
-            ARGS+=(--force "${{ inputs.force }}")
+          if [ -n "$RELEASE_FORCE_INPUT" ]; then
+            ARGS+=(--force "$RELEASE_FORCE_INPUT")
           fi
           if [ "${#ARGS[@]}" -gt 0 ]; then
             VERSION=$(python3 scripts/release_workflow.py determine-version "${ARGS[@]}")
@@ -95,19 +135,14 @@ jobs:
             echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Bump version in pyproject.toml, README.md, and CHANGELOG.md
+      - name: Verify release metadata matches checked source
         if: steps.release_meta.outputs.version != ''
         run: |
           python scripts/bump_version.py "${{ steps.release_meta.outputs.version }}"
           python scripts/update_readme_release_refs.py README.md "${{ steps.release_meta.outputs.version }}"
-          if git diff --quiet; then
-            echo "Files already up to date"
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add pyproject.toml README.md CHANGELOG.md
-            git commit -m "release: v${{ steps.release_meta.outputs.version }}"
-            git push origin HEAD
+          if ! git diff --quiet; then
+            echo "::error::Commit release metadata and complete CI before publishing."
+            exit 1
           fi
 
       - name: Build release notes
@@ -116,7 +151,13 @@ jobs:
 
       - name: Create and push tag
         if: steps.release_meta.outputs.version != ''
+        env:
+          RELEASE_SHA: ${{ github.sha }}
         run: |
+          if [ "$(git rev-parse HEAD)" != "$RELEASE_SHA" ]; then
+            echo "::error::Release source differs from the checked commit."
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v${{ steps.release_meta.outputs.version }}" -m "Release v${{ steps.release_meta.outputs.version }}"
@@ -130,6 +171,17 @@ jobs:
         if: steps.release_meta.outputs.version != ''
         run: twine check dist/*
 
+      - name: Verify remote tag matches checked source
+        if: steps.release_meta.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.release_meta.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: >-
+          python scripts/release_workflow.py verify-tag
+          --repository "$RELEASE_REPOSITORY" --version "$RELEASE_VERSION" --commit "$RELEASE_SHA"
+
       - name: Create GitHub Release
         if: steps.release_meta.outputs.version != ''
         uses: softprops/action-gh-release@v2
@@ -137,23 +189,6 @@ jobs:
           tag_name: v${{ steps.release_meta.outputs.version }}
           files: dist/*
           body_path: release-notes.md
-
-      - name: Delete merged branches
-        if: steps.release_meta.outputs.version != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          DEFAULT_BRANCH=$(gh repo view --json defaultBranchRef -q '.defaultBranchRef.name')
-          gh api "repos/${{ github.repository }}/branches" --paginate -q '.[].name' | while read -r branch; do
-            if [ "$branch" = "$DEFAULT_BRANCH" ]; then
-              continue
-            fi
-            MERGED=$(gh api "repos/${{ github.repository }}/compare/${DEFAULT_BRANCH}...${branch}" -q '.status' 2>/dev/null || echo "error")
-            if [ "$MERGED" = "behind" ] || [ "$MERGED" = "identical" ]; then
-              echo "Deleting merged branch: $branch"
-              gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${branch}" 2>/dev/null || true
-            fi
-          done
 
   publish:
     needs: release
@@ -165,7 +200,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: v${{ needs.release.outputs.version }}
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-python@v5
         with:
@@ -176,6 +211,16 @@ jobs:
 
       - name: Build package
         run: python -m build
+
+      - name: Verify remote tag matches checked source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: >-
+          python scripts/release_workflow.py verify-tag
+          --repository "$RELEASE_REPOSITORY" --version "$RELEASE_VERSION" --commit "$RELEASE_SHA"
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

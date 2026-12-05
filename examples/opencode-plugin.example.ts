@@ -17,7 +17,7 @@ import type { Plugin } from "@opencode-ai/plugin"
 
 export const OtelHookPlugin: Plugin = async ({ $, directory }) => {
   try {
-    await $`which otel-hook`.quiet()
+    await $`otel-hook --help`.quiet()
   } catch {
     console.warn("[otel-hook] otel-hook not found in PATH — plugin disabled")
     console.warn("[otel-hook] Install with: pip install opentelemetry-hooks")
@@ -31,10 +31,9 @@ export const OtelHookPlugin: Plugin = async ({ $, directory }) => {
   async function invoke(payload: Record<string, unknown>): Promise<void> {
     const json = JSON.stringify(payload)
     try {
-      await $`otel-hook`
-        .stdin(json)
-        .quiet()
-        .nothrow()
+      // Bun shell accepts buffered Blob input redirection, not .stdin(json).
+      // Keep callback content out of command arguments and close stdin at EOF.
+      await $`otel-hook < ${new Blob([json])}`.quiet().nothrow()
     } catch {
       // pass
     }

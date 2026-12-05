@@ -1,0 +1,2266 @@
+"""Per-invocation hook application with explicit configuration ownership."""
+import contextlib
+import importlib
+import importlib.util
+import importlib.metadata
+import json
+import logging
+import os
+import random
+import re
+import sys
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+from datetime import datetime, timezone
+from typing import Optional
+from otel_hooks import bootstrap, enrichment
+from otel_hooks.session_ownership import NativeSessionOwners
+from otel_hooks.cursor_subagents import CursorSubagentBindings
+from otel_hooks.streaming import plan as plan_streaming, defer_batch_scopes
+from otel_hooks.semconv import operation_attributes
+from otel_hooks.timing import new_span_id
+from otel_hooks.lifecycle import (
+    BufferedEventDecision, enrich_buffered_event,
+)
+from otel_hooks.workspace import _collect_repository_attributes, _resolve_repository_context
+from otel_hooks.identity import (
+    _detect_payload_client_name, _get_event_name, _get_os_info, _normalize_ide_name,
+    _resolve_client_name, _resolved_agent_engine, _set_client_identity_attributes,
+)
+from otel_hooks.enrichment import (
+    _HOOK_SCHEMA_VERSION, _TELEMETRY_SOURCE, _apply_enrichment_attributes,
+    _apply_memory_summary_attrs, _set_if_present,
+)
+
+from otel_hooks.capture import CapturePolicy
+from otel_hooks.config import (
+    environment_settings, merge_settings, shared_claude_settings, export_enforced,
+    _coerce_env_value, _load_mdm_config_macos, _load_mdm_config_windows,
+    _load_json_config, _parse_resource_attributes, sanitized_endpoint,
+)
+from otel_hooks.events import (
+    _GENERATION_START_EVENTS, _GENERATION_END_EVENTS, _TRACE_ID_RE, _SPAN_ID_RE,
+)
+from otel_hooks.parsers.common import (
+    _safe_bool, _first_present, _normalize_input_data,
+    _session_key, _generation_key_from_data,
+)
+
+from otel_hooks.parsers.base import ProviderEventAdapter
+
+
+from otel_hooks.parsers import _get_parser
+from otel_hooks.serialization import _JsonFormatter as _JsonFormatter
+from enrichment_connectors import (
+    merge_memory_summaries,
+    normalize_memory_summary,
+)
+
+from ..model_identity import ModelIdentityResolver
+from ..payloads import lower_or_none as _lower_or_none
+from ..identity import ClientIdentityResolver
+from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
+from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, active_generation)
+from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink
+from .preparation import CallbackPreparer
+from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
+from .context import (HookInvocation, RuntimeContext, default_source_file, preview_limit)
+from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
+from ..config import enforced_export_environment
+
+_HEX_DIGITS = frozenset("0123456789abcdef")
+_MANAGED_HOOK_SOURCE_ENV = "IDE_OTEL_HOOK_SOURCE"
+_SESSION_START_EVENTS = {"SessionStart"}
+_SESSION_END_EVENTS = {"SessionEnd"}
+
+
+class _TraceContextFilter(logging.Filter):
+    def __init__(self, runtime):
+        super().__init__()
+        self.runtime = runtime
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        _runtime = self.runtime
+        if not getattr(record, "trace_id", None) or not getattr(record, "span_id", None):
+            _runtime._attach_trace_context(record)
+        return True
+
+
+class RuntimeApplication:
+    """Coordinate one runtime without modifying process-wide configuration."""
+    def __init__(self, context=None, *, source_file=None, environment=None, clock=time, telemetry_factory=None):
+        self.source_file = source_file or default_source_file()
+        self.context = context or RuntimeContext.create(self.source_file, environment, clock=clock)
+        self.environment = dict(self.context.settings.environment)
+        self._input_environment = dict(self.environment)
+        self.clock = self.context.clock
+        self.telemetry_factory = telemetry_factory or TelemetryRuntime
+        self._resolve_repository_context = _resolve_repository_context
+        self._collect_repository_attributes = _collect_repository_attributes
+        self._get_os_info = _get_os_info
+        self._VENV_DIR = bootstrap.select_bootstrap_venv_dir(self.context.paths.hook_dir)
+        self._SETUP_LOCK = os.path.join(self.context.paths.hook_dir, '.state', f'setup-py{sys.version_info.major}.{sys.version_info.minor}.lock')
+        self._RUNTIME_HAS_OTEL_DEPENDENCIES = None
+        self._telemetry = None
+        self._telemetry_settings = None
+        self._telemetry_paths = None
+        self._ORJSON = importlib.import_module('orjson') if importlib.util.find_spec('orjson') is not None else None
+        self._LOGGER = logging.Logger('otel_hook')
+        def local():
+            return self._local_spans_enabled() if self._local_spans_configured() else None
+        self._DEFAULT_HOOK_RESPONSE_ADAPTER = HookResponseAdapter(local)
+        self._HOOK_RESPONSE_ADAPTERS = {'cursor': CursorHookResponseAdapter(local), 'codex': CodexHookResponseAdapter(local), 'gemini': GeminiHookResponseAdapter(local), 'antigravity': AntigravityHookResponseAdapter(local)}
+
+    @property
+    def telemetry(self):
+        settings, paths = self.context.settings, self.context.paths
+        current = self._telemetry
+        if current is not None and (self._telemetry_settings is not settings or self._telemetry_paths is not paths):
+            if self._telemetry_settings != settings or self._telemetry_paths != paths:
+                if current.tracer_provider is not None or current.logger_provider is not None:
+                    current.shutdown()
+                    current = None
+                else:
+                    current.settings, current.paths = settings, paths
+                    current.environment = dict(settings.environment)
+                    current.policy = settings.capture_policy
+        if current is None:
+            current = self.telemetry_factory(settings, paths, self.context.budget,
+                self._record_delivery_health, clock=self.clock, lock_provider=self._acquire_lock)
+            self._telemetry = current
+        self._telemetry_settings, self._telemetry_paths = settings, paths
+        current.budget = self.context.budget
+        return current
+
+    @property
+    def trace(self):
+        return self.telemetry.trace
+
+
+    def getenv(self, name, default=None):
+        return self.environment.get(name, default)
+
+    def __getattr__(self, name):
+        # Defer SDK context types until telemetry is initialized.
+        if name in {'Link', 'SpanContext', 'Status', 'StatusCode', 'TraceFlags', 'TraceState'}:
+            return getattr(self.telemetry.sdk, name, None)
+        raise AttributeError(name)
+
+    @property
+    def store(self):
+        options = StoreSettings(self._state_ttl_seconds(), self._state_cleanup_interval_seconds(),
+                                self._state_lock_timeout_seconds(), self._stale_flush_session_limit())
+        key = (self.context.paths, options, id(self.clock))
+        if getattr(self, '_store_key', None) != key:
+            self._store = FileSessionStore(self.context.paths, options, clock=self.clock)
+            self._store_key = key
+        return self._store
+
+    def _transition_callback(self, session_key, event_name, data, ide, routing, expected_context):
+        now = self.clock.time_ns()
+        ids = AllocatedIds(invocation=str(self.new_uuid()))
+
+        def mutate(state):
+            result = prepare_event(
+                state, event_name, data, session_key=session_key, provider=ide, routing_policy=routing,
+                now_ns=now, ttl_seconds=self._state_ttl_seconds(),
+                capture_content=self._CAPTURE_POLICY.content_enabled, allocated_ids=ids,
+            )
+            result.patch.apply(state)
+            for intent in result.intents:
+                if intent.kind == 'journal':
+                    self.store.append_batch(intent.generation_key, intent.event, intent.data)
+                elif intent.kind == 'handoff':
+                    state['batch_handoffs'][intent.generation_key].setdefault('pending', []).append(
+                        {'event': intent.event, 'data': intent.data})
+                elif intent.kind == 'stream':
+                    plan_streaming(state, intent.event, intent.data, intent.generation_key)
+            return result.decision
+
+        _context, decision = self._update_callback_context(
+            session_key, event_name, data, ide, expected_context, mutate)
+        if decision is None and routing is RoutingPolicy.BATCH:
+            context = self._create_session_context(session_key, data, ide)
+            _context, decision = self._update_session_context(session_key, mutate)
+            if decision is None:
+                return BufferedEventDecision(self._resolve_generation_key(data, context), data)
+        return decision or BufferedEventDecision(None, data)
+
+    @property
+    def identity(self):
+        if getattr(self, '_identity_environment', None) != self.environment:
+            self._identity = ClientIdentityResolver(self.environment)
+            self._identity_environment = dict(self.environment)
+        return self._identity
+
+    @property
+    def models(self):
+        configured = self.getenv('CLAUDE_MODEL') or self.getenv('ANTHROPIC_MODEL')
+        key = (id(self._CAPTURE_POLICY), configured)
+        if getattr(self, '_models_key', None) != key:
+            self._models = ModelIdentityResolver(self._CAPTURE_POLICY, configured_model=configured, clock=self.clock)
+            self._models_key = key
+        return self._models
+
+    def new_uuid(self):
+        return self.context.id_source()
+
+    def run(self, invocation=None):
+        self.environment = dict(self._input_environment)
+        self.context = replace(self.context, invocation=invocation or HookInvocation())
+        return self.main()
+
+    def _bootstrap(self):
+        if self._RUNTIME_HAS_OTEL_DEPENDENCIES is True:
+            return
+        self._RUNTIME_HAS_OTEL_DEPENDENCIES = bootstrap.runtime_has_otel_dependencies()
+        if not self._RUNTIME_HAS_OTEL_DEPENDENCIES:
+            bootstrap.auto_provision_venv(self._VENV_DIR, self._SETUP_LOCK)
+            site = bootstrap.venv_site_packages_path(self._VENV_DIR)
+            if os.path.isdir(site) and site not in sys.path:
+                sys.path.insert(0, site)
+
+    def _TraceContextFilter(self):
+        return _TraceContextFilter(self)
+
+    @property
+    def _CAPTURE_POLICY(self):
+        return self.context.settings.capture_policy
+    @_CAPTURE_POLICY.setter
+    def _CAPTURE_POLICY(self, value):
+        self.context = replace(self.context, settings=replace(self.context.settings, capture_policy=value))
+    @property
+    def _POLICY_SOURCES(self):
+        return dict(self.context.settings.policy_sources)
+    @_POLICY_SOURCES.setter
+    def _POLICY_SOURCES(self, value):
+        self.context = replace(self.context, settings=replace(self.context.settings, policy_sources=value))
+    @property
+    def _EXPORT_DEADLINE(self):
+        return self.context.budget.deadline
+    @_EXPORT_DEADLINE.setter
+    def _EXPORT_DEADLINE(self, value):
+        self.context.budget.deadline = value
+    @property
+    def _ATTACH_OS_ATTRIBUTES_PER_SPAN(self):
+        return self.getenv('IDE_HOOK_ATTACH_OS_PER_SPAN') == '1'
+
+    def diagnostics(self, invocation=None):
+        from .diagnostics import build_snapshot
+        self.environment = dict(self._input_environment)
+        self.context = replace(self.context, invocation=invocation or HookInvocation())
+        self._apply_config_env(self._load_config())
+        return build_snapshot(self.context.settings, self.context.paths,
+                              detected_agent=self._detect_ide({}), now=self.clock.time(),
+                              delivery_health=self._load_delivery_health())
+
+    def _load_otel_modules(self) -> bool:
+        return self.telemetry.load()
+
+
+    def _load_input(self) -> dict:
+        _runtime = self
+        if sys.stdin.isatty():
+            print("IDE Agent OpenTelemetry Hook — pure OpenTelemetry SDK.", file=sys.stderr)
+            print("", file=sys.stderr)
+            print("Usage:", file=sys.stderr)
+            print("    echo '{\"hook_event_name\":\"sessionStart\",\"session_id\":\"abc\"}' | python3 otel_hook.py", file=sys.stderr)
+            print("", file=sys.stderr)
+            print("This hook is intended to be called by an IDE (Cursor, Copilot, Claude Code) with JSON on stdin.", file=sys.stderr)
+            raise SystemExit(0)
+        # Hook protocols use UTF-8 even when Windows pipes default to a legacy code page.
+        raw = sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer") else sys.stdin.read()
+        if not raw.strip():
+            return {}
+        return _runtime._fast_json_loads(raw)
+
+
+    def _fast_json_loads(self, raw: str):
+        _runtime = self
+        if _runtime._ORJSON is not None:
+            try:
+                return _runtime._ORJSON.loads(raw)
+            except Exception:
+                return {}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+
+
+    def _first_env(self, keys: tuple[str, ...]) -> Optional[str]:
+        _runtime = self
+        for key in keys:
+            value = _runtime.getenv(key)
+            if value:
+                return value
+        return None
+
+
+    def _state_ttl_seconds(self) -> int:
+        _runtime = self
+        try:
+            return int(_runtime.getenv("IDE_OTEL_STATE_TTL_SECONDS", "86400"))
+        except (TypeError, ValueError):
+            return 86400
+
+
+    def _state_cleanup_interval_seconds(self) -> int:
+        _runtime = self
+        try:
+            return int(_runtime.getenv("IDE_OTEL_STATE_CLEANUP_INTERVAL_SECONDS", "3600"))
+        except (TypeError, ValueError):
+            return 3600
+
+
+    def _stale_flush_session_limit(self) -> int:
+        """Bound best-effort stale maintenance performed by an interactive hook."""
+        _runtime = self
+        try:
+            return max(0, int(_runtime.getenv("IDE_OTEL_STALE_FLUSH_MAX_SESSIONS", "1")))
+        except (TypeError, ValueError):
+            return 1
+
+
+    def _state_lock_timeout_seconds(self) -> float:
+        _runtime = self
+        try:
+            return float(_runtime.getenv("IDE_OTEL_STATE_LOCK_TIMEOUT_SECONDS", "2"))
+        except (TypeError, ValueError):
+            return 2.0
+
+
+    @contextlib.contextmanager
+    def _acquire_lock(self, lock_path: str):
+        with self.store.acquire_lock(lock_path):
+            yield
+
+
+    def _atomic_write_json(self, path: str, payload: dict) -> None:
+        self.store.atomic_write_json(path, payload)
+
+
+    def _cleanup_state(self) -> None:
+        self.store.cleanup()
+
+
+    def _flush_stale_sessions(self) -> None:
+        for path, context in self.store.stale_sessions():
+            try:
+                key = context.get('session_id') or path.stem
+                if self._local_spans_enabled():
+                    self._enable_file_exporter(self._local_span_path(key), expected_session_key=key)
+                if self._finalize_session(key, context, context.get('ide', 'unknown')):
+                    self._LOGGER.info('Flushed stale session %s', key)
+            except Exception:
+                continue
+
+
+    def _resolve_log_level(self) -> int:
+        _runtime = self
+        for key in ("IDE_OTEL_LOG_LEVEL", "LOG_LEVEL", "LOGLEVEL"):
+            value = _runtime.getenv(key)
+            if value:
+                return getattr(logging, value.upper(), logging.WARNING)
+        return logging.WARNING
+
+
+    def _attach_trace_context(self, record: logging.LogRecord) -> None:
+        _runtime = self
+        trace_id = "0"
+        span_id = "0"
+        if _runtime.trace is not None:
+            try:
+                span = _runtime.trace.get_current_span()
+                if span is not None:
+                    ctx = span.get_span_context()
+                    if ctx is not None and ctx.is_valid:
+                        trace_id = f"{ctx.trace_id:032x}"
+                        span_id = f"{ctx.span_id:016x}"
+            except Exception:
+                pass
+        record.trace_id = trace_id
+        record.span_id = span_id
+
+
+    def _configure_logging(self) -> None:
+        _runtime = self
+        if _runtime._LOGGER.handlers:
+            return
+        level = _runtime._resolve_log_level()
+        log_path = _runtime.getenv(
+            "IDE_OTEL_LOG_FILE",
+            os.path.join(_runtime.context.paths.hook_dir, "otel_hook.log"),
+        )
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            handler = logging.FileHandler(log_path)
+            handler.setFormatter(_JsonFormatter())
+            handler.addFilter(_runtime._TraceContextFilter())
+            _runtime._LOGGER.addHandler(handler)
+            _runtime._LOGGER.setLevel(level)
+            _runtime._LOGGER.propagate = False
+        except Exception:
+            pass
+
+
+    def _log_with_span(self, logger: logging.Logger, level: int, span, message: str, *args) -> None:
+        """Log with explicit trace/span ids from a span object."""
+        _runtime = self
+        try:
+            ctx = span.get_span_context() if span is not None else None
+            if ctx is not None and ctx.is_valid:
+                logger.log(
+                    level, message, *args,
+                    extra={
+                        "trace_id": f"{ctx.trace_id:032x}",
+                        "span_id": f"{ctx.span_id:016x}",
+                    },
+                )
+                return
+        except Exception:
+            pass
+        logger.log(level, message, *args)
+
+
+    def _load_mdm_config(self) -> dict:
+        """Read managed configuration pushed by MDM (macOS or Windows).
+
+        macOS: reads managed preferences plist files directly via ``plistlib``.
+        Windows: reads string values from HKLM registry under *_MDM_REGISTRY_PATH*.
+
+        Returns a dict of key/value pairs (may be empty).  Never raises.
+        """
+        _runtime = self
+        if sys.platform == "darwin":
+            return _load_mdm_config_macos()
+        if sys.platform == "win32":
+            return _load_mdm_config_windows()
+        return {}
+
+
+    def _find_example_config(self) -> str:
+        """Return the path to ``otel_config.example.json``, or ``''`` if not found.
+
+        Search order:
+        1. Next to ``__file__`` (source checkout / directly-copied script).
+        2. ``{sys.prefix}/share/opentelemetry-hooks/`` (pip-installed package).
+        """
+        _runtime = self
+        # Source-checkout or script-copy layout.
+        candidate = os.path.join(os.path.dirname(os.path.abspath(_runtime.source_file)), "otel_config.example.json")
+        if os.path.exists(candidate):
+            return candidate
+
+        # pip-installed layout: data-files land under {prefix}/share/opentelemetry-hooks/
+        seen: set = set()
+        for prefix in [sys.prefix, sys.exec_prefix]:
+            if prefix in seen:
+                continue
+            seen.add(prefix)
+            p = os.path.join(prefix, "share", "opentelemetry-hooks", "otel_config.example.json")
+            if os.path.exists(p):
+                return p
+
+        return ""
+
+
+    def _load_config(self) -> dict:
+        _runtime = self
+        path = _runtime.getenv("IDE_OTEL_CONFIG", os.path.join(_runtime.context.paths.hook_dir, "otel_config.json"))
+        if not os.path.isabs(path):
+            path = os.path.join(_runtime.context.paths.hook_dir, path)
+        if not os.path.exists(path):
+            example = _runtime._find_example_config()
+            if example:
+                try:
+                    import shutil
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    shutil.copy2(example, path)
+                except OSError:
+                    pass
+            if not os.path.exists(path):
+                config = {}
+            else:
+                config = _load_json_config(path)
+        else:
+            config = _load_json_config(path)
+        # MDM settings override JSON config (IT admin policy takes precedence)
+        mdm = _runtime._load_mdm_config()
+        shared_options = merge_settings(config, mdm).get("claude", {})
+        if not isinstance(shared_options, dict):
+            raise ValueError("claude configuration must be an object")
+        sources = {}
+        if shared_options.get("shared_config") is True and _runtime.context.invocation.source == "claude":
+            shared, sources = shared_claude_settings(managed_only=export_enforced(mdm))
+            # Explicit hook settings override imported defaults. Enforced MDM settings
+            # use only the shared source and administrator values, never local JSON.
+            config = merge_settings(shared, config)
+            if export_enforced(mdm):
+                mdm = merge_settings(shared, mdm)
+        if _safe_bool(_runtime.getenv("IDE_OTEL_SKIP_MDM", "")):
+            mdm = {key: value for key, value in mdm.items()
+                   if key in {"capture", "logs"} or export_enforced(mdm)}
+        if mdm:
+            config = merge_settings(config, mdm)
+            config["_managed"] = mdm
+        if mdm or sources:
+            config["_policy_sources"] = {
+                "managed": bool(mdm), "export_enforced": export_enforced(mdm),
+                "claude_settings": sorted(set(sources.values())),
+            }
+        return config
+
+
+    def _apply_config_env(self, config: dict) -> None:
+        _runtime = self
+
+        _runtime._POLICY_SOURCES = config.get("_policy_sources", {})
+        managed = config.get("_managed", {})
+        settings = environment_settings(config)
+        settings.update(environment_settings(managed))
+        for key, value in settings.items():
+            _runtime.environment.setdefault(key, _coerce_env_value(key, value))
+        _runtime.environment = enforced_export_environment(managed, _runtime.environment)
+        # Managed capture/log restrictions cannot be loosened by local environment.
+        restrictions = {key: value for key, value in managed.items() if key in {"capture", "logs"}}
+        if isinstance(restrictions.get("capture"), dict) and "mode" in restrictions["capture"]:
+            # A managed selected-content mode with no include list permits metadata
+            # only; do not inherit a user's content allowlist.
+            restrictions["capture"] = {"include": [], **restrictions["capture"]}
+        for key, value in environment_settings(restrictions).items():
+            _runtime.environment[key] = _coerce_env_value(key, value)
+        effective = merge_settings(config, restrictions)
+        _runtime._CAPTURE_POLICY = replace(
+            CapturePolicy.from_config(effective),
+            mask=_safe_bool(_runtime.getenv('IDE_OTEL_MASK_PROMPTS', 'false')),
+            logs_enabled=_safe_bool(_runtime.getenv('IDE_OTEL_ENABLE_LOGS', 'false')),
+            user_identity=_safe_bool(_runtime.getenv('IDE_OTEL_CAPTURE_USER_IDENTITY', 'false')),
+        )
+        # Keep old queues separate so stricter policy never replays old content.
+        # Local span paths stay stable for existing file consumers.
+
+        _runtime.context = replace(_runtime.context, settings=replace(_runtime.context.settings,
+            environment=_runtime.environment, text_preview_max_chars=preview_limit(_runtime.environment)))
+        _runtime.context = replace(_runtime.context,
+            paths=_runtime.context.paths.for_policy(_runtime._CAPTURE_POLICY))
+
+
+    def _load_delivery_health(self) -> dict:
+        return self.store.load_delivery_health()
+
+
+    def _record_delivery_health(self, signal: str, success: bool, error: Optional[BaseException] = None) -> None:
+        endpoint = self._derive_logs_endpoint() if signal == 'logs' else self.getenv('OTEL_EXPORTER_OTLP_ENDPOINT')
+        self.store.record_delivery_health(signal, success, endpoint=sanitized_endpoint(endpoint), error=error)
+
+
+    def _hook_distro_attributes(self) -> dict:
+        _runtime = self
+        attrs = {"telemetry.distro.name": "opentelemetry-hooks"}
+        try:
+            attrs["telemetry.distro.version"] = importlib.metadata.version("opentelemetry-hooks")
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        return attrs
+
+
+    def _init_sdk_tracer_provider(self, resource_attrs: dict, disable_batch: bool) -> bool:
+        return self.telemetry.initialize(resource_attrs, disable_batch)
+
+
+    def _derive_logs_endpoint(self) -> Optional[str]:
+        """Derive the OTLP logs endpoint from config.
+
+        Priority:
+        1. Explicit ``OTEL_EXPORTER_OTLP_LOGS_ENDPOINT``
+        2. Replace ``/v1/traces`` → ``/v1/logs`` in the traces endpoint
+        3. Fall back to the base OTLP endpoint (gRPC uses same host for all signals)
+        """
+        _runtime = self
+        explicit = _runtime.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+        if explicit:
+            return explicit
+        base = _runtime.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+        if base.endswith("/v1/traces"):
+            return base.rsplit("/v1/traces", 1)[0] + "/v1/logs"
+        return base or None
+
+
+    def _init_sdk_logger_provider(self, resource_attrs: dict, disable_batch: bool) -> bool:
+        return self.telemetry.initialize_logs(resource_attrs, disable_batch)
+
+
+    def _enable_console_exporter(self) -> None:
+        self.telemetry.enable_console()
+
+
+    def _enable_console_log_exporter(self) -> None:
+        self.telemetry.enable_console_logs()
+
+
+    def _enable_file_exporter(self, path: str, expected_session_key: Optional[str] = None, *, standalone_only: bool = False) -> None:
+        self.telemetry.enable_file(path, expected_session_key, standalone_only=standalone_only)
+
+
+    def _init_tracing(self,
+        ide: str = "cursor",
+        client_name: Optional[str] = None,
+        resource_attributes: Optional[dict] = None,
+    ) -> bool:
+        _runtime = self
+
+        if _runtime.telemetry.tracer_provider is not None:
+            return True
+        _runtime._bootstrap()
+        if not _runtime._load_otel_modules():
+            _runtime._LOGGER.error("opentelemetry-sdk not installed; tracing disabled.")
+            return False
+
+
+        app_name = _runtime.getenv("IDE_OTEL_APP_NAME") or _runtime.getenv("OTEL_SERVICE_NAME") or "ide-agent"
+        resolved_client_name = client_name or ide
+        resource_attrs = _parse_resource_attributes(_runtime.getenv("OTEL_RESOURCE_ATTRIBUTES", ""))
+        if isinstance(resource_attributes, dict):
+            for key, value in resource_attributes.items():
+                if key and value is not None:
+                    resource_attrs.setdefault(key, value)
+        resource_attrs.setdefault("service.name", app_name)
+        resource_attrs.setdefault("o11y.client.name", resolved_client_name)
+        if ide != resolved_client_name:
+            resource_attrs.setdefault("o11y.client.wrapper", ide)
+        resource_attrs.update(_runtime._hook_distro_attributes())
+        resource_attrs.setdefault("o11y.client.telemetry_source", _TELEMETRY_SOURCE)
+        resource_attrs["o11y.client.hook_schema_version"] = _HOOK_SCHEMA_VERSION
+
+        # OS / host resource attributes (OTel semantic conventions)
+        os_info = _runtime._get_os_info()
+        for attr_key, attr_val in os_info.items():
+            resource_attrs.setdefault(attr_key, attr_val)
+
+        resource_attrs_str = ",".join(f"{k}={v}" for k, v in resource_attrs.items())
+        _runtime._LOGGER.debug("Set OTEL_RESOURCE_ATTRIBUTES: %s", resource_attrs_str)
+
+        disable_batch = _safe_bool(_runtime.getenv("IDE_OTEL_DISABLE_BATCH", ""))
+
+        if not _runtime._init_sdk_tracer_provider(resource_attrs, disable_batch):
+            return False
+
+        # Init OTel Logs (LoggerProvider + OTLP log exporter)
+        if _safe_bool(_runtime.getenv("IDE_OTEL_ENABLE_LOGS", "false")):
+            if not _runtime._init_sdk_logger_provider(resource_attrs, disable_batch):
+                _runtime._LOGGER.warning("OTel Logs init failed — continuing with traces only")
+
+        endpoint = _runtime.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+        protocol = _runtime.getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
+        service = _runtime.getenv("OTEL_SERVICE_NAME")
+        headers = _runtime.getenv("OTEL_EXPORTER_OTLP_HEADERS", "")
+        _runtime._LOGGER.info(
+            "OTEL ready: endpoint=%s protocol=%s service=%s ide=%s headers_present=%s logs=%s",
+            endpoint, protocol, service, ide, "yes" if headers else "no",
+            "yes" if _runtime.telemetry.log_handler is not None else "no",
+        )
+        if not endpoint:
+            _runtime._LOGGER.warning("OTEL_EXPORTER_OTLP_ENDPOINT not set — exports may fail")
+        if _safe_bool(_runtime.getenv("IDE_OTEL_DEBUG_CONSOLE", "")):
+            _runtime._enable_console_exporter()
+            if _runtime.telemetry.log_handler is not None:
+                _runtime._enable_console_log_exporter()
+
+        return True
+
+
+    def _event_adapter_for(self, ide: str) -> ProviderEventAdapter:
+        _runtime = self
+        return _get_parser(ide, capture_policy=_runtime._CAPTURE_POLICY,
+                           preview_limit=self.context.settings.text_preview_max_chars)
+
+
+    def _apply_operation_status(self, span, event_name: str, data: dict) -> None:
+        """Set OTel status for real failures without leaking error descriptions."""
+        _runtime = self
+        if _runtime._operation_failed(event_name, data) and _runtime.Status is not None and _runtime.StatusCode is not None and hasattr(span, "set_status"):
+            error = data.get('error')
+            error_type = data.get('error_type') or (error.get('type') if isinstance(error, dict) else None)
+            span.set_attribute('error.type', error_type if isinstance(error_type, str) and error_type else '_OTHER')
+            span.set_status(_runtime.Status(_runtime.StatusCode.ERROR))
+
+
+    def _operation_failed(self, event_name: str, data: dict) -> bool:
+        _runtime = self
+        if data.get('is_interrupt'):
+            return False
+        status = _lower_or_none(data.get('status') or data.get('mcp_status'))
+        return bool(data.get('_hook_failure_observed') or event_name in {'ErrorOccurred', 'PostToolUseFailure', 'StopFailure'}
+                    or data.get('error') is not None
+                    or (type(data.get('error_length')) in (int, float) and data['error_length'] > 0)
+                    or status in {'error', 'failed', 'failure'}
+                    or (type(data.get('exit_code')) is int and data['exit_code'] != 0))
+
+
+    def _detect_ide_from_process_tree(self) -> Optional[str]:
+        """Walk the parent process chain to detect the outermost IDE.
+
+        This is the most reliable detection method because it inspects the
+        actual process hierarchy rather than relying on environment variables
+        (which leak across embedded agents) or payload heuristics.
+
+        Typical process chains:
+          Cursor session:  otel-hook → node → Cursor Helper → Cursor.app
+          Claude terminal: otel-hook → claude → zsh → iTerm/Terminal
+          VS Code:         otel-hook → node → Code Helper → Code.app
+
+        Not cached — each hook invocation is a fresh process so there is no
+        reuse concern.  The walk costs ~10 ms (5–8 ps calls), negligible
+        compared to Python startup.
+        """
+        _runtime = self
+        # Managed registrations identify their source explicitly. Windows has no ps;
+        # unmanaged hooks continue through the environment and payload fallbacks.
+        if sys.platform == "win32":
+            return None
+        try:
+            import subprocess as _sp
+            pid = os.getpid()
+            for _ in range(20):
+                if not pid or pid <= 1:
+                    break
+                out = _sp.check_output(
+                    ["ps", "-p", str(pid), "-o", "ppid=,comm="],
+                    text=True, timeout=2,
+                ).strip()
+                if not out:
+                    break
+                parts = out.split(None, 1)
+                ppid = int(parts[0])
+                comm = parts[1].lower() if len(parts) > 1 else ""
+
+                if "cursor" in comm:
+                    return "cursor"
+                if "opencode" in comm:
+                    return "opencode"
+                if comm.endswith("codex") or comm.endswith("/codex") or "codex" in comm:
+                    return "codex"
+                if ("code helper" in comm or comm.endswith("/code") or
+                        "visual studio code" in comm):
+                    return "copilot"
+                if comm.endswith("claude") or comm.endswith("/claude"):
+                    return "claude"
+
+                pid = ppid
+        except Exception:
+            # Best-effort IDE detection: failures should not break the hook.
+            logging.debug("Failed to detect IDE from process tree; returning None.", exc_info=True)
+        return None
+
+
+    def _detect_ide(self, data: dict) -> str:
+        """Detect which IDE is calling this hook.
+
+        Detection order (highest to lowest confidence):
+        1. Managed hook source flag stamped by `otel-hook setup` (for example --codex)
+        2. Managed hook source env from legacy setup-generated configs
+        3. Explicit override via IDE_OTEL_IDE_NAME env var
+        4. Process tree inspection fallback for legacy/unmanaged hooks
+        5. Self-reported payload fields (ide_name, ide, client, source_app)
+        6. Heuristic fallback (Claude env/payload/event casing, Cursor fields)
+        7. Default: cursor
+        """
+        _runtime = self
+        # Level 1: explicit source flag stamped into hook command by setup_*.
+        cli_source = _normalize_ide_name(_runtime.context.invocation.source)
+        if cli_source:
+            return cli_source
+
+        # Level 2: env source stamped by older setup_* versions.
+        managed_source = _normalize_ide_name(_runtime.getenv(_MANAGED_HOOK_SOURCE_ENV))
+        if managed_source:
+            return managed_source
+
+        # Level 3: Explicit override from hook config env block.
+        override = _normalize_ide_name(_runtime.getenv("IDE_OTEL_IDE_NAME"))
+        if override:
+            return override
+
+        # Level 4: Process tree — fallback for legacy hooks that predate the source flag.
+        ptree_ide = _runtime._detect_ide_from_process_tree()
+        if ptree_ide:
+            return ptree_ide
+
+        # Level 5: Self-reported payload fields.
+        payload_client = _detect_payload_client_name(data, include_session_fallback=False)
+        if payload_client:
+            return payload_client
+
+        # Level 6: Heuristic fallback — Claude-specific signals.
+        if _runtime.getenv("CLAUDE_CODE_ENTRYPOINT"):
+            return "claude"
+
+        # Level 7: Copilot (session_id without other indicators).
+        if data.get("session_id"):
+            return "copilot"
+
+        # Default to cursor (most common case)
+        return "cursor"
+
+
+    def _queue_closed_session_observation(self, session_key, ide, context, event, data):
+        self.store.queue_closed_observation(session_key, ide, context, event, data)
+
+
+    def _queue_standalone_observation(self, ide, event, data):
+        """Persist a callback without assigning a session or inferred parent."""
+        _runtime = self
+        upstream = _runtime._resolve_upstream_trace_context(data)
+        context = {'trace_id': upstream['trace_id'] if upstream else _runtime.new_uuid().hex}
+        if upstream:
+            context.update(upstream_parent_span_id=upstream['parent_span_id'],
+                           trace_flags=upstream.get('trace_flags', '01'))
+            if upstream.get('tracestate'):
+                context['tracestate'] = upstream['tracestate']
+        frozen = _runtime.models.freeze(data)
+        frozen['_hook_model_exported'] = True
+        record = {'kind': 'standalone', 'context': context, 'ide': ide,
+                  'event': event, 'data': frozen, 'span_id': new_span_id(),
+                  'timestamp_ns': data['_hook_event_time_ns']}
+        self.store.queue_observation(record)
+
+
+    def _prepare_session_observation(self, session_key, ide, event, data, initial_context):
+        owner = self.store.observe(session_key, ide, event, data, initial_context,
+                                   lambda: self._new_session_context(data, ide))
+        return owner.context, owner.closed
+
+
+    def _new_session_context(self, data: dict, ide: str) -> dict:
+        """Build a new session context without writing it."""
+        _runtime = self
+        upstream_ctx = _runtime._resolve_upstream_trace_context(data)
+        ctx = {
+            "session_span_id": new_span_id(),
+            "phantom_parent_id": f"{random.getrandbits(64):016x}",
+            "trace_id": f"{random.getrandbits(128):032x}",
+            "start_time_ns": data.get("_hook_event_time_ns") or data.get("_hook_observed_time_ns") or _runtime.clock.time_ns(),
+            "ide": ide,
+            "generation_count": 0,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "context_origin": "synthetic",
+            "root_agent_id": data.get("agent_id") or f"hook:{_runtime.new_uuid()}",
+            "root_agent_id_source": "provider" if data.get("agent_id") else "hook",
+        }
+        if upstream_ctx is not None:
+            ctx["trace_id"] = upstream_ctx["trace_id"]
+            ctx["upstream_parent_span_id"] = upstream_ctx["parent_span_id"]
+            ctx["trace_flags"] = upstream_ctx.get("trace_flags", "01")
+            if upstream_ctx.get("tracestate"):
+                ctx["tracestate"] = upstream_ctx["tracestate"]
+            ctx["context_origin"] = "upstream"
+        _runtime.models.remember(ctx, data)
+        if isinstance(data.get('conversation_id'), str) and data['conversation_id']:
+            ctx['conversation_id'] = data['conversation_id']
+
+        repository_context = _runtime._resolve_repository_context(data)
+        ctx.update(repository_context)
+        ctx["repository_context_resolved"] = bool(repository_context.get("repo_root"))
+
+        agent_engine = _resolved_agent_engine(data, ide=ide, identity_resolver=self.identity)
+        if agent_engine and agent_engine != ide:
+            ctx["agent_engine"] = agent_engine
+            ctx["agent_engine_confirmed"] = True
+        return ctx
+
+
+    def _session_lock_path(self, session_key: str) -> str:
+        return str(self.store.session_lock_path(session_key))
+
+
+    def _create_session_context(self, session_key: str, data: dict, ide: str) -> dict:
+        return self.store.create_session(session_key, lambda: self._new_session_context(data, ide))
+
+
+    def _load_session_context(self, session_key: Optional[str]) -> Optional[dict]:
+        return self.store.load_session(session_key)
+
+
+    def _update_session_context(self, session_key: str, mutator):
+        result = self.store.transact_session(session_key, mutator)
+        return result.context, result.value
+
+
+    def _maybe_enrich_session_context(self, session_key: Optional[str], session_ctx: Optional[dict], data: dict) -> Optional[dict]:
+        _runtime = self
+        if not session_key or not session_ctx:
+            return session_ctx
+
+        def mutate(latest: dict) -> None:
+            if _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx):
+                return
+            repo_ctx = _runtime._resolve_repository_context(data, session_ctx=latest)
+            for key in (
+                "repo_root",
+                "workspace_path",
+                "vcs.repository.owner",
+                "vcs.repository.name",
+                "vcs.ref.head.name",
+                "vcs.ref.head.type",
+                "o11y.client.repository.remote.sha256",
+            ):
+                value = repo_ctx.get(key)
+                if value:
+                    latest[key] = value
+            if repo_ctx.get("repo_root"):
+                latest["repository_context_resolved"] = True
+            repo_root = latest.get("repo_root")
+            if repo_root and isinstance(latest.get("memory"), dict):
+                normalize_memory_summary(latest["memory"], repo_root=repo_root)
+
+        latest, _result = _runtime._update_session_context(session_key, mutate)
+        return latest if latest and _runtime._execution_owner(latest) == _runtime._execution_owner(session_ctx) else session_ctx
+
+
+    def _maybe_bind_session_to_upstream_context(self, session_key: Optional[str], session_ctx: Optional[dict], data: dict) -> Optional[dict]:
+        _runtime = self
+        if not session_key or not session_ctx or (session_ctx.get("context_origin") == "upstream" or session_ctx.get("identity_committed")):
+            return session_ctx
+        upstream_ctx = _runtime._resolve_upstream_trace_context(data)
+        if upstream_ctx is None:
+            return session_ctx
+
+        def mutate(latest: dict) -> None:
+            if _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx):
+                return
+            if latest.get("context_origin") == "upstream" or latest.get("identity_committed"):
+                return
+            latest["trace_id"] = upstream_ctx["trace_id"]
+            latest["upstream_parent_span_id"] = upstream_ctx["parent_span_id"]
+            latest["trace_flags"] = upstream_ctx.get("trace_flags", "01")
+            if upstream_ctx.get("tracestate"):
+                latest["tracestate"] = upstream_ctx["tracestate"]
+            else:
+                latest.pop("tracestate", None)
+            latest["context_origin"] = "upstream"
+
+        latest, _result = _runtime._update_session_context(session_key, mutate)
+        return latest if latest and _runtime._execution_owner(latest) == _runtime._execution_owner(session_ctx) else session_ctx
+
+
+    def _cursor_subagent_bindings(self):
+        _runtime = self
+        return CursorSubagentBindings(os.path.join(os.path.dirname(_runtime.context.paths.session_dir), 'cursor-subagents'),
+                                      ttl_seconds=_runtime._state_ttl_seconds())
+
+
+    def _apply_cursor_subagent_binding(self, session_key, session_ctx):
+        """Adopt exact native delegation before export; preserve committed traces."""
+        _runtime = self
+        if not session_ctx or session_ctx.get('ide') != 'cursor':
+            return session_ctx
+        with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'cursor-subagents.lock')):
+            bindings = _runtime._cursor_subagent_bindings()
+            binding = bindings.read(session_key, _runtime.clock.time_ns())
+            if not binding:
+                return session_ctx
+
+            def bind(latest):
+                if (_runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx)
+                        or latest.get('session_id') != session_key or latest.get('ide') != 'cursor'):
+                    return
+                if latest.get('root_export_file') and not latest.get('cursor_subagent'):
+                    return  # An already attempted root keeps its name and ancestry.
+                if not bindings.claim_child(session_key, latest['session_span_id'],
+                                            latest.get('execution_epoch', 0), _runtime.clock.time_ns()):
+                    return
+                latest['cursor_subagent'] = binding
+                same_parent = (latest.get('trace_id') == binding['parent_trace_id']
+                               and latest.get('upstream_parent_span_id') == binding['parent_span_id'])
+                adopt_context = not latest.get('identity_committed') and latest.get('context_origin') != 'upstream'
+                if same_parent:
+                    latest['cursor_subagent_link_only'] = False
+                elif not adopt_context:
+                    latest['cursor_subagent_link_only'] = True
+                else:
+                    latest['trace_id'] = binding['parent_trace_id']
+                    latest['upstream_parent_span_id'] = binding['parent_span_id']
+                    latest['context_origin'] = 'native_subagent_result'
+                    if latest.get('root_agent_id_source') != 'provider':
+                        latest['root_agent_id'] = session_key
+                        latest['root_agent_id_source'] = 'provider'
+                    latest['cursor_subagent_link_only'] = False
+                if adopt_context:
+                    latest['trace_flags'] = binding.get('parent_trace_flags', '01')
+                    if binding.get('parent_tracestate'):
+                        latest['tracestate'] = binding['parent_tracestate']
+                    else:
+                        latest.pop('tracestate', None)
+
+            current, _ = _runtime._update_session_context(session_key, bind)
+        return current if current and _runtime._execution_owner(current) == _runtime._execution_owner(session_ctx) else session_ctx
+
+
+    def _register_cursor_subagent_result(self, session_ctx, data, span):
+        """Persist the native child relationship independently of its parent's ACK."""
+        _runtime = self
+        if (not session_ctx or session_ctx.get('ide') != 'cursor' or data.get('tool_name') != 'Subagent'
+                or not isinstance(data.get('_hook_cursor_child_result'), dict)):
+            return
+        context = span.get_span_context()
+        if not context or not context.is_valid:
+            return
+        trace_id, span_id = f'{context.trace_id:032x}', f'{context.span_id:016x}'
+        trace_flags = f'{int(context.trace_flags):02x}'
+        tracestate = _runtime._CAPTURE_POLICY.redact({'tracestate': context.trace_state.to_header()}).get('tracestate', '')
+        owner = session_ctx.get('session_id')
+        invocation_id = data.get('tool_use_id')
+        latest = _runtime._load_session_context(owner) if owner else None
+        if (not latest or latest.get('ide') != 'cursor' or latest.get('session_id') != owner
+                or _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx) or latest.get('trace_id') != trace_id):
+            return
+        invocations = [item for item in latest.get('tool_invocations', [])
+                       if item.get('provider') == 'cursor' and item.get('tool_name') == 'Subagent'
+                       and item.get('tool_use_id') == invocation_id
+                       and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))]
+        if len(invocations) != 1:
+            return
+        result = invocations[0].get('cursor_child_result')
+        if not isinstance(result, dict) or result.get('session_id') != data['_hook_cursor_child_result'].get('session_id'):
+            return
+        record = {'child_session_id': result['session_id'], 'parent_session_id': owner,
+                  'parent_session_span_id': latest['session_span_id'],
+                  'parent_execution_epoch': latest.get('execution_epoch', 0),
+                  'parent_trace_id': trace_id, 'parent_span_id': span_id,
+                  'parent_trace_flags': trace_flags, 'parent_tracestate': tracestate,
+                  'observed_at_ns': result['observed_at_ns'],
+                  'completed_at_ns': result['completed_at_ns']
+                  if result.get('status') == 'success' and result.get('background') is False else None,
+                  'background': result['background'], 'status': result['status']}
+        with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'cursor-subagents.lock')):
+            registered = _runtime._cursor_subagent_bindings().register(record, _runtime.clock.time_ns())
+        if registered:
+            _runtime._apply_cursor_subagent_binding(result['session_id'], _runtime._load_session_context(result['session_id']))
+
+
+    def _finalize_cursor_subagents(self, session_key, session_ctx):
+        """Close only children whose exact native launch result proves completion."""
+        _runtime = self
+        if (session_ctx or {}).get('ide') != 'cursor':
+            return True
+        for invocation in session_ctx.get('tool_invocations', []):
+            result = invocation.get('cursor_child_result')
+            if not isinstance(result, dict) or invocation.get('cursor_child_delivered'):
+                continue
+            child_key = result.get('session_id')
+            with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'cursor-subagents.lock')):
+                binding = _runtime._cursor_subagent_bindings().read(child_key, _runtime.clock.time_ns())
+            if (not binding or binding['parent_session_id'] != session_key
+                    or binding['parent_session_span_id'] != session_ctx.get('session_span_id')
+                    or binding['parent_execution_epoch'] != session_ctx.get('execution_epoch', 0)):
+                continue
+            completed = binding.get('completed_at_ns')
+            if completed is None or binding.get('background'):
+                continue
+            child = _runtime._apply_cursor_subagent_binding(child_key, _runtime._load_session_context(child_key))
+            if (not child or child.get('ide') != 'cursor' or child.get('session_id') != child_key
+                    or not isinstance(child.get('cursor_subagent'), dict)
+                    or child['cursor_subagent'].get('child_session_id') != child_key
+                    or child['cursor_subagent'].get('parent_session_span_id') != session_ctx.get('session_span_id')):
+                continue
+            if child.get('last_event_time_ns', child.get('start_time_ns', 0)) > completed:
+                continue  # Later native work requires its own terminal or idle maintenance.
+
+            def close(latest):
+                if _runtime._execution_owner(latest) == _runtime._execution_owner(child):
+                    latest.setdefault('end_time_ns', completed)
+                    latest.setdefault('end_reason', 'native_tool_result')
+
+            current, _ = _runtime._update_session_context(child_key, close)
+            if current and _runtime._execution_owner(current) == _runtime._execution_owner(child):
+                if not _runtime._finalize_session(child_key, current, 'cursor'):
+                    return False
+
+                def delivered(latest):
+                    if _runtime._execution_owner(latest) == _runtime._execution_owner(session_ctx):
+                        for item in latest.get('tool_invocations', []):
+                            if (item.get('provider') == 'cursor' and item.get('tool_use_id') == invocation.get('tool_use_id')
+                                    and item.get('agent_id') == invocation.get('agent_id')
+                                    and item.get('generation_key') == invocation.get('generation_key')
+                                    and (item.get('cursor_child_result') or {}).get('session_id') == child_key):
+                                item['cursor_child_delivered'] = True
+
+                _runtime._update_session_context(session_key, delivered)
+        return True
+
+
+    def _resolve_generation_key(self, data: dict, session_ctx: Optional[dict]) -> Optional[str]:
+        """Resolve the generation key for this event.
+
+        Cursor provides generation_id directly. Copilot derives it from the
+        session context's current_generation counter.
+        """
+        _runtime = self
+        gen_id = _generation_key_from_data(data)
+        if gen_id:
+            return gen_id
+        if session_ctx:
+            return session_ctx.get("current_generation")
+        return None
+
+
+    def _batch_enabled(self) -> bool:
+        _runtime = self
+        return _safe_bool(_runtime.getenv("IDE_OTEL_BATCH_ON_STOP", ""))
+
+
+    def _local_spans_configured(self) -> bool:
+        _runtime = self
+        return bool(_runtime.getenv("IDE_OTEL_LOCAL_SPANS", "") or _runtime.getenv("IDE_OTEL_LOCAL_TRACE_SAVING", ""))
+
+
+    def _local_spans_enabled(self) -> bool:
+        """Return whether local spans are enabled for the current session."""
+        _runtime = self
+        if _runtime._local_spans_configured():
+            val = _runtime.getenv("IDE_OTEL_LOCAL_SPANS", "") or _runtime.getenv("IDE_OTEL_LOCAL_TRACE_SAVING", "")
+            return _safe_bool(val)
+        return _runtime._batch_enabled()
+
+
+    def _response_adapter_for(self, ide: str) -> HookResponseAdapter:
+        _runtime = self
+        return _runtime._HOOK_RESPONSE_ADAPTERS.get(ide, _runtime._DEFAULT_HOOK_RESPONSE_ADAPTER)
+
+
+    def _stdout_response(self,
+        event_name: str,
+        ide: str,
+        data: dict,
+        governance: Optional[GovernanceResponse] = None,
+    ) -> Optional[str]:
+        _runtime = self
+        payload = _runtime._response_adapter_for(ide).build_payload(event_name, data, governance)
+        if payload is None:
+            return None
+        return json.dumps(payload)
+
+
+    def _emit_stdout_response(self,
+        event_name: str,
+        ide: str,
+        data: dict,
+        governance: Optional[GovernanceResponse] = None,
+    ) -> None:
+        _runtime = self
+        response = _runtime._stdout_response(event_name, ide, data, governance)
+        if response is not None:
+            print(response)
+
+
+    def _local_span_path(self, session_key: Optional[str]) -> str:
+        return str(self.store.local_span_path(session_key))
+
+
+    def _append_batch_event(self, key: str, event_name: str, data: dict) -> None:
+        self.store.append_batch(key, event_name, data)
+
+
+    def _batch_record_key(self, record):
+        return batch_record_key(record)
+
+
+    def _ack_batch_snapshot(self, key, consumed, *, retire=False):
+        return bool(self.store.ack_batch(BatchSnapshot(key, (), frozenset(consumed)), retire=retire))
+
+
+    def _snapshot_generation(self, gen_key, session_ctx):
+        return list(self.store.snapshot_batch(gen_key, session_ctx).records)
+
+
+    def _active_agent_generation(self, state, event, data):
+        return active_generation(state, event, data)
+
+
+    def _install_batch_handoff(self, state, gen_key, deferred, now, identity):
+        _runtime = self
+        defer_batch_scopes(state, gen_key, deferred, now)
+        handoff = state.setdefault('batch_handoffs', {}).setdefault(gen_key, {})
+        handoff.update(installed=True, span_id=identity['span_id'], trace_id=identity['trace_id'])
+        for record in handoff.pop('pending', []):
+            plan_streaming(state, record['event'], record['data'], gen_key)
+
+
+    def _load_batch_events(self, key: str) -> list:
+        return self.store.load_batch(key)
+
+
+    def _clear_batch_events(self, key: str) -> None:
+        self.store.clear_batch(key)
+
+
+    def _update_callback_context(self, session_key, event_name, data, ide, expected_context, mutate):
+        """Keep a delayed observation on the execution that originally owned it."""
+        _runtime = self
+        def retired():
+            _runtime._queue_closed_session_observation(session_key, ide, expected_context, event_name, data)
+            return BufferedEventDecision(None, {**data, '_hook_closed_observation': True})
+
+        def guarded(latest):
+            if expected_context and _runtime._execution_owner(latest) != _runtime._execution_owner(expected_context):
+                return retired()
+            return mutate(latest)
+
+        context, decision = _runtime._update_session_context(session_key, guarded)
+        if context is None and expected_context:
+            # The old root may already be accepted and removed. Its captured IDs
+            # still own this observation; never recreate a root or use a successor.
+            return expected_context, retired()
+        return context, decision
+
+
+    def _buffer_session_event(self, session_key: str, event_name: str, data: dict, ide: str,
+                              *, expected_context=None) -> BufferedEventDecision:
+        return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.BATCH, expected_context)
+
+
+    def _buffer_generation_end(self, session_key: str, event_name: str, data: dict, ide: str,
+                               *, expected_context=None) -> BufferedEventDecision:
+        return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.BATCH_TERMINAL, expected_context)
+
+
+    def _journal_session_end(self, session_key, event_name, data, *, session_ctx=None, ide=None):
+        _runtime = self
+        def journal(latest):
+            if session_ctx and _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx):
+                _runtime._queue_closed_session_observation(session_key, ide, session_ctx, event_name, data)
+                return False
+            key = f'{session_key}_session'
+            existing = next((entry for entry in _runtime._load_batch_events(key)
+                             if entry.get('data', {}).get('_hook_event_id') == data.get('_hook_event_id')), None)
+            if existing is None:
+                _runtime._append_batch_event(key, event_name, data)
+                latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+            latest.setdefault('end_time_ns', data['_hook_event_time_ns'])
+            latest.setdefault('end_reason', 'session_end')
+            return True
+        latest, journaled = _runtime._update_session_context(session_key, journal)
+        if latest is None and session_ctx:
+            with _runtime._acquire_lock(_runtime._session_lock_path(session_key)):
+                _runtime._queue_closed_session_observation(session_key, ide, session_ctx, event_name, data)
+            return False
+        return journaled
+
+
+    def _prepare_streaming_session_event(self,
+        session_key: str,
+        event_name: str,
+        data: dict,
+        ide: str,
+        *, expected_context=None,
+    ) -> BufferedEventDecision:
+        return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.STREAM, expected_context)
+
+
+    def _prepare_span_record(self, *, name, trace_id, span_id, start_time_ns, end_time_ns,
+                             event_name, data, ide, role='callback', session_ctx=None, batch_model=None,
+                             parent_span_id=None, parent_trace_id=None, trace_flags=1, tracestate=None,
+                             before_attributes=None, after_attributes=None, scope_only=False,
+                             standalone_file=None, links=None, parent_is_remote=None):
+        """Prepare a committed export record without creating an SDK span or log."""
+        provider = self.telemetry.tracer_provider
+        limit = getattr(getattr(provider, '_span_limits', None), 'max_span_attributes', 128)
+        limit = limit if type(limit) is int and limit >= 0 else 128
+        flags = int(trace_flags, 16) if isinstance(trace_flags, str) else int(trace_flags)
+        view = SpanAttributeCollector(trace_id, span_id, trace_flags=flags,
+                                       tracestate=tracestate, attribute_limit=limit)
+        view.set_attributes(self._initial_span_attributes(role, event_name, data, batch_model, session_ctx=session_ctx))
+        view.set_attributes(before_attributes or {})
+        enrichment.populate_span(view, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model, capture_policy=self._CAPTURE_POLICY, attach_os_attributes=self._ATTACH_OS_ATTRIBUTES_PER_SPAN and (not scope_only), span_role=role, preview_limit=self.context.settings.text_preview_max_chars, configured_model=self.models.configured_model, identity_resolver=self.identity)
+        self._apply_operation_status(view, event_name, data)
+        view.set_attribute('o11y.span.role', role)
+        view.set_attributes(after_attributes or {})
+        if end_time_ns < start_time_ns:
+            view.set_attribute('o11y.timing.end_before_start', True)
+        native_links = self._event_span_links(data, session_ctx) if links is None else links
+        exported_links = tuple(SpanLink(f'{link.context.trace_id:032x}', f'{link.context.span_id:016x}',
+                                       dict(link.attributes or {}), int(link.context.trace_flags),
+                                       link.context.trace_state.to_header(), link.context.is_remote) for link in native_links)
+        optional = {}
+        if not scope_only and data.get('_hook_log_body') is not None:
+            optional = {'event_name': event_name, 'log_body': data['_hook_log_body'],
+                        'log_attributes': hook_log_attributes(event_name, data)}
+        record = SpanRecord(name, trace_id, span_id, start_time_ns, end_time_ns,
+            parent_span_id=parent_span_id, parent_trace_id=parent_trace_id,
+            attributes=view.attributes, links=exported_links, trace_flags=flags, tracestate=tracestate,
+            parent_is_remote=parent_is_remote,
+            error=view.error, standalone_file=standalone_file, **optional)
+        return record, view
+
+    @staticmethod
+    def _emitted_span_view(view, receipt):
+        """Use actual sampler context for durable relationships after emission."""
+        contexts = getattr(receipt, 'span_contexts', {})
+        facts = contexts.get(f'{view.context.span_id:016x}')
+        if facts is not None:
+            view.context = CommittedIdentity(int(facts.trace_id, 16), int(facts.span_id, 16),
+                                             facts.trace_flags, _TraceState(facts.tracestate or ''))
+        return view
+
+    def _emit_streaming_event(self, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
+        """Persist scope and callback identities before retryable SDK export."""
+        _runtime = self
+        data.setdefault('_hook_observed_time_ns', _runtime.clock.time_ns())
+
+        def prepare(latest):
+            if expected_execution is not None and _runtime._execution_signature(latest) != expected_execution:
+                return None
+            records = (list(latest.get('stream_outbox', [])) if data.get('_replay_only')
+                       else plan_streaming(latest, event_name, data, generation_key))
+            for record in records:
+                if not record['data'].get('_hook_model_exported'):
+                    record['data'] = _runtime.models.freeze(record['data'], latest)
+                    record['data']['_hook_model_exported'] = True
+            return records
+
+        current, records = _runtime._update_session_context(session_key, prepare)
+        if not current or records is None:
+            return False
+        prepared = []
+        for record in records:
+            role = record.get('role', 'callback')
+            timing = {'o11y.timing.basis': record['basis'],
+                      'o11y.timing.inferred': record['basis'] != 'matching_callback'}
+            if record.get('missing'):
+                timing['o11y.timing.missing_end'] = True
+            final = ({'o11y.client.generation_id': record['generation_key']}
+                     if role == 'generation' and record.get('generation_key') else {})
+            snapshot, view = self._prepare_span_record(name=record['name'], trace_id=record['trace_id'],
+                span_id=record['span_id'], start_time_ns=record['start'], end_time_ns=record['end'],
+                parent_span_id=record['parent_span_id'], trace_flags=current.get('trace_flags', '01'),
+                tracestate=current.get('tracestate'), event_name=record['event'], data=record['data'], ide=ide,
+                role=role, session_ctx=current, before_attributes=timing, after_attributes=final,
+                scope_only=record.get('scope_only', False), parent_is_remote=True)
+            prepared.append((record, snapshot, view))
+        receipt = self.telemetry.emit(ExportSnapshot(tuple(item[1] for item in prepared)), self.context.budget)
+        attempted = set(receipt.attempted_span_ids)
+        for record, _snapshot, view in prepared:
+            if record['span_id'] not in attempted:
+                continue
+            view = self._emitted_span_view(view, receipt)
+            if not record.get('scope_only'):
+                self._remember_agent_span_context(session_key, current, record['event'], record['data'], view)
+            if record.get('role') == 'tool':
+                self._register_cursor_subagent_result(current, record['data'], view)
+        success = receipt.traces_accepted
+        if success:
+            exported = {record['span_id'] for record in records}
+            _runtime._update_session_context(session_key, lambda latest: latest.__setitem__(
+                'stream_outbox', [r for r in latest.get('stream_outbox', []) if r['span_id'] not in exported]))
+        else:
+            def failed(latest):
+                retained = []
+                for record in latest.get('stream_outbox', []):
+                    if record['span_id'] in attempted:
+                        record['attempts'] = record.get('attempts', 0) + 1
+                    if record.get('attempts', 0) >= _runtime._CAPTURE_POLICY.max_export_attempts:
+                        _runtime._atomic_write_json(os.path.join(_runtime.context.paths.batch_dir, record['span_id'] + '.quarantine.json'), {
+                            'record': record, 'trace_id': latest['trace_id'],
+                            'policy_id': _runtime._CAPTURE_POLICY.fingerprint, 'reason': 'export_attempts_exhausted',
+                        })
+                        _runtime._LOGGER.error('Streaming export attempts exhausted; policy-filtered record quarantined')
+                    else:
+                        retained.append(record)
+                latest['stream_outbox'] = retained
+            _runtime._update_session_context(session_key, failed)
+        return success
+
+
+    def _complete_generation_state(self, session_key: str, gen_key: str, memory: Optional[dict] = None) -> None:
+        _runtime = self
+        def mutate(session_ctx: dict) -> None:
+            session_ctx.get('batch_handoffs', {}).pop(gen_key, None)
+            pending = session_ctx.get("pending_generations")
+            if isinstance(pending, list):
+                session_ctx["pending_generations"] = [key for key in pending if key != gen_key]
+            if session_ctx.get("current_generation") == gen_key:
+                session_ctx.pop("current_generation", None)
+                session_ctx.pop("active_prompt_event_id", None)
+            invocations = session_ctx.get("tool_invocations")
+            if isinstance(invocations, list):
+                session_ctx["tool_invocations"] = [
+                    item for item in invocations if item.get("generation_key") != gen_key or item.get("state") == "open"
+                    or item.get("spawned_agent_id") and not item.get("invoked_agent_id")
+                    or item.get('cursor_child_result') and not item.get('cursor_child_delivered')
+                ]
+            agents = session_ctx.get("agent_invocations")
+            if isinstance(agents, list):
+                session_ctx["agent_invocations"] = [
+                    item for item in agents if item.get("generation_key") != gen_key or item.get("state") == "open"
+                ]
+            seen = session_ctx.get("seen_events")
+            if isinstance(seen, list):
+                session_ctx["seen_events"] = [
+                    item for item in seen if item.get("generation_key") != gen_key
+                ]
+            if isinstance(memory, dict):
+                session_ctx["memory"] = memory
+
+        _runtime._update_session_context(session_key, mutate)
+
+
+    def _pending_batch_keys_for_session(self, session_key: str, session_ctx: Optional[dict]) -> list:
+        return self.store.pending_batch_keys(session_key, session_ctx)
+
+
+    def _parse_traceparent(self, value: Optional[str]) -> Optional[dict]:
+        _runtime = self
+        if not isinstance(value, str):
+            return None
+        parts = value.strip().lower().split("-")
+        if len(parts) < 4:
+            return None
+        version, trace_id, span_id, trace_flags = parts[:4]
+        if version == "ff":
+            return None
+        if len(version) != 2 or len(trace_flags) != 2:
+            return None
+        if version == "00" and len(parts) != 4:
+            return None
+        if version != "00" and len(parts) > 4 and any(part == "" for part in parts[4:]):
+            return None
+        if any(ch not in _HEX_DIGITS for ch in version) or any(ch not in _HEX_DIGITS for ch in trace_flags):
+            return None
+        if not _TRACE_ID_RE.match(trace_id) or not _SPAN_ID_RE.match(span_id):
+            return None
+        if trace_id == "0" * 32 or span_id == "0" * 16:
+            return None
+        return {
+            "trace_id": trace_id,
+            "parent_span_id": span_id,
+            "trace_flags": trace_flags,
+        }
+
+
+    def _resolve_upstream_trace_context(self, data: Optional[dict]) -> Optional[dict]:
+        _runtime = self
+        data = data or {}
+        tracestate = _first_present(data, ("tracestate",)) or _runtime._first_env(
+            ("IDE_OTEL_TRACESTATE", "TRACESTATE", "OTEL_TRACESTATE")
+        )
+        traceparent = _first_present(data, ("traceparent",)) or _runtime._first_env(
+            ("IDE_OTEL_TRACEPARENT", "TRACEPARENT", "OTEL_TRACEPARENT")
+        )
+        parsed = _runtime._parse_traceparent(traceparent)
+        if parsed is not None:
+            if isinstance(tracestate, str) and tracestate.strip():
+                parsed["tracestate"] = tracestate.strip()
+            return parsed
+
+        trace_id = _lower_or_none(_first_present(data, ("trace_id",)) or _runtime._first_env(
+            ("IDE_OTEL_TRACE_ID", "TRACE_ID", "OTEL_TRACE_ID")
+        ))
+        span_id = _lower_or_none(_first_present(data, ("span_id",)) or _runtime._first_env(
+            ("IDE_OTEL_SPAN_ID", "SPAN_ID", "OTEL_SPAN_ID")
+        ))
+        parent_span_id = _lower_or_none(_first_present(data, ("parent_span_id",)) or _runtime._first_env(
+            ("IDE_OTEL_PARENT_SPAN_ID", "PARENT_SPAN_ID", "OTEL_PARENT_SPAN_ID")
+        ))
+        trace_flags = _lower_or_none(_first_present(data, ("trace_flags",)) or _runtime._first_env(
+            ("IDE_OTEL_TRACE_FLAGS", "TRACE_FLAGS", "OTEL_TRACE_FLAGS")
+        )) or "01"
+        effective_parent_span_id = span_id or parent_span_id
+        if trace_id is None or effective_parent_span_id is None:
+            return None
+        if not _TRACE_ID_RE.match(trace_id) or trace_id == "0" * 32:
+            return None
+        if not _SPAN_ID_RE.match(effective_parent_span_id) or effective_parent_span_id == "0" * 16:
+            return None
+        if not re.fullmatch(r"[0-9a-f]{2}", trace_flags):
+            trace_flags = "01"
+        ctx = {
+            "trace_id": trace_id,
+            "parent_span_id": effective_parent_span_id,
+            "trace_flags": trace_flags,
+        }
+        if isinstance(tracestate, str) and tracestate.strip():
+            ctx["tracestate"] = tracestate.strip()
+        return ctx
+
+
+    def _native_span_links(self, data: dict) -> list:
+        """Create a link to a validated native span without inventing identifiers."""
+        _runtime = self
+        if _runtime.SpanContext is None or _runtime.Link is None or _runtime.TraceFlags is None or _runtime.TraceState is None:
+            return []
+        trace_id = ProviderEventAdapter._native_trace_id(data.get("native_trace_id"))
+        span_id = ProviderEventAdapter._native_span_id(
+            data.get("native_span_id") or data.get("native_parent_span_id")
+        )
+        if not trace_id or not span_id:
+            return []
+        try:
+            native_context = _runtime.SpanContext(
+                trace_id=int(trace_id, 16),
+                span_id=int(span_id, 16),
+                is_remote=True,
+                trace_flags=_runtime.TraceFlags(_runtime.TraceFlags.SAMPLED),
+                trace_state=_runtime.TraceState(),
+            )
+            return [_runtime.Link(native_context, attributes={
+                "o11y.client.native_source": (
+                    data.get("native_source") or data.get("_hook_provider_adapter", "unknown")
+                )
+            })]
+        except (TypeError, ValueError):
+            return []
+
+
+    def _agent_relationship_links(self, data: dict, session_ctx: Optional[dict]) -> list:
+        _runtime = self
+        if _runtime.SpanContext is None or _runtime.Link is None or _runtime.TraceFlags is None or _runtime.TraceState is None or not session_ctx:
+            return []
+        target_agent_id = None
+        event_name = data.get("_canonical_event_name")
+        if event_name == "SubagentStop":
+            target_agent_id = data.get("agent_id")
+        elif event_name == "SubagentStart":
+            target_agent_id = data.get("parent_agent_id")
+        if not target_agent_id:
+            return []
+        invocation = next(
+            (
+                item for item in session_ctx.get("agent_invocations", [])
+                if item.get("agent_id") == target_agent_id
+                and item.get("start_trace_id")
+                and item.get("start_span_id")
+            ),
+            None,
+        )
+        if not invocation:
+            return []
+        try:
+            context = _runtime.SpanContext(
+                trace_id=int(invocation["start_trace_id"], 16),
+                span_id=int(invocation["start_span_id"], 16),
+                is_remote=True,
+                trace_flags=_runtime.TraceFlags(int(invocation.get('start_trace_flags', '01'), 16)),
+                trace_state=_runtime.TraceState.from_header([invocation['start_tracestate']])
+                if invocation.get('start_tracestate') else _runtime.TraceState(),
+            )
+            return [_runtime.Link(context, attributes={"o11y.client.link.type": "delegation"})]
+        except (TypeError, ValueError):
+            return []
+
+
+    def _event_span_links(self, data: dict, session_ctx: Optional[dict]) -> list:
+        _runtime = self
+        links = _runtime._native_span_links(data)
+        links.extend(_runtime._agent_relationship_links(data, session_ctx))
+        upstream = _runtime._resolve_upstream_trace_context(data)
+        if upstream and session_ctx and session_ctx.get('identity_committed') and upstream['trace_id'] != session_ctx.get('trace_id'):
+            if _runtime.SpanContext is not None and _runtime.Link is not None:
+                context = _runtime.SpanContext(trace_id=int(upstream['trace_id'], 16), span_id=int(upstream['parent_span_id'], 16),
+                                      is_remote=True, trace_flags=_runtime.TraceFlags(int(upstream.get('trace_flags', '01'), 16)),
+                                      trace_state=_runtime.TraceState())
+                links.append(_runtime.Link(context, attributes={'o11y.relationship': 'late_upstream'}))
+        return links
+
+
+    def _remember_agent_span_context(self,
+        session_key: Optional[str],
+        session_ctx: Optional[dict],
+        event_name: str,
+        data: dict,
+        span,
+    ) -> None:
+        _runtime = self
+        is_agent = event_name == 'SubagentStart' and data.get('agent_id')
+        is_tool = event_name == 'PreToolUse' and data.get('tool_use_id')
+        if not (is_agent or is_tool) or not session_key or not session_ctx:
+            return
+        collection, identity_key = ('agent_invocations', 'agent_id') if is_agent else ('tool_invocations', 'tool_use_id')
+        try:
+            context = span.get_span_context()
+            if context is None or not context.is_valid:
+                return
+            trace_id = f"{context.trace_id:032x}"
+            span_id = f"{context.span_id:016x}"
+            trace_flags = f'{int(context.trace_flags):02x}'
+            tracestate = _runtime._CAPTURE_POLICY.redact({'tracestate': context.trace_state.to_header()}).get('tracestate', '')
+        except Exception:
+            return
+
+        def mutate(latest: dict) -> None:
+            for invocation in reversed(latest.get(collection, [])):
+                if invocation.get(identity_key) == data.get(identity_key):
+                    invocation["start_trace_id"] = trace_id
+                    invocation["start_span_id"] = span_id
+                    invocation['start_trace_flags'] = trace_flags
+                    invocation['start_tracestate'] = tracestate
+                    break
+
+        _runtime._update_session_context(session_key, mutate)
+        for invocation in reversed(session_ctx.get(collection, [])):
+            if invocation.get(identity_key) == data.get(identity_key):
+                invocation["start_trace_id"] = trace_id
+                invocation["start_span_id"] = span_id
+                invocation['start_trace_flags'] = trace_flags
+                invocation['start_tracestate'] = tracestate
+                break
+
+
+    def _initial_span_attributes(self, role, event, data, model=None, *, session_ctx=None):
+        """Make known semantic identity available when the SDK samples a span."""
+        _runtime = self
+        attrs = operation_attributes(role, event, data)
+        model, provider, _basis = _runtime.models.resolve(data, session_ctx, model)
+        if provider:
+            attrs['gen_ai.provider.name'] = provider
+        if isinstance(model, str) and model:
+            attrs['gen_ai.request.model'] = model
+        conversation = data.get('conversation_id') or data.get('session_id')
+        if isinstance(conversation, str) and conversation:
+            attrs['gen_ai.conversation.id'] = conversation
+        return attrs
+
+
+    def _flush_generation_unlocked(self, gen_key: str, session_ctx: Optional[dict], ide: str) -> bool:
+        """Plan a generation snapshot and retire only trace-accepted journal records."""
+        batch = self._snapshot_generation(gen_key, session_ctx)
+        consumed = {self._batch_record_key(entry) for entry in batch}
+        if not batch:
+            return self._ack_batch_snapshot(gen_key, consumed)
+        from .batching import BatchPlanningServices, allocate_identity, build_generation_plan, accepted_trace_ids
+        for entry in batch:
+            entry['data'] = enrich_buffered_event(entry.get('data') or {}, session_ctx)
+        identity = allocate_identity(batch, self.store.load_export_identity(gen_key), session_ctx,
+            span_id_factory=new_span_id, trace_id_factory=lambda: self.new_uuid().hex)
+        self.store.save_export_identity(gen_key, identity)
+        if session_ctx is not None:
+            session_ctx['identity_committed'] = True
+            owner = _session_key(batch[0].get('data') or {})
+            if owner:
+                self._update_session_context(owner, lambda latest: latest.__setitem__('identity_committed', True))
+        limit = getattr(getattr(self.telemetry.tracer_provider, '_span_limits', None), 'max_span_attributes', 128)
+        services = BatchPlanningServices(self.models, self._prepare_span_record, self._initial_span_attributes,
+            self._apply_operation_status, self._CAPTURE_POLICY,
+            limit if type(limit) is int and limit >= 0 else 128,
+            identity_resolver=getattr(self, 'identity', None))
+        plan = build_generation_plan(batch, session_ctx, gen_key, identity, services, now_ns=self.clock.time_ns, ide=ide)
+        self.store.save_export_identity(gen_key, identity)
+        # Handoff metadata is durable before emission can block on delivery. Records
+        # arriving during export can therefore retain the committed generation owner.
+        if plan.owner:
+            self._update_session_context(plan.owner, lambda latest: self._install_batch_handoff(
+                latest, gen_key, plan.deferred, plan.last_timestamp_ns, identity))
+        accepted = set(identity.get('accepted_span_ids', ()))
+        pending = tuple(record for record in plan.records if record.span_id not in accepted)
+        attempted = set()
+        if pending:
+            receipt = self.telemetry.emit(ExportSnapshot(pending), self.context.budget)
+            attempted.update(receipt.attempted_span_ids)
+            accepted.update(accepted_trace_ids(receipt))
+            contexts = identity.setdefault('span_contexts', {})
+            for span_id, facts in getattr(receipt, 'span_contexts', {}).items():
+                contexts[span_id] = {'trace_id': facts.trace_id, 'span_id': facts.span_id,
+                                     'trace_flags': int(facts.trace_flags), 'tracestate': facts.tracestate}
+        identity['accepted_span_ids'] = sorted(accepted)
+        self.store.save_export_identity(gen_key, identity)
+        # Callback ownership uses actual SDK sampling facts, including on a retry
+        # whose earlier accepted spans are intentionally absent from this snapshot.
+        contexts = SimpleNamespace(span_contexts={key: SimpleNamespace(**value)
+            for key, value in identity.get('span_contexts', {}).items()})
+        for relation in plan.relationships:
+            span_id = f'{relation.view.context.span_id:016x}'
+            if span_id not in attempted | accepted:
+                continue
+            view = self._emitted_span_view(relation.view, contexts)
+            self._remember_agent_span_context(_session_key(relation.data), session_ctx,
+                                              relation.event_name, relation.data, view)
+            if relation.role == 'tool':
+                self._register_cursor_subagent_result(session_ctx, relation.data, view)
+        generation_view = self._emitted_span_view(plan.generation_view, contexts)
+        self._log_with_span(self._LOGGER, logging.INFO, generation_view,
+                            'Generation span: gen_key=%s events=%d', gen_key, len(batch))
+        success = {record.span_id for record in plan.records}.issubset(accepted)
+        if success:
+            if session_ctx is not None:
+                merge_memory_summaries(session_ctx.setdefault('memory', {}), plan.memory, repo_root=plan.repo_root)
+            if not self._ack_batch_snapshot(gen_key, consumed):
+                return False
+            if plan.owner:
+                self._update_session_context(plan.owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
+            self.store.clear_export_identity(gen_key)
+        elif attempted:
+            identity['attempts'] = identity.get('attempts', 0) + 1
+            if identity['attempts'] >= self._CAPTURE_POLICY.max_export_attempts:
+                self.store.quarantine_generation(gen_key, identity, batch, session_ctx, self._CAPTURE_POLICY.fingerprint)
+                retired = self._ack_batch_snapshot(gen_key, consumed, retire=True)
+                if plan.owner:
+                    self._update_session_context(plan.owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
+                if retired:
+                    self.store.clear_export_identity(gen_key)
+                else:
+                    identity['attempts'] = 0
+                    self.store.save_export_identity(gen_key, identity)
+                self._LOGGER.error('Generation export attempts exhausted; policy-filtered records quarantined')
+            else:
+                self.store.save_export_identity(gen_key, identity)
+        self._LOGGER.info('Flushed generation %s (%d events)', gen_key, len(batch))
+        return success
+
+
+    def _flush_generation(self, gen_key: str, session_ctx: Optional[dict], ide: str) -> bool:
+        with self.store.generation_lock(gen_key):
+            return self._flush_generation_unlocked(gen_key, session_ctx, ide)
+
+
+    def _flush_session(self, session_key: str, session_ctx: dict, ide: str, *, session_events=None) -> bool:
+        """Emit one committed root and its observations through an export receipt."""
+        _runtime = self
+        start_ns = session_ctx.get('start_time_ns') or self.clock.time_ns()
+        end_ns = session_ctx.get('end_time_ns') or self.clock.time_ns()
+        batch = sorted(self._load_batch_events(f'{session_key}_session') if session_events is None else session_events,
+                       key=lambda item: item.get('timestamp_ns') or 0)
+        first_event_data = (batch[0].get('data') or {}) if batch else {}
+        child = session_ctx.get('cursor_subagent') if ide == 'cursor' else None
+        role = 'subagent' if child else 'session'
+        trace_id = session_ctx['trace_id']
+        span_id = session_ctx.get('session_span_id') or new_span_id()
+        flags = int(session_ctx.get('trace_flags', '01'), 16)
+        limit = getattr(getattr(self.telemetry.tracer_provider, '_span_limits', None), 'max_span_attributes', 128)
+        session_span = SpanAttributeCollector(trace_id, span_id, trace_flags=flags,
+                                             tracestate=session_ctx.get('tracestate'), attribute_limit=limit)
+        if child:
+            session_span.set_attributes(self._initial_span_attributes(role, '', first_event_data, session_ctx=session_ctx))
+        records = []
+        for entry in batch:
+            data, event = entry.get('data') or {}, entry['event']
+            timestamp = entry.get('timestamp_ns') or end_ns
+            record, _view = self._prepare_span_record(
+                name=f'o11y.client.hook.{event}', trace_id=trace_id,
+                span_id=entry.get('span_id') or new_span_id(), start_time_ns=timestamp, end_time_ns=timestamp,
+                parent_span_id=span_id, trace_flags=flags, tracestate=session_ctx.get('tracestate'),
+                event_name=event, data=data, ide=ide, session_ctx=session_ctx,
+            )
+            records.append(record)
+        session_span.set_attribute("o11y.span.role", role)
+        session_span.set_attribute("o11y.client.session_id", session_key)
+        _set_if_present(session_span, "o11y.client.agent_id", session_ctx.get("root_agent_id"))
+        if child:
+            if session_ctx.get('root_agent_id_source') != 'provider':
+                session_span.set_attribute('o11y.client.agent_id', child['child_session_id'])
+            session_span.set_attribute('o11y.client.parent_session_id', child['parent_session_id'])
+            session_span.set_attribute('o11y.client.parent_agent_id_source', 'native_tool_result')
+        session_span.set_attribute("gen_ai.conversation.id", session_ctx.get("conversation_id") or session_ctx.get("session_id") or session_key)
+        _set_if_present(
+            session_span,
+            "o11y.client.agent_id_source",
+            session_ctx.get("root_agent_id_source"),
+        )
+        _set_client_identity_attributes(session_span, ide, data=first_event_data, session_ctx=session_ctx, identity_resolver=self.identity)
+        session_span.set_attribute("o11y.client.generation_count", session_ctx.get("generation_count", 0))
+        session_span.set_attribute("o11y.client.session.duration_ms", (end_ns - start_ns) // 1_000_000)
+        reason = session_ctx.get('end_reason')
+        basis = ('maintenance_timeout' if reason == 'timeout' else 'matching_callback' if reason == 'session_end'
+                 else 'native_tool_result' if reason == 'native_tool_result' else 'observation')
+        session_span.set_attribute('o11y.timing.basis', basis)
+        session_span.set_attribute('o11y.timing.inferred', reason != 'session_end')
+        if reason in {'timeout', 'native_tool_result'}:
+            session_span.set_attribute('o11y.timing.missing_end', True)
+        _apply_enrichment_attributes(session_span, first_event_data, session_ctx=session_ctx)
+        _apply_memory_summary_attrs(session_span, "o11y.client.memory", session_ctx.get("memory", {}))
+        links = ()
+        if child and session_ctx.get('cursor_subagent_link_only'):
+            links = (SpanLink(child['parent_trace_id'], child['parent_span_id'],
+                              {'o11y.client.link.type': 'delegation'},
+                              int(child.get('parent_trace_flags', '01'), 16), child.get('parent_tracestate')),)
+        records.append(SpanRecord(
+            'invoke_agent' if child else 'o11y.client.session', trace_id, span_id, start_ns, end_ns,
+            parent_span_id=session_ctx.get('upstream_parent_span_id'), attributes=session_span.attributes,
+            links=links, trace_flags=flags, tracestate=session_ctx.get('tracestate'),
+        ))
+        receipt = self.telemetry.emit(ExportSnapshot(tuple(records)), self.context.budget)
+        self._LOGGER.info('Flushed session %s (trace_id=%s)', session_key, trace_id)
+        return receipt.traces_accepted
+
+
+    def _drain_closed_session_observations(self, ide):
+        """Retry immutable callback records and acknowledge their delivery receipts."""
+        with self.store.observation_export_lock():
+            batch = self.store.observation_snapshots(ide)
+            if batch.invalid_paths:
+                self._LOGGER.error('Invalid late callback record retained separately')
+            for observation in batch.observations:
+                item = observation.record
+                context, data = item['context'], item['data']
+                standalone = item.get('kind') == 'standalone'
+                if self._local_spans_enabled():
+                    self._enable_file_exporter(self._local_span_path(item.get('session_id')),
+                                               expected_session_key=item.get('session_id'), standalone_only=standalone)
+                parent = context.get('upstream_parent_span_id') if standalone else context.get('session_span_id')
+                record, _view = self._prepare_span_record(
+                    name='o11y.client.hook.' + item['event'], trace_id=context['trace_id'], span_id=item['span_id'],
+                    start_time_ns=item['timestamp_ns'], end_time_ns=item['timestamp_ns'], parent_span_id=parent,
+                    trace_flags=context.get('trace_flags', '01'), tracestate=context.get('tracestate'),
+                    event_name=item['event'], data=data, ide=item['ide'], session_ctx=None if standalone else context,
+                    after_attributes={'o11y.timing.basis': 'observation', 'o11y.timing.inferred': True} if standalone else None,
+                    standalone_file=self._local_span_path(None) if standalone else None,
+                )
+                receipt = self.telemetry.emit(ExportSnapshot((record,)), self.context.budget)
+                if receipt.traces_accepted:
+                    self.store.ack_observation(observation)
+                else:
+                    if record.span_id in receipt.attempted_span_ids:
+                        if self.store.fail_observation(observation, max_attempts=self._CAPTURE_POLICY.max_export_attempts,
+                                                       policy_id=self._CAPTURE_POLICY.fingerprint):
+                            self._LOGGER.error('Late callback export attempts exhausted; policy-filtered record quarantined')
+                    return
+
+
+    def _execution_owner(self, context):
+        return execution_owner(context)
+
+
+    def _execution_signature(self, context):
+        return execution_signature(context)
+
+
+    def _ack_session_root(self, session_key, filename, expected):
+        snapshot = self.store.load_root_snapshot(session_key, filename, expected)
+        return bool(self.store.ack_root(snapshot))
+
+
+    def _resume_session_context(self, session_key, data, ide, event_name, *, expected_context=None):
+        """Accept new observations while retaining immutable failed root exports."""
+        _runtime = self
+        def resume(latest):
+            if expected_context and _runtime._execution_owner(latest) != _runtime._execution_owner(expected_context):
+                return False
+            if not latest.get('finalizing') and not latest.get('root_end_requested') and latest.get('end_reason') != 'session_end':
+                return True
+            root_identities = (None, latest.get('root_agent_id'), session_key)
+            if event_name not in _SESSION_START_EVENTS | _GENERATION_START_EVENTS or data.get('agent_id') not in root_identities:
+                return True
+            if latest.get('root_export_file'):
+                pending = [*latest.get('pending_session_exports', []), latest['root_export_file']]
+                fresh = _runtime._new_session_context(data, ide)
+                fresh.update(session_id=session_key, pending_session_exports=pending,
+                             execution_epoch=latest.get('execution_epoch', 0) + 1)
+                latest.clear()
+                latest.update(fresh)
+                _runtime._clear_batch_events(f'{session_key}_session')
+            else:
+                latest.pop('finalizing', None)
+                latest.pop('end_time_ns', None)
+                latest.pop('end_reason', None)
+                latest.pop('root_end_requested', None)
+                latest['execution_epoch'] = latest.get('execution_epoch', 0) + 1
+            return True
+        if event_name not in _SESSION_END_EVENTS:
+            context, owned = _runtime._update_session_context(session_key, resume)
+            return expected_context if expected_context and not owned else context
+        return expected_context or _runtime._load_session_context(session_key)
+
+
+    def _observe_session_start(self, session_key, data, ide, *, expected_context=None):
+        _runtime = self
+        if expected_context is None:
+            _runtime._create_session_context(session_key, data, ide)
+        def observe(latest):
+            epoch = latest.get('execution_epoch', 0)
+            if latest.get('observed_start_epoch') == epoch:
+                return False
+            latest['observed_start_epoch'] = epoch
+            timestamp = data.get('_hook_event_time_ns') or data.get('_hook_observed_time_ns')
+            if timestamp:
+                latest['start_time_ns'] = min(latest.get('start_time_ns') or timestamp, timestamp)
+            _runtime.models.prune(latest, data.get('_hook_observed_time_ns') or _runtime.clock.time_ns(), _runtime._state_ttl_seconds())
+            data.update(_runtime.models.freeze(data, latest))
+            _runtime._append_batch_event(f'{session_key}_session', 'SessionStart', data)
+            latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+            return True
+        return _runtime._update_callback_context(session_key, 'SessionStart', data, ide, expected_context, observe)
+
+
+    def _root_export_snapshot(self, session_key, session_ctx, expected):
+        snapshot = self.store.snapshot_root(session_key, session_ctx, expected)
+        if snapshot is None:
+            return None
+        return snapshot.filename, {'context': snapshot.context, 'events': list(snapshot.events)}
+
+
+    def _drain_prior_session_exports(self, session_key, session_ctx, ide):
+        for filename in list(session_ctx.get('pending_session_exports', [])):
+            snapshot = self.store.load_root_snapshot(session_key, filename)
+            if not self._flush_session(session_key, snapshot.context, ide,
+                                       session_events=list(snapshot.events)):
+                return False
+            if not self.store.ack_root(snapshot):
+                return False
+            session_ctx['pending_session_exports'].remove(filename)
+        return True
+
+
+    def _finalize_session(self,
+        session_key: str,
+        session_ctx: Optional[dict],
+        ide: str,
+        *,
+        end_data: Optional[dict] = None,
+    ) -> bool:
+        """Flush every session-owned batch, emit one root, then clean all state."""
+        _runtime = self
+        with self.store.finalization_lock(session_key):
+            latest = _runtime._load_session_context(session_key)
+            if session_ctx and latest and _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx):
+                return False
+            if (ide == 'copilot' and end_data is not None and latest
+                    and any(item.get('state') == 'open' for item in latest.get('agent_invocations', []))):
+                _runtime._update_session_context(session_key, lambda current: current.update({
+                    'root_end_requested': True,
+                    'end_time_ns': current.get('end_time_ns') or end_data.get('_hook_event_time_ns') or _runtime.clock.time_ns(),
+                    'end_reason': 'session_end',
+                }))
+                return False
+            def begin_finalizing(current):
+                if session_ctx and _runtime._execution_owner(current) != _runtime._execution_owner(session_ctx):
+                    return False
+                current.update({'finalizing': True,
+                                'end_time_ns': current.get('end_time_ns') or (end_data or {}).get('_hook_event_time_ns') or _runtime.clock.time_ns(),
+                                'end_reason': current.get('end_reason') or ('session_end' if end_data else 'timeout')})
+                return True
+
+            current_ctx, accepted = _runtime._update_session_context(session_key, begin_finalizing)
+            if not current_ctx:
+                return True
+            if accepted is False:
+                return False
+            session_ctx = current_ctx
+            expected_execution = _runtime._execution_signature(session_ctx)
+            pending = _runtime._pending_batch_keys_for_session(session_key, session_ctx)
+            session_ctx, _result = _runtime._update_session_context(session_key, lambda latest: latest.__setitem__(
+                'generation_count', max(latest.get('generation_count', 0), len(pending))))
+            for gen_key in pending:
+                if not _runtime._flush_generation(gen_key, session_ctx, ide):
+                    return False
+                _runtime._complete_generation_state(session_key, gen_key, memory=session_ctx.get('memory'))
+            # A batch handoff can install scopes and drain late terminals. Close
+            # unresolved scopes only after those observations have been applied.
+            session_ctx = _runtime._load_session_context(session_key) or session_ctx
+            if _runtime._execution_signature(session_ctx) != expected_execution:
+                return False
+            if not _runtime._finalize_cursor_subagents(session_key, session_ctx):
+                return False
+            if any(session_ctx.get(key) for key in ('stream_scopes', 'stream_outbox', 'stream_generations')):
+                # Maintenance closes missing scope callbacks, without fabricating a
+                # callback log or changing the original observed timestamps.
+                if not _runtime._emit_streaming_event(session_key, 'SessionEnd', {
+                    'session_id': session_key, '_hook_observed_time_ns': session_ctx['end_time_ns'],
+                    '_scope_closure_only': True, '_hook_timeout': session_ctx['end_reason'] == 'timeout',
+                }, ide, None, expected_execution=expected_execution):
+                    return False
+            if not _runtime._drain_prior_session_exports(session_key, session_ctx, ide):
+                return False
+            frozen = _runtime._root_export_snapshot(session_key, session_ctx, expected_execution)
+            if frozen is None:
+                return False
+            filename, snapshot = frozen
+            if not _runtime._flush_session(session_key, snapshot['context'], ide,
+                                  session_events=snapshot['events']):
+                return False
+            return _runtime._ack_session_root(session_key, filename, expected_execution)
+
+
+    def main(self) -> int:
+        _runtime = self
+
+        started = _runtime.clock.monotonic()
+        if _safe_bool(_runtime.getenv("IDE_OTEL_LOG_EVENTS", "")):
+            # Very early log to stderr to show the hook is alive
+            sys.stderr.write(f"Hook starting (pid={os.getpid()})\n")
+        try:
+            _runtime._apply_config_env(_runtime._load_config())
+        except ValueError as exc:
+            # A bad capture policy must neither export unfiltered data nor prevent
+            # the harness from continuing its work.
+            _runtime._LOGGER.error("Hook telemetry disabled: %s", exc)
+            raw_input = _runtime._load_input()
+            data = _normalize_input_data({key: value for key, value in raw_input.items() if not key.startswith('_')}
+                                         if isinstance(raw_input, dict) else {})
+            ide = _runtime._detect_ide(data)
+            event = _runtime._event_adapter_for(ide).canonical_event_name(_get_event_name(data, override=_runtime.context.invocation.event))
+            _runtime._emit_stdout_response(event, ide, data)
+            return 0
+        _runtime._configure_logging()
+
+        input_data = _runtime._load_input()
+        if not isinstance(input_data, dict):
+            input_data = {}
+        observed_time_ns = _runtime.clock.time_ns()
+        original_data = data = _normalize_input_data(input_data)
+        raw_event = _get_event_name(data, override=_runtime.context.invocation.event)
+        ide = _runtime._detect_ide(data)
+        from otel_hooks.managed import should_skip
+        if should_skip(ide, _runtime.context.invocation.registration_scope, raw_event):
+            event = _runtime._event_adapter_for(ide).canonical_event_name(raw_event)
+            _runtime._emit_stdout_response(event, ide, data)
+            return 0
+        captured_payload = _runtime._CAPTURE_POLICY.filter(input_data)
+        # Never trust incoming private keys as runtime-generated state.
+        parser_input = {k: v for k, v in captured_payload.items() if not k.startswith("_")}
+        # Filtering preserves leaf types. Compare before aliases are added, which
+        # could otherwise hide changed values through Python's True == 1 equality.
+        input_unchanged = parser_input == input_data
+        data = _normalize_input_data(parser_input)
+        if ide == 'copilot':
+            with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'session_ownership.lock')):
+                data = NativeSessionOwners(os.path.join(os.path.dirname(_runtime.context.paths.session_dir), 'owners')).resolve(
+                    ide, _runtime._event_adapter_for(ide).canonical_event_name(raw_event), data,
+                )
+        short_hook = ide == "codex" and raw_event in {"SessionEnd", "Interrupt"}
+        # Leave one second of Codex's three-second budget for startup and local I/O.
+        _runtime._EXPORT_DEADLINE = started + 2.0 if short_hook else None
+        if not short_hook:
+            _runtime._cleanup_state()
+        initial_session_key = None if data.get('_hook_unresolved_session_owner') else _session_key(data)
+        arguments = dict(input_data=input_data, original_data=original_data, data=data, ide=ide, raw_event=raw_event,
+                         captured_payload=captured_payload, input_unchanged=input_unchanged,
+                         observed_time_ns=observed_time_ns, initial_session_key=initial_session_key)
+        return _runtime._process_callback(**arguments)
+
+
+    def _process_callback(self, *, input_data, original_data, data, ide, raw_event, captured_payload, input_unchanged, observed_time_ns, initial_session_key) -> int:
+        _runtime = self
+        initial_session_ctx = _runtime._load_session_context(initial_session_key)
+        prepared = CallbackPreparer(
+            policy=self._CAPTURE_POLICY, adapter_factory=self._event_adapter_for,
+            identity_resolver=self.identity, id_source=self.new_uuid,
+            failure_detector=self._operation_failed, logs_enabled=self._CAPTURE_POLICY.logs_enabled,
+        ).prepare(provider=ide, raw_event=raw_event, input_data=input_data, original_data=original_data,
+                  selected_data=data, captured_payload=captured_payload, input_unchanged=input_unchanged,
+                  observed_time_ns=observed_time_ns, session_context=initial_session_ctx)
+        event_name, data = prepared.event_name, prepared.data
+        sk = None if data.get('_hook_unresolved_session_owner') else _session_key(data)
+        session_ctx = initial_session_ctx if sk == initial_session_key else _runtime._load_session_context(sk)
+        closed_observation = False
+        if sk:
+            session_ctx, closed_observation = _runtime._prepare_session_observation(sk, ide, event_name, data, session_ctx)
+        end_owner = dict(session_ctx) if session_ctx and event_name in _SESSION_END_EVENTS else None
+        async_decision = None
+        batch_end_decision = None
+        generation_terminal = event_name in _GENERATION_END_EVENTS and not data.get('_hook_generation_pending')
+        if sk and session_ctx is not None and not closed_observation:
+            session_ctx = _runtime._resume_session_context(sk, data, ide, event_name, expected_context=session_ctx)
+        if sk and session_ctx is None and event_name not in _SESSION_START_EVENTS:
+            session_ctx = _runtime._create_session_context(sk, data, ide)
+        if sk and ide == 'cursor' and not closed_observation:
+            session_ctx = _runtime._apply_cursor_subagent_binding(sk, session_ctx)
+        observation_owner = dict(session_ctx) if session_ctx else None
+        if sk and event_name in _SESSION_START_EVENTS and not closed_observation:
+            session_ctx, start_observation = _runtime._observe_session_start(sk, data, ide, expected_context=observation_owner)
+            closed_observation = bool(getattr(start_observation, 'data', {}).get('_hook_closed_observation'))
+        agent_engine = _resolved_agent_engine(data, session_ctx, ide=ide, identity_resolver=self.identity)
+        model = _first_present(data, ("request_model", "model", "model_name"))
+        if sk and not closed_observation:
+            def update_observations(latest: dict) -> None:
+                if observation_owner and _runtime._execution_owner(latest) != _runtime._execution_owner(observation_owner):
+                    return
+                latest['observation_revision'] = latest.get('observation_revision', 0) + 1
+                if ide == 'cursor':
+                    latest['last_event_time_ns'] = max(latest.get('last_event_time_ns', 0), data['_hook_event_time_ns'])
+                _runtime.models.prune(latest, observed_time_ns, _runtime._state_ttl_seconds())
+                if agent_engine and agent_engine != ide:
+                    latest["agent_engine"] = agent_engine
+                    latest["agent_engine_confirmed"] = True
+                if isinstance(model, str) and model:
+                    _runtime.models.remember(latest, data)
+                # Resolve before releasing this observation's ownership lock: a
+                # later callback must not supply identity to an earlier operation.
+                if event_name not in _GENERATION_START_EVENTS:
+                    data.update(_runtime.models.freeze(data, latest))
+
+            updated, _ = _runtime._update_session_context(sk, update_observations)
+            if updated and (not observation_owner or _runtime._execution_owner(updated) == _runtime._execution_owner(observation_owner)):
+                session_ctx = updated
+        elif event_name not in _GENERATION_START_EVENTS:
+            data = _runtime.models.freeze(data, session_ctx)
+        if not closed_observation:
+            session_ctx = _runtime._maybe_bind_session_to_upstream_context(sk, session_ctx, data)
+            session_ctx = _runtime._maybe_enrich_session_context(sk, session_ctx, data)
+
+        if _safe_bool(_runtime.getenv("IDE_OTEL_LOG_EVENTS", "")):
+            _runtime._LOGGER.info(
+                "Hook: %s (raw=%s) | ide=%s | python=%s",
+                event_name, raw_event, ide, sys.executable,
+            )
+
+        if sk is None:
+            try:
+                _runtime._queue_standalone_observation(ide, event_name, data)
+            except OSError as exc:
+                _runtime._LOGGER.warning('Callback persistence failed (%s)', type(exc).__name__)
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+
+        # Fast path for buffered batch events (no span emission yet):
+        # avoid loading OpenTelemetry SDK for events that only append to batch files.
+        if _runtime._batch_enabled() and not closed_observation and sk:
+            if event_name in _SESSION_START_EVENTS:
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+
+            child_terminal = generation_terminal and _runtime._active_agent_generation(session_ctx or {}, event_name, data)
+            if sk and (child_terminal or not generation_terminal and event_name not in _SESSION_END_EVENTS):
+                buffered = _runtime._buffer_session_event(sk, event_name, data, ide, expected_context=observation_owner)
+                closed_observation = bool(buffered.data.get('_hook_closed_observation'))
+                if not closed_observation and not buffered.data.get('_batch_async_scope'):
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+                async_decision = None if closed_observation else buffered
+                data = buffered.data
+            elif sk and generation_terminal:
+                batch_end_decision = _runtime._buffer_generation_end(sk, event_name, data, ide, expected_context=observation_owner)
+                closed_observation = bool(batch_end_decision.data.get('_hook_closed_observation'))
+            elif sk and event_name in _SESSION_END_EVENTS:
+                closed_observation = not _runtime._journal_session_end(sk, event_name, data, session_ctx=end_owner, ide=ide)
+
+        try:
+            initialized = _runtime._init_tracing(
+                ide,
+                client_name=_resolve_client_name(ide, data=data, agent_engine=agent_engine, session_ctx=session_ctx, identity_resolver=self.identity),
+                resource_attributes=_runtime._collect_repository_attributes(data, session_ctx=session_ctx),
+            )
+        except Exception as exc:
+            # Invalid exporters must not consume the harness protocol response.
+            _runtime._LOGGER.warning('Telemetry initialization failed (%s)', type(exc).__name__)
+            initialized = False
+        if not initialized:
+            _runtime._emit_stdout_response(event_name, ide, data)
+            return 0
+
+        # Codex only allows up to three seconds for these callbacks. Spend that
+        # budget on the current session, leaving stale maintenance to other hooks.
+        if not (ide == "codex" and event_name in {"SessionEnd", "Interrupt"}):
+            _runtime._flush_stale_sessions()
+
+        if _runtime._local_spans_enabled():
+            _runtime._enable_file_exporter(
+                _runtime._local_span_path(sk),
+                expected_session_key=sk,
+                standalone_only=sk is None,
+            )
+
+        try:
+            _runtime._drain_closed_session_observations(ide)
+            if sk is None:
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+            if closed_observation:
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+            # ── Batch mode: session-level trace hierarchy ──
+            if _runtime._batch_enabled():
+
+                if async_decision:
+                    if async_decision.duplicate:
+                        data['_replay_only'] = True
+                    _runtime._emit_streaming_event(sk, event_name, data, ide, async_decision.generation_key)
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+
+                # SessionStart: create session context
+                if event_name in _SESSION_START_EVENTS:
+                    if sk:
+                        session_ctx = _runtime._create_session_context(sk, data, ide)
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+
+                # Stop: flush generation
+                if generation_terminal:
+                    decision = batch_end_decision
+                    gen_key = decision.generation_key if decision else None
+                    session_ctx = _runtime._load_session_context(sk)
+                    if gen_key and _runtime._flush_generation(gen_key, session_ctx, ide):
+                        memory = session_ctx.get("memory") if session_ctx else None
+                        _runtime._complete_generation_state(sk, gen_key, memory=memory)
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+
+                # SessionEnd: emit session root span, clean up
+                if event_name in _SESSION_END_EVENTS:
+                    if sk:
+                        _runtime._finalize_session(sk, end_owner, ide, end_data=data)
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+
+            # ── Streaming mode: emit spans immediately ──
+            # Create session context on SessionStart even in streaming mode
+            if event_name in _SESSION_START_EVENTS and sk:
+                # The observed callback is durably journaled even when a prompt
+                # created the context first; the root export emits it once.
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+
+            if event_name in _SESSION_END_EVENTS and sk and not session_ctx:
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+
+            streaming_decision = None
+            if sk and event_name not in _SESSION_START_EVENTS and event_name not in _SESSION_END_EVENTS:
+                streaming_decision = _runtime._prepare_streaming_session_event(sk, event_name, data, ide,
+                                                                      expected_context=observation_owner)
+                if streaming_decision.data.get('_hook_closed_observation'):
+                    _runtime._drain_closed_session_observations(ide)
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+                if streaming_decision.duplicate:
+                    if not (session_ctx or {}).get('stream_outbox'):
+                        _runtime._emit_stdout_response(event_name, ide, streaming_decision.data)
+                        return 0
+                    streaming_decision.data['_replay_only'] = True
+                data = streaming_decision.data
+                if data.get('_hook_deferred_callback'):
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+                session_ctx = _runtime._load_session_context(sk) or session_ctx
+                if streaming_decision.correlated:
+                    data = dict(data)
+                    data["_mcp_correlated_evidence"] = True
+
+            if sk and event_name in _SESSION_END_EVENTS:
+                if not _runtime._journal_session_end(sk, event_name, data, session_ctx=end_owner, ide=ide):
+                    _runtime._drain_closed_session_observations(ide)
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+                _runtime._finalize_session(sk, end_owner, ide, end_data=data)
+                _runtime._emit_stdout_response(event_name, ide, data)
+                return 0
+
+            if sk:
+                if not _runtime._emit_streaming_event(sk, event_name, data, ide,
+                                             streaming_decision.generation_key if streaming_decision else None):
+                    _runtime._emit_stdout_response(event_name, ide, data)
+                    return 0
+            if (
+                generation_terminal
+                and sk
+                and streaming_decision
+                and streaming_decision.generation_key
+                and not data.get('_hook_agent_branch')
+            ):
+                _runtime._complete_generation_state(sk, streaming_decision.generation_key)
+
+
+        except Exception as exc:
+            if _runtime.trace is not None and _runtime.Status is not None:
+                cur = _runtime.trace.get_current_span()
+                if cur is not None:
+                    cur.record_exception(exc)
+                    cur.set_status(_runtime.Status(_runtime.StatusCode.ERROR, str(exc)))
+            _runtime._LOGGER.exception("Hook failure: %s", exc)
+
+        _runtime._emit_stdout_response(event_name, ide, data)
+        return 0
+
