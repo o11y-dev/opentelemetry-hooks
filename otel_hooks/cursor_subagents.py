@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
+from .persistence import atomic_replace
 
 
 _REQUIRED = {
@@ -136,17 +136,8 @@ class CursorSubagentBindings:
         encoded = (json.dumps(record, ensure_ascii=True, separators=(',', ':')) + '\n').encode('utf-8')
         if len(encoded) > _MAX_RECORD_BYTES:
             raise ValueError('binding record exceeds byte budget')
-        self.directory.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix='.binding-', suffix='.tmp', dir=self.directory)
-        try:
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(encoded)
-            os.replace(temporary, self._path(record['child_session_id']))
-        finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+        atomic_replace(self._path(record['child_session_id']), lambda stream: stream.write(encoded),
+                       binary=True, unique_prefix='.binding-')
 
     def register(self, record, now_ns):
         """Register under the caller's binding lock; preserve the first owner."""

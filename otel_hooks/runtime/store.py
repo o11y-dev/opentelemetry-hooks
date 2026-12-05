@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterator, NamedTuple, Protocol
 from ..parsers.base import ProviderEventAdapter
 from ..parsers.common import _session_key
 from ..timing import new_span_id
+from ..persistence import atomic_replace
 
 
 @dataclass(slots=True)
@@ -277,13 +278,10 @@ class FileSessionStore:
         return self.acquire_lock(self.finalization_lock_path(key), domain='finalization')
 
     def atomic_write_json(self, path: str | Path, payload: dict) -> None:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(f'{path}.{os.getpid()}.tmp')
-        with temporary.open('w', encoding='utf-8') as stream:
+        def write(stream):
             json.dump(payload, stream, indent=2)
             stream.write('\n')
-        os.replace(temporary, path)
+        atomic_replace(path, write, cleanup=False)
 
     def load_session(self, session_key: str | None) -> dict | None:
         if not session_key:

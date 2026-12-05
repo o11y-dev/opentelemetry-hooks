@@ -1,8 +1,9 @@
 """Policy-local ownership learned from explicit native subagent relationships."""
 import hashlib
 import json
-import os
 from pathlib import Path
+import os
+from .persistence import atomic_replace
 
 
 class NativeSessionOwners:
@@ -60,10 +61,9 @@ class NativeSessionOwners:
             if self._read(provider, value) == owner:
                 continue
             path = self._path(provider, value)
-            path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(f'.{os.getpid()}.tmp')
-            temporary.write_text(json.dumps({'identity': value, 'owner': owner}))
-            os.replace(temporary, path)
+            encoded = json.dumps({'identity': value, 'owner': owner})
+            atomic_replace(path, lambda stream: stream.write(encoded), temporary=temporary, cleanup=False)
         if owner == session:
             return data
         return {**data, 'session_id': owner, '_hook_native_session_id': session}
