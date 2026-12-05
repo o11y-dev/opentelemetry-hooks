@@ -69,7 +69,7 @@ def _validate(doc: dict, agent: str) -> None:
 
 
 def _write(path: str, doc: dict) -> None:
-    write_registration_json(path, doc, ensure_ascii=False)
+    write_registration_json(path, doc, ensure_ascii=False, new_mode=0o644)
 
 
 def _remove(doc: dict, agent: str, scope: str) -> None:

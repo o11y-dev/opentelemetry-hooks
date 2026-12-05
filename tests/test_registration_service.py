@@ -1,6 +1,7 @@
 """Registration lifecycle covers every supported provider and configuration scope."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -168,3 +169,43 @@ def test_setup_preserves_symlinked_configuration(registration_root):
     assert link.is_symlink()
     assert json.loads(target.read_text())["unrelated"] is True
     assert "sessionStart" in json.loads(target.read_text())["hooks"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask contract")
+def test_new_setup_configuration_honors_restrictive_umask(registration_root):
+    original = os.umask(0o077)
+    try:
+        hook_cli.setup_cursor(global_=False, cwd=str(registration_root))
+    finally:
+        os.umask(original)
+    path = registration_root / ".cursor" / "hooks.json"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_selected_uninstall_ignores_unrelated_invalid_configuration(registration_root):
+    invalid = registration_root / ".devin" / "hooks.json"
+    invalid.parent.mkdir()
+    invalid.write_text("{invalid")
+    hook_cli.setup_cursor(global_=False, cwd=str(registration_root))
+    result = CliRunner().invoke(hook_cli.cli, [
+        "uninstall", "--agent", "cursor", "--no-global", "--cwd", str(registration_root),
+    ])
+    assert result.exit_code == 0, result.output
+    path = registration_root / ".cursor" / "hooks.json"
+    assert hook_cli._registered_hook_events("cursor", str(path)) == []
+    assert invalid.read_text() == "{invalid"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask contract")
+def test_new_managed_configuration_retains_explicit_mode(registration_root, monkeypatch):
+    from otel_hooks import managed
+    path = registration_root / "managed-hooks.json"
+    executable = registration_root / "otel-hook"
+    executable.touch()
+    monkeypatch.setattr(managed, "registration_path", lambda _agent, _scope: str(path))
+    original = os.umask(0o077)
+    try:
+        managed.register("cursor", "machine", str(executable))
+    finally:
+        os.umask(original)
+    assert path.stat().st_mode & 0o777 == 0o644

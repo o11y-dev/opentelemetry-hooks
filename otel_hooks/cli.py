@@ -669,9 +669,8 @@ def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
 def uninstall_cmd(agents: tuple, global_: bool, cwd: str) -> None:
     """Remove only owned package handlers from each selected agent."""
     context = _registration_context(global_, cwd)
-    paths = _agent_config_paths(global_, cwd)
     for agent in agents:
-        change = registration_backend(agent, context, path=paths[agent]).remove()
+        change = registration_backend(agent, context).remove()
         if change.plugin_status:
             click.echo(f"  {'✓' if change.removed else '·'} [{agent}] {change.plugin_status} ({change.path})")
         else:
