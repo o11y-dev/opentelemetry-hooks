@@ -20,7 +20,6 @@ def runtime_app(monkeypatch, tmp_path):
     """
     environment = {**os.environ, 'IDE_OTEL_HOOK_HOME': str(tmp_path / 'hook-home')}
     current = RuntimeApplication(source_file=runtime_support.SOURCE_FILE, environment=environment)
-    current.__file__ = runtime_support.SOURCE_FILE
     monkeypatch.setattr(runtime_support, 'app', current)
     for name, module in tuple(sys.modules.items()):
         if not name.startswith('tests.') or module is None:

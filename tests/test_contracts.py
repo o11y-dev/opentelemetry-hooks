@@ -552,7 +552,7 @@ hook_cli.cli()
             [sys.executable, "-c", runner, "--codex"],
             input=json.dumps({"session_id": "fixture", "hook_event_name": name, **fields}),
             env=env, text=True, capture_output=True, timeout=3,
-            cwd=Path(otel_hook.__file__).parent,
+            cwd=Path(otel_hook.source_file).parent,
         )
         assert result.returncode == 0, result.stderr
         assert time.monotonic() - started < 3
@@ -565,7 +565,7 @@ hook_cli.cli()
             [sys.executable, "-c", runner, "--codex"],
             input=json.dumps({"session_id": "fixture", "hook_event_name": terminal}),
             env={**env, "FIXTURE_EXPORT_MODE": "healthy"}, text=True,
-            capture_output=True, timeout=3, cwd=Path(otel_hook.__file__).parent,
+            capture_output=True, timeout=3, cwd=Path(otel_hook.source_file).parent,
         )
         assert retry.returncode == 0, retry.stderr
         assert not list((tmp_path / ".state" / "capture").glob("*/batches/fixture_gen*.jsonl"))

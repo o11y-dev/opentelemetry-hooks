@@ -311,7 +311,7 @@ def test_batched_lifecycle_replay_with_real_sdk(tmp_path, mode, logs_enabled, se
     for event in events:
         result = subprocess.run(
             [sys.executable, "-c", _SDK_REPLAY_RUNNER, "--claude"], input=json.dumps(event), env=env,
-            capture_output=True, text=True, timeout=15, cwd=Path(hook.__file__).parent,
+            capture_output=True, text=True, timeout=15, cwd=Path(hook.source_file).parent,
         )
         assert result.returncode == 0, result.stderr
         assert "SECRET" not in result.stdout
@@ -528,7 +528,7 @@ def test_managed_span_allowlist_overrides_local_and_isolates_pending_state(isola
 def test_reflect_config_replays_supported_harnesses(tmp_path, provider, config_kind):
     """Replay provider shapes through separate processes and real SDK signals."""
     example = next(path for path in (
-        Path(hook.__file__).parent / "examples/otel_config.reflect.example.json",
+        Path(hook.source_file).parent / "examples/otel_config.reflect.example.json",
         Path(sys.prefix) / "share/opentelemetry-hooks/examples/otel_config.reflect.example.json",
     ) if path.exists())
     if config_kind != "shared":
@@ -614,7 +614,7 @@ def test_reflect_config_replays_supported_harnesses(tmp_path, provider, config_k
             cli_args += ["--event", payload.pop("hook_event_name")]
         result = subprocess.run([sys.executable, "-c", _SDK_REPLAY_RUNNER, *cli_args],
                                 input=json.dumps(payload), env=env, capture_output=True, text=True,
-                                timeout=15, cwd=Path(hook.__file__).parent)
+                                timeout=15, cwd=Path(hook.source_file).parent)
         assert result.returncode == 0, result.stderr
         assert "LOG_ONLY" not in result.stdout
     spans = [json.loads(line) for path in (tmp_path / ".state/local_spans").glob("*.jsonl")

@@ -2526,13 +2526,13 @@ class TestResolveHookHome:
         """IDE_OTEL_HOOK_HOME overrides every other heuristic."""
         explicit = str(tmp_path / "my-hook-home")
         monkeypatch.setenv("IDE_OTEL_HOOK_HOME", explicit)
-        result = bootstrap.resolve_hook_home(otel_hook.__file__)
+        result = bootstrap.resolve_hook_home(otel_hook.source_file)
         assert result == os.path.abspath(explicit)
 
     def test_explicit_env_var_resolves_to_abspath(self, monkeypatch):
         """Relative IDE_OTEL_HOOK_HOME values are converted to absolute paths."""
         monkeypatch.setenv("IDE_OTEL_HOOK_HOME", "relative/path")
-        result = bootstrap.resolve_hook_home(otel_hook.__file__)
+        result = bootstrap.resolve_hook_home(otel_hook.source_file)
         assert os.path.isabs(result)
 
     def test_site_packages_returns_xdg_data_home(self, monkeypatch, tmp_path):
