@@ -6,11 +6,21 @@ The runtime supplies the effective capture policy for every span.
 from datetime import datetime, timezone
 import json
 import math
-import os
-import time
 from typing import Optional, Tuple
 
 from .telemetry import AttributeBudget, usage_attributes
+from .model_identity import (
+    _infer_genai_provider as _infer_genai_provider,
+    _MODEL_IDENTITY as _MODEL_IDENTITY,
+    _model_branch as _model_branch,
+    _model_observation_key as _model_observation_key,
+    prune_model_observations as prune_model_observations,
+    remember_model_observation as remember_model_observation,
+    freeze_model_identity as freeze_model_identity,
+    effective_model_provider as effective_model_provider,
+)
+
+
 from .attributes import _EVENT_ATTR_MAP
 from .capture import CapturePolicy
 from .semconv import TOOL_EVENTS, json_attribute, object_attribute, operation_attributes, text, tool_definitions, tool_name
@@ -18,7 +28,7 @@ from .identity import _detect_client_version, _get_os_info, _set_client_identity
 from .parsers.base import ProviderEventAdapter
 from .parsers.common import (
     _first_present, _generation_key_from_data, _hash_text, _lower_or_none,
-    _mask_text, _safe_bool, _session_key, _stringify, _text_max_chars,
+    _mask_text, _session_key, _stringify,
 )
 from .parsers.models import ConversationRecord
 from .workspace import _workspace_observability_attributes
@@ -80,8 +90,9 @@ def _coerce_attribute_value(value):
     return value
 
 
-def _collect_user_identity_attributes(data: Optional[dict]) -> dict:
-    if not _safe_bool(os.getenv("IDE_OTEL_CAPTURE_USER_IDENTITY", "")):
+def _collect_user_identity_attributes(data: Optional[dict], *, capture_policy: CapturePolicy | None = None) -> dict:
+    capture_policy = capture_policy or CapturePolicy()
+    if not capture_policy.user_identity:
         return {}
     attrs = {}
     user_id = None
@@ -108,7 +119,7 @@ def _collect_user_identity_attributes(data: Optional[dict]) -> dict:
         attrs["user.id"] = str(user_id)
     user_email = _coerce_attribute_value(user_email)
     if isinstance(user_email, str):
-        if _safe_bool(os.getenv("IDE_OTEL_MASK_PROMPTS", "")):
+        if capture_policy.mask:
             user_email = _mask_text(user_email)
         attrs["user.email"] = user_email
     return attrs
@@ -158,10 +169,10 @@ def _native_telemetry_attributes(data: dict) -> dict:
     return attrs
 
 
-def _collect_event_enrichment_attributes(data: Optional[dict] = None, session_ctx: Optional[dict] = None) -> dict:
+def _collect_event_enrichment_attributes(data: Optional[dict] = None, session_ctx: Optional[dict] = None, *, capture_policy=None) -> dict:
     data = data or {}
     attrs = _workspace_observability_attributes(data, session_ctx=session_ctx)
-    attrs.update(_collect_user_identity_attributes(data))
+    attrs.update(_collect_user_identity_attributes(data, capture_policy=capture_policy))
     attrs.update(_collect_governance_attributes(data))
     attrs.update(_native_telemetry_attributes(data))
     attrs["o11y.client.telemetry_source"] = _TELEMETRY_SOURCE
@@ -177,8 +188,8 @@ def _collect_event_enrichment_attributes(data: Optional[dict] = None, session_ct
     return attrs
 
 
-def _apply_enrichment_attributes(span, data: Optional[dict] = None, session_ctx: Optional[dict] = None) -> None:
-    for key, value in _collect_event_enrichment_attributes(data, session_ctx=session_ctx).items():
+def _apply_enrichment_attributes(span, data: Optional[dict] = None, session_ctx: Optional[dict] = None, *, capture_policy=None) -> None:
+    for key, value in _collect_event_enrichment_attributes(data, session_ctx=session_ctx, capture_policy=capture_policy).items():
         _set_if_present(span, key, value)
 
 
@@ -191,117 +202,13 @@ def _normalize_genai_output_type(value) -> Optional[str]:
     return None
 
 
-def _infer_genai_provider(data: dict) -> Optional[str]:
-    explicit = _lower_or_none(_first_present(data, ("provider_name", "provider", "model_provider", "vendor")))
-    if explicit is not None:
-        if explicit == "xai":
-            return "x_ai"
-        return explicit
-
-    model = _lower_or_none(_first_present(data, ("response_model", "request_model", "model", "model_name")))
-    if not model:
-        return None
-    if model.startswith("claude"):
-        return "anthropic"
-    if model.startswith(("gpt", "o1", "o3", "o4", "chatgpt", "text-embedding", "dall-e", "whisper")):
-        return "openai"
-    if model.startswith("gemini"):
-        return "gcp.gemini"
-    if model.startswith("mistral"):
-        return "mistral_ai"
-    if model.startswith("deepseek"):
-        return "deepseek"
-    if model.startswith("command") or model.startswith(("embed-", "rerank-")):
-        return "cohere"
-    if model.startswith("grok"):
-        return "x_ai"
-    if model.startswith("groq"):
-        return "groq"
-    return None
-
-
-_MODEL_IDENTITY = '_hook_model_identity'
-
-
-def _model_branch(data, session_ctx):
-    agent = data.get('agent_id') or data.get('subagent_id') or ''
-    return '' if agent == (session_ctx or {}).get('root_agent_id') else agent
-
-
-def _model_observation_key(data, session_ctx):
-    return json.dumps([data.get('session_id') or session_ctx.get('session_id'),
-                       data.get('conversation_id') or session_ctx.get('conversation_id'),
-                       data.get('_hook_provider_adapter') or session_ctx.get('ide'), _model_branch(data, session_ctx)],
-                      sort_keys=True, separators=(',', ':'))
-
-
-def prune_model_observations(session_ctx, now_ns, ttl_seconds):
-    cutoff = now_ns - max(1, ttl_seconds) * 1_000_000_000
-    observations = session_ctx.get('model_observations')
-    if isinstance(observations, dict):
-        session_ctx['model_observations'] = {key: value for key, value in observations.items()
-                                           if value.get('observed_at_ns', now_ns) >= cutoff}
-
-
-def remember_model_observation(session_ctx, data, *, capture_policy=None):
-    """Remember redacted native identity only within the observed agent branch."""
-    if not text(_first_present(data, ('request_model', 'model', 'model_name'))):
-        return
-    model, provider, _ = effective_model_provider(data, capture_policy=capture_policy)
-    session_ctx['last_known_model'] = model
-    observations = session_ctx.setdefault('model_observations', {})
-    key = _model_observation_key(data, session_ctx)
-    observations.pop(key, None)
-    observations[key] = {'model': model, 'provider': provider,
-                         'observed_at_ns': data.get('_hook_observed_time_ns') or time.time_ns()}
-    while len(observations) > 128:
-        del observations[next(iter(observations))]
-
-
-def freeze_model_identity(data, session_ctx=None, batch_model=None, *, capture_policy=None):
-    """Snapshot scalar identity, including unknown, before retryable persistence."""
-    model, provider, basis = effective_model_provider(data, session_ctx, batch_model, capture_policy=capture_policy)
-    return {**data, _MODEL_IDENTITY: {'model': model, 'provider': provider, 'basis': basis}}
-
-
-def effective_model_provider(data: dict, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy=None):
-    """Resolve one model/provider pair for sampling, enrichment and accounting."""
-    frozen = data.get(_MODEL_IDENTITY)
-    if data.get('_hook_model_exported') and isinstance(frozen, dict):
-        return frozen.get('model'), frozen.get('provider'), frozen.get('basis')
-    session_ctx = session_ctx or {}
-    observations = session_ctx.get('model_observations')
-    same_provider = data.get('_hook_provider_adapter', session_ctx.get('ide')) == session_ctx.get('ide')
-    remembered = (observations.get(_model_observation_key(data, session_ctx), {})
-                  if isinstance(observations, dict) else
-                  {'model': session_ctx.get('last_known_model')} if not _model_branch(data, session_ctx) and same_provider else {})
-    candidates = (
-        ('provider', _first_present(data, ('request_model', 'model', 'model_name'))),
-        (frozen.get('basis'), frozen.get('model')) if isinstance(frozen, dict) else ('session', remembered.get('model')),
-    ) + (() if isinstance(frozen, dict) else (
-        ('generation', batch_model),
-        ('configuration', os.getenv('CLAUDE_MODEL') or os.getenv('ANTHROPIC_MODEL')),
-    ))
-    basis, model = next(((basis, model) for basis, model in candidates if text(model)), (None, None))
-    explicit = _first_present(data, ('provider_name', 'provider', 'model_provider', 'vendor'))
-    if explicit is None and not text(data.get('response_model')) and basis != 'provider':
-        explicit = frozen.get('provider') if isinstance(frozen, dict) else remembered.get('provider') if basis == 'session' else None
-    policy = capture_policy or CapturePolicy(mask=_safe_bool(os.getenv('IDE_OTEL_MASK_PROMPTS', '')))
-    identities = policy.redact({'request_model': model, 'response_model': data.get('response_model'), 'provider': explicit})
-    model = identities.get('request_model')
-    # An observed response is stronger provider evidence than a remembered or
-    # configured request model; an explicit provider remains authoritative.
-    provider = _infer_genai_provider({'provider': identities.get('provider'),
-                                      'model': identities.get('response_model') or model})
-    return model, provider, basis
-
-
 def _mcp_identity(data: dict) -> Tuple[Optional[str], Optional[str]]:
     """Return the already-normalized MCP server and tool identity."""
     return data.get("mcp_server"), data.get("mcp_tool")
 
 
-def _mcp_observability_attributes(event_name: str, data: dict, *, capture_policy: CapturePolicy) -> dict:
+def _mcp_observability_attributes(event_name: str, data: dict, *, capture_policy: CapturePolicy, preview_limit=None) -> dict:
+    max_chars = capture_policy.max_string_length if preview_limit is None else preview_limit
     """Build content-safe MCP attributes from canonical lifecycle data."""
     server, tool = _mcp_identity(data)
     if not server and not tool:
@@ -330,9 +237,9 @@ def _mcp_observability_attributes(event_name: str, data: dict, *, capture_policy
         attrs["o11y.client.error.length"] = len(error_text)
         attrs["o11y.client.error.sha256"] = _hash_text(error_text)
         if capture_policy.content_enabled:
-            if _safe_bool(os.getenv("IDE_OTEL_MASK_PROMPTS", "")):
+            if capture_policy.mask:
                 error_text = _mask_text(error_text)
-            attrs["o11y.client.error.text"] = error_text[:_text_max_chars()]
+            attrs["o11y.client.error.text"] = error_text[:max_chars]
     else:
         if data.get("error_length") is not None:
             attrs["o11y.client.error.length"] = data["error_length"]
@@ -354,12 +261,12 @@ def _mcp_observability_attributes(event_name: str, data: dict, *, capture_policy
     return attrs
 
 
-def _apply_mcp_attributes(span, event_name: str, data: dict, *, capture_policy: CapturePolicy) -> None:
-    for key, value in _mcp_observability_attributes(event_name, data, capture_policy=capture_policy).items():
+def _apply_mcp_attributes(span, event_name: str, data: dict, *, capture_policy: CapturePolicy, preview_limit=None) -> None:
+    for key, value in _mcp_observability_attributes(event_name, data, capture_policy=capture_policy, preview_limit=preview_limit).items():
         _set_if_present(span, key, value)
 
 
-def _attach_content_fact(span, label: str, text: str, *, capture: bool) -> None:
+def _attach_content_fact(span, label: str, text: str, *, capture: bool, capture_policy=None, preview_limit=None) -> None:
     if text is None:
         return
     span.set_attribute(f"o11y.client.{label}.bytes", len(text.encode("utf-8")))
@@ -368,13 +275,16 @@ def _attach_content_fact(span, label: str, text: str, *, capture: bool) -> None:
     span.set_attribute(f"o11y.client.{label}.length", len(text))
     span.set_attribute(f"o11y.client.{label}.sha256", _hash_text(text))
     if capture:
-        _attach_text(span, label, text)
+        _attach_text(span, label, text, capture_policy=capture_policy, preview_limit=preview_limit)
 
 
-def _attach_text(span, label: str, text: str) -> None:
-    if _safe_bool(os.getenv("IDE_OTEL_MASK_PROMPTS", "")):
+def _attach_text(span, label: str, text: str, *, capture_policy=None, preview_limit=None) -> None:
+    capture_policy = capture_policy or getattr(span, 'policy', None) or CapturePolicy()
+    if preview_limit is None:
+        preview_limit = getattr(span, 'text_preview_max_chars', capture_policy.max_string_length)
+    if capture_policy.mask:
         text = _mask_text(text)
-    span.set_attribute(f"o11y.client.{label}.text", text[:_text_max_chars()])
+    span.set_attribute(f"o11y.client.{label}.text", text[:preview_limit])
 
 
 def _conversation_records_from_data(data: dict, *, capture_policy: CapturePolicy) -> tuple[ConversationRecord, ...]:
@@ -397,7 +307,8 @@ def _conversation_records_from_data(data: dict, *, capture_policy: CapturePolicy
     return tuple(records)
 
 
-def _apply_conversation_attributes(span, event_name: str, data: dict, *, capture_policy: CapturePolicy) -> None:
+def _apply_conversation_attributes(span, event_name: str, data: dict, *, capture_policy: CapturePolicy, preview_limit=None) -> None:
+    max_chars = capture_policy.max_string_length if preview_limit is None else preview_limit
     records = _conversation_records_from_data(data, capture_policy=capture_policy)
     if not records:
         records = tuple(ProviderEventAdapter(capture_policy=capture_policy)._conversation_records(event_name, data))
@@ -409,11 +320,11 @@ def _apply_conversation_attributes(span, event_name: str, data: dict, *, capture
         span.set_attribute(f"o11y.client.{record.kind}.hash_basis", "utf8_text")
         span.set_attribute(f"o11y.client.{record.kind}.serialization_version", "1")
         if record.text is not None:
-            span.set_attribute(f"o11y.client.{record.kind}.preview_truncated", record.length > min(_text_max_chars(), capture_policy.max_string_length))
+            span.set_attribute(f"o11y.client.{record.kind}.preview_truncated", record.length > min(max_chars, capture_policy.max_string_length))
         span.set_attribute(f"o11y.client.{record.kind}.length", record.length)
         span.set_attribute(f"o11y.client.{record.kind}.sha256", record.sha256)
         if capture_policy.content_enabled and record.text is not None:
-            _attach_text(span, record.kind, record.text)
+            _attach_text(span, record.kind, record.text, capture_policy=capture_policy, preview_limit=max_chars)
 
     # Both message formats use the same records and preserve the original facts
     # while masking and bounding only their captured text.
@@ -422,10 +333,9 @@ def _apply_conversation_attributes(span, event_name: str, data: dict, *, capture
         response = next((record.text for record in records if record.kind == "response"), None)
         prompt = prompt or (data.get("prompt") if isinstance(data.get("prompt"), str) else None)
         response = response or (data.get("response") if isinstance(data.get("response"), str) else None)
-        if _safe_bool(os.getenv("IDE_OTEL_MASK_PROMPTS", "")):
+        if capture_policy.mask:
             prompt = _mask_text(prompt) if prompt else None
             response = _mask_text(response) if response else None
-        max_chars = _text_max_chars()
         prompt = prompt[:max_chars] if prompt else None
         response = response[:max_chars] if response else None
         inp_msg, out_msg = _genai_messages(prompt, response)
@@ -459,8 +369,8 @@ def _genai_messages(
     return inp, out
 
 
-def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, span_role: str = 'callback') -> None:
-    model, provider, model_basis = effective_model_provider(data, session_ctx, batch_model, capture_policy=capture_policy)
+def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, span_role: str = 'callback', configured_model=None) -> None:
+    model, provider, model_basis = effective_model_provider(data, session_ctx, batch_model, capture_policy=capture_policy, configured_model=configured_model)
     if provider is not None:
         span.set_attribute("gen_ai.provider.name", provider)
     for key, value in operation_attributes(span_role, event_name, data).items():
@@ -549,7 +459,9 @@ def _apply_genai_semconv(span, event_name: str, data: dict, ide: str, session_ct
                 _set_if_present(span, "gen_ai.system_instructions", json_attribute(parts))
 
 
-def _set_tool_payload_attributes(span, event_name: str, data: dict) -> None:
+def _set_tool_payload_attributes(span, event_name: str, data: dict, *, preview_limit=None) -> None:
+    if preview_limit is None:
+        preview_limit = getattr(span, 'text_preview_max_chars', 4000)
     """Attach canonical facts from payloads already permitted by capture policy."""
     if event_name not in _OP_TOOL_EVENTS:
         return
@@ -559,7 +471,7 @@ def _set_tool_payload_attributes(span, event_name: str, data: dict) -> None:
                                ("file_path", "tool.input.file_path"), ("path", "tool.input.path")):
             value = tool_input.get(source)
             if isinstance(value, str):
-                span.set_attribute(f"o11y.client.{target}", value[:_text_max_chars()])
+                span.set_attribute(f"o11y.client.{target}", value[:preview_limit])
     for source, target in (("tool_input", "input"), ("tool_response", "response")):
         value = data.get(source)
         facts = (data.get("_payload_facts") or {}).get(source, {})
@@ -598,12 +510,13 @@ def _apply_memory_summary_attrs(span, prefix: str, summary: dict) -> None:
 
 
 
-def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, attach_os_attributes: bool = False, span_role: str = 'callback') -> None:
+def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, attach_os_attributes: bool = False, span_role: str = 'callback', preview_limit=None, configured_model=None) -> None:
     """Attach bounded hook fields and canonical attributes in priority order."""
     span = AttributeBudget(span, capture_policy)
+    span.text_preview_max_chars = capture_policy.max_string_length if preview_limit is None else preview_limit
     span.set_attribute('o11y.span.role', span_role)
     _set_client_identity_attributes(span, ide, data=data, session_ctx=session_ctx)
-    _apply_enrichment_attributes(span, data, session_ctx=session_ctx)
+    _apply_enrichment_attributes(span, data, session_ctx=session_ctx, capture_policy=capture_policy)
 
     # Optionally attach OS / host attributes on every span.
     # These are already present as resource attributes via OTEL_RESOURCE_ATTRIBUTES,
@@ -628,7 +541,7 @@ def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Opti
     span.set_attribute('o11y.capture.policy_id', capture_policy.fingerprint)
 
     # GenAI semantic conventions
-    _apply_genai_semconv(span, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model, capture_policy=capture_policy, span_role=span_role)
+    _apply_genai_semconv(span, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model, capture_policy=capture_policy, span_role=span_role, configured_model=configured_model)
 
     # Event-specific attributes
     mapping = _EVENT_ATTR_MAP.get(event_name, {})
@@ -636,9 +549,9 @@ def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Opti
         if attr == 'error.type' and (data.get('is_interrupt') or not text(data.get(key))):
             continue
         _set_if_present(span, attr, data.get(key))
-    _apply_mcp_attributes(span, event_name, data, capture_policy=capture_policy)
+    _apply_mcp_attributes(span, event_name, data, capture_policy=capture_policy, preview_limit=span.text_preview_max_chars)
     _set_tool_payload_attributes(span, event_name, data)
-    _apply_conversation_attributes(span, event_name, data, capture_policy=capture_policy)
+    _apply_conversation_attributes(span, event_name, data, capture_policy=capture_policy, preview_limit=span.text_preview_max_chars)
 
     for label in ("tool_input", "tool_output", "mcp_input", "mcp_output"):
         value = data.get(label)
