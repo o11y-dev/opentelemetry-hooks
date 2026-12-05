@@ -1,5 +1,6 @@
 """Meaningful tests for otel_hook.py — focused on core logic, not too many."""
 from otel_hooks.runtime.emission import _FileSpanExporter
+from otel_hooks.transitions import new_generation
 from tests.runtime_support import set_trace_delivery, use_emitter, use_trace_provider, use_tracer
 
 import hashlib
@@ -1496,7 +1497,6 @@ class TestCrossAgentBatchLifecycle:
         tool_use_id = "cursor-streaming-tool"
         monkeypatch.setenv("IDE_OTEL_BATCH_ON_STOP", "false")
         monkeypatch.setenv("IDE_OTEL_ENABLE_LOGS", "false")
-        monkeypatch.setattr(otel_hook, "_LOGS_INITIALIZED", False)
         otel_hook._apply_config_env({"capture": {"mode": "full"}})
         otel_hook._create_session_context(
             session_id,
@@ -1672,7 +1672,7 @@ class TestCrossAgentBatchLifecycle:
         }
         assert {span.attrs["o11y.client.mcp_server"] for span in permission_spans} == {"reflect"}
 
-        session_path = Path(otel_hook._session_path(session_id))
+        session_path = Path(otel_hook.store.session_path(session_id))
         old = time.time() - 10
         os.utime(session_path, (old, old))
         monkeypatch.setenv("IDE_OTEL_STATE_TTL_SECONDS", "1")
@@ -1871,7 +1871,7 @@ class TestSessionContext:
         with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
             with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 otel_hook._create_session_context("sess-2", {}, "cursor")
-                otel_hook._clear_session_context("sess-2")
+                otel_hook.store.clear_session("sess-2")
                 assert otel_hook._load_session_context("sess-2") is None
 
     def test_load_missing_returns_none(self):
@@ -2014,16 +2014,15 @@ class TestGenerationContext:
     def test_increments_counter(self, tmp_path):
         with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
             with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
-                ctx = otel_hook._create_session_context("sess-adv", {}, "copilot")
-                ctx, gen1 = otel_hook._update_session_context(
-                    "sess-adv", lambda latest: otel_hook._new_generation_key("sess-adv", latest),
+                otel_hook._create_session_context("sess-adv", {}, "copilot")
+                first = otel_hook.store.transact_session(
+                    "sess-adv", lambda latest: new_generation("sess-adv", latest),
                 )
-                assert gen1 == "sess-adv_gen_1"
-                ctx = otel_hook._load_session_context("sess-adv")
-                ctx, gen2 = otel_hook._update_session_context(
-                    "sess-adv", lambda latest: otel_hook._new_generation_key("sess-adv", latest),
+                assert first.value == "sess-adv_gen_1"
+                second = otel_hook.store.transact_session(
+                    "sess-adv", lambda latest: new_generation("sess-adv", latest),
                 )
-                assert gen2 == "sess-adv_gen_2"
+                assert second.value == "sess-adv_gen_2"
 
 
 class _AggregateFakeSpan:
@@ -2360,7 +2359,7 @@ class TestMainFlow:
 
     def test_continue_response_opt_in_local_spans_flag(self, monkeypatch):
         monkeypatch.setenv("IDE_OTEL_LOCAL_SPANS", "true")
-        assert json.loads(otel_hook._continue_response_json()) == {
+        assert otel_hook._response_adapter_for("unknown").build_payload("Stop", {}) == {
             "continue": True, "local_spans": True
         }
 
@@ -2380,15 +2379,6 @@ class TestMainFlow:
         monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda: None)
         monkeypatch.setattr(otel_hook, "_queue_standalone_observation", lambda *args: None)
         monkeypatch.setattr(otel_hook, "_drain_closed_session_observations", lambda *args: None)
-        set_trace_delivery(otel_hook, lambda **kw: None)
-        mock_span_cm = mock.MagicMock()
-        mock_span_cm.__enter__ = mock.MagicMock(return_value=mock_span_cm)
-        mock_span_cm.__exit__ = mock.MagicMock(return_value=False)
-        mock_tracer = mock.MagicMock()
-        mock_tracer.start_as_current_span.return_value = mock_span_cm
-        mock_trace = mock.MagicMock()
-        mock_trace.get_tracer.return_value = mock_tracer
-        monkeypatch.setattr(otel_hook, "trace", mock_trace)
         calls = []
         monkeypatch.setattr(
             otel_hook,

@@ -32,7 +32,6 @@ def runtime(tmp_path, monkeypatch):
     for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
         monkeypatch.setattr(hook, name, str(tmp_path / name))
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', False)
     monkeypatch.setenv('IDE_OTEL_MASK_PROMPTS', 'false')
     set_trace_delivery(hook, lambda **kwargs: True)
     monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
@@ -608,7 +607,6 @@ def test_decoded_otlp_log_body_type_timestamp_status_and_native_context(runtime,
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(logs_enabled=True))
     use_log_handler(hook, logger, provider)
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     span = emit_callback(hook, 'PostToolUseFailure', {'_hook_log_body': {'unicode': 'é', 'zero': 0, 'null': None},
                            '_hook_event_time_ns': 1_000_000_000, '_hook_event_id': 'callback',
                            'tool_use_id': 'call', 'session_id': 's'}, 'claude')
@@ -700,7 +698,6 @@ def test_log_bridge_preserves_original_nanosecond_times(runtime, monkeypatch):
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     logger = logging.Logger('precise-time')
     logger.addHandler(Handler(logger_provider=provider))
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, provider)
     hook.telemetry.emit_log('Stop', {'_hook_log_body': {}, '_hook_event_time_ns': 1_771_234_567_891_234_567,
                                 '_hook_observed_time_ns': 1_771_234_568_000_000_001})
@@ -794,7 +791,6 @@ def test_default_tracing_never_loads_optional_log_bridge(monkeypatch):
         pytest.fail('Span-only initialization must not load the optional log bridge')
 
     monkeypatch.setattr(serialization, 'get_logging_handler', forbidden)
-    monkeypatch.setattr(hook, '_TRACING_INITIALIZED', False)
     monkeypatch.setattr(hook, '_init_sdk_tracer_provider', lambda *args: True)
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'false')
     monkeypatch.setenv('OTEL_RESOURCE_ATTRIBUTES', '')

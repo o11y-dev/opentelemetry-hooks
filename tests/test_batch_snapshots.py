@@ -92,7 +92,7 @@ def test_nested_batch_terminal_keeps_the_delegation_link(tmp_path):
     app, context, exporter = runtime(tmp_path)
     app.store.clear_batch('generation')
     context['agent_invocations'] = [{'agent_id': 'child', 'parent_agent_id': 'session', 'state': 'open'}]
-    app._write_session_context('session', context)
+    app.store.write_session('session', context)
     for timestamp, event in [(10, 'SubagentStart'), (20, 'SubagentStop'), (30, 'Stop')]:
         data = {'session_id': 'session', 'generation_id': 'generation', 'request_model': 'synthetic-model',
                 '_hook_provider_adapter': 'claude', '_hook_event_id': str(timestamp),
@@ -141,7 +141,7 @@ def test_unfinished_child_handoff_is_durable_before_delivery(tmp_path, monkeypat
     app, context, exporter = runtime(tmp_path)
     app.store.clear_batch('generation')
     context['agent_invocations'] = [{'agent_id': 'child', 'parent_agent_id': 'session', 'state': 'open'}]
-    app._write_session_context('session', context)
+    app.store.write_session('session', context)
     for timestamp, event in [(10, 'UserPromptSubmit'), (20, 'SubagentStart'), (30, 'Stop')]:
         data = {'session_id': 'session', 'generation_id': 'generation', '_hook_event_id': str(timestamp),
                 '_hook_provider_adapter': 'claude', '_canonical_event_name': event,
@@ -175,7 +175,7 @@ def test_sampled_out_child_retains_actual_context_without_retry(tmp_path):
     app.telemetry.tracer_provider.sampler = ALWAYS_OFF
     app.store.clear_batch('generation')
     context['agent_invocations'] = [{'agent_id': 'child', 'parent_agent_id': 'session', 'state': 'open'}]
-    app._write_session_context('session', context)
+    app.store.write_session('session', context)
     for timestamp, event in [(10, 'SubagentStart'), (20, 'SubagentStop'), (30, 'Stop')]:
         data = {'session_id': 'session', 'generation_id': 'generation', '_hook_event_id': str(timestamp),
                 '_hook_provider_adapter': 'claude', '_canonical_event_name': event,

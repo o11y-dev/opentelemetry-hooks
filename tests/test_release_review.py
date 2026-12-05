@@ -26,7 +26,6 @@ def runtime(tmp_path, monkeypatch):
         for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
             monkeypatch.setattr(hook, name, str(tmp_path / name))
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
-        monkeypatch.setattr(hook, '_LOGS_INITIALIZED', False)
         monkeypatch.setattr(hook, '_load_config', lambda: {})
         monkeypatch.setattr(hook, '_apply_config_env', lambda config: None)
         monkeypatch.setattr(hook, '_configure_logging', lambda: None)
@@ -242,7 +241,6 @@ def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkey
     logger = logging.Logger('native-blocked-command', level=logging.INFO)
     handler = Handler(logger_provider=log_provider)
     logger.addHandler(handler)
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, log_provider)
     secret = 'canary-fake-value'
     command = f'API_KEY={secret} printf "native-canary-ok\\n"'
@@ -658,13 +656,13 @@ def test_closed_execution_preserves_terminal_observations_and_namespace(runtime,
     assert len({span.attributes['o11y.client.hook.event_id'] for span in terminals}) == 2
     assert all(span.parent.span_id == roots[0].context.span_id for span in terminals)
     assert hook._load_session_context('s') is None
-    closed = hook._load_closed_session('s', provider)
+    closed = hook.store.load_closed_session('s', provider)
     assert closed['session_span_id'] == f'{roots[0].context.span_id:016x}'
     other = 'claude' if provider != 'claude' else 'gemini'
-    assert hook._load_closed_session('s', other) is None
+    assert hook.store.load_closed_session('s', other) is None
     with monkeypatch.context() as isolated:
         isolated.setattr(hook, '_SESSION_DIR', str(root / 'other-policy' / 'sessions'))
-        assert hook._load_closed_session('s', provider) is None
+        assert hook.store.load_closed_session('s', provider) is None
     # A first observation may still be a terminal from a partially captured
     # execution. Only a previously accepted root supplies closure evidence.
     send('SessionEnd', 60, session_id='partial')

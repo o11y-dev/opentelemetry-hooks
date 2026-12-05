@@ -145,7 +145,6 @@ def event_logs(runtime, monkeypatch):
     logger = logging.Logger('native-cursor-lifecycle', level=logging.INFO)
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, provider)
     yield exporter
     provider.shutdown()

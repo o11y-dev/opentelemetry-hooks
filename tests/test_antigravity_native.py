@@ -286,7 +286,6 @@ def test_native_sdk_log_masking_and_exclusions_precede_persistence(native_runtim
     handler = Handler(logger_provider=log_provider)
     logger.addHandler(handler)
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, log_provider)
     command = 'API_KEY=private-value printf ok'
     args = {'CommandLine': command}

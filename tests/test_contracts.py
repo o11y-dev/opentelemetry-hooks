@@ -141,7 +141,6 @@ def test_conversation_content_uses_explicit_policy(monkeypatch, mode):
 def test_hook_logs_require_enabled_logging_and_a_captured_body(monkeypatch):
     logger = mock.MagicMock()
     use_log_handler(otel_hook, None)
-    monkeypatch.setattr(otel_hook, "_LOGS_INITIALIZED", False)
     body = {"session_id": "session-1", "error": "synthetic failure"}
     data = {"_hook_log_body": body}
     otel_hook.telemetry.emit_log("ErrorOccurred", data)
@@ -382,12 +381,6 @@ def test_trace_authoritative_flush_does_not_fail_for_log_only_failure(monkeypatc
     trace_provider.force_flush.return_value = True
     log_provider = mock.MagicMock()
     log_provider.force_flush.return_value = False
-    monkeypatch.setattr(otel_hook, "_LOGS_INITIALIZED", True)
-    monkeypatch.setattr(
-        otel_hook,
-        "trace",
-        mock.MagicMock(get_tracer_provider=lambda: trace_provider),
-    )
     monkeypatch.setattr(otel_hook.telemetry, "tracer_provider", trace_provider)
     monkeypatch.setattr(otel_hook.telemetry, "logger_provider", log_provider)
 

@@ -43,7 +43,6 @@ def copilot(runtime, monkeypatch, capsys):
     provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
     logger = logging.Logger('copilot-lifecycle', level=logging.DEBUG)
     logger.addHandler(Handler(logger_provider=provider))
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, provider)
     observed = []
 

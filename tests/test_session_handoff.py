@@ -107,7 +107,7 @@ def test_prior_export_ack_preserves_a_newly_queued_root(tmp_path, monkeypatch):
     (batch_dir / prior).write_text(json.dumps({'context': {'session_span_id': 'old'}, 'events': []}))
     (batch_dir / successor).write_text(json.dumps({'context': {'session_span_id': 'new'}, 'events': []}))
     context = {'session_span_id': 'current', 'pending_session_exports': [prior]}
-    hook._write_session_context('native-session', context)
+    hook.store.write_session('native-session', context)
 
     def paused_flush(*args, **kwargs):
         hook._update_session_context('native-session', lambda latest: latest.update(
@@ -146,7 +146,7 @@ def test_root_timing_distinguishes_observed_end_from_idle_maintenance(tmp_path, 
             hook._journal_session_end('s', 'SessionEnd', end)
             assert hook._finalize_session('s', hook._load_session_context('s'), 'antigravity', end_data=end)
         else:
-            os.utime(hook._session_path('s'), (0, 0))
+            os.utime(hook.store.session_path('s'), (0, 0))
             hook._flush_stale_sessions()
         assert hook._load_session_context('s') is None
         spans = exporter.get_finished_spans()

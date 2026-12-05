@@ -61,7 +61,7 @@ from ..model_identity import ModelIdentityResolver
 from ..payloads import lower_or_none as _lower_or_none
 from ..identity import ClientIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
-from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, new_generation, active_generation)
+from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, active_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink
 from .preparation import CallbackPreparer
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
@@ -136,24 +136,6 @@ class RuntimeApplication:
     @property
     def trace(self):
         return self.telemetry.trace
-    @trace.setter
-    def trace(self, value):
-        self.telemetry.trace = value
-
-
-    @property
-    def _TRACING_INITIALIZED(self):
-        return getattr(self.telemetry, 'tracing_initialized', self.telemetry.tracer_provider is not None)
-    @_TRACING_INITIALIZED.setter
-    def _TRACING_INITIALIZED(self, value):
-        self.telemetry.tracing_initialized = value
-
-    @property
-    def _LOGS_INITIALIZED(self):
-        return getattr(self.telemetry, 'logs_initialized', self.telemetry.log_handler is not None)
-    @_LOGS_INITIALIZED.setter
-    def _LOGS_INITIALIZED(self, value):
-        self.telemetry.logs_initialized = value
 
 
     def getenv(self, name, default=None):
@@ -711,7 +693,7 @@ class RuntimeApplication:
     ) -> bool:
         _runtime = self
 
-        if _runtime._TRACING_INITIALIZED:
+        if _runtime.telemetry.tracer_provider is not None:
             return True
         _runtime._bootstrap()
         if not _runtime._load_otel_modules():
@@ -759,16 +741,15 @@ class RuntimeApplication:
         _runtime._LOGGER.info(
             "OTEL ready: endpoint=%s protocol=%s service=%s ide=%s headers_present=%s logs=%s",
             endpoint, protocol, service, ide, "yes" if headers else "no",
-            "yes" if _runtime._LOGS_INITIALIZED else "no",
+            "yes" if _runtime.telemetry.log_handler is not None else "no",
         )
         if not endpoint:
             _runtime._LOGGER.warning("OTEL_EXPORTER_OTLP_ENDPOINT not set — exports may fail")
         if _safe_bool(_runtime.getenv("IDE_OTEL_DEBUG_CONSOLE", "")):
             _runtime._enable_console_exporter()
-            if _runtime._LOGS_INITIALIZED:
+            if _runtime.telemetry.log_handler is not None:
                 _runtime._enable_console_log_exporter()
 
-        _runtime._TRACING_INITIALIZED = True
         return True
 
 
@@ -906,14 +887,6 @@ class RuntimeApplication:
         return "cursor"
 
 
-    def _session_path(self, session_key: str) -> str:
-        return str(self.store.session_path(session_key))
-
-
-    def _load_closed_session(self, session_key, ide):
-        return self.store.load_closed_session(session_key, ide)
-
-
     def _queue_closed_session_observation(self, session_key, ide, context, event, data):
         self.store.queue_closed_observation(session_key, ide, context, event, data)
 
@@ -990,10 +963,6 @@ class RuntimeApplication:
 
     def _load_session_context(self, session_key: Optional[str]) -> Optional[dict]:
         return self.store.load_session(session_key)
-
-
-    def _write_session_context(self, session_key: str, ctx: dict) -> None:
-        self.store.write_session(session_key, ctx)
 
 
     def _update_session_context(self, session_key: str, mutator):
@@ -1204,14 +1173,6 @@ class RuntimeApplication:
         return True
 
 
-    def _clear_session_context(self, session_key: Optional[str]) -> None:
-        self.store.clear_session(session_key)
-
-
-    def _new_generation_key(self, session_key: str, session_ctx: dict) -> str:
-        return new_generation(session_key, session_ctx)
-
-
     def _resolve_generation_key(self, data: dict, session_ctx: Optional[dict]) -> Optional[str]:
         """Resolve the generation key for this event.
 
@@ -1244,14 +1205,6 @@ class RuntimeApplication:
             val = _runtime.getenv("IDE_OTEL_LOCAL_SPANS", "") or _runtime.getenv("IDE_OTEL_LOCAL_TRACE_SAVING", "")
             return _safe_bool(val)
         return _runtime._batch_enabled()
-
-
-    def _continue_response_json(self) -> str:
-        _runtime = self
-        payload = {"continue": True}
-        if _runtime._local_spans_configured():
-            payload["local_spans"] = _runtime._local_spans_enabled()
-        return json.dumps(payload)
 
 
     def _response_adapter_for(self, ide: str) -> HookResponseAdapter:

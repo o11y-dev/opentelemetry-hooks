@@ -166,7 +166,6 @@ def native_gemini_logs(runtime, monkeypatch):
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=True, logs_enabled=True))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, provider)
     yield exporter
     provider.shutdown()

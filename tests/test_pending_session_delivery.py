@@ -123,12 +123,12 @@ def test_recent_inspection_and_finalize_attempts_obey_separate_bounds(runtime, m
         context = hook._create_session_context(key, {'session_id': key}, 'cursor')
         if index < 4:
             hook._update_session_context(key, lambda latest: latest.update(finalizing=True))
-        path = hook._session_path(key)
+        path = hook.store.session_path(key)
         os.utime(path, (now - index, now - index))
         assert context['session_id'] == key
     stale_key = 'synthetic-stale-session'
     hook._create_session_context(stale_key, {'session_id': stale_key}, 'cursor')
-    os.utime(hook._session_path(stale_key), (now - 1000, now - 1000))
+    os.utime(hook.store.session_path(stale_key), (now - 1000, now - 1000))
     monkeypatch.setenv('IDE_OTEL_STATE_TTL_SECONDS', '100')
     monkeypatch.setenv('IDE_OTEL_STALE_FLUSH_MAX_SESSIONS', str(limit))
     loads, attempts = [], []
@@ -161,7 +161,7 @@ def test_maintenance_candidate_cannot_finalize_a_concurrent_successor(runtime, m
             replaced = True
             fresh = hook._new_session_context({'session_id': key, '_hook_event_time_ns': 100}, 'claude')
             fresh.update(session_id=key, execution_epoch=old.get('execution_epoch', 0) + 1)
-            hook._atomic_write_json(hook._session_path(key), fresh)
+            hook._atomic_write_json(hook.store.session_path(key), fresh)
         return real_update(key, mutate)
 
     def record_finalize(key, context, ide):

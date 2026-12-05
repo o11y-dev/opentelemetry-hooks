@@ -33,7 +33,6 @@ def event_logs(runtime, monkeypatch):
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=True, logs_enabled=True))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
-    monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, provider)
     yield exporter
     provider.shutdown()
@@ -49,7 +48,7 @@ def _accepted_root(runtime, monkeypatch):
     roots = sdk_contracts.by_role(exporter, 'session')
     assert len(roots) == 1
     assert hook._load_session_context('s') is None
-    context = hook._load_closed_session('s', 'gemini')
+    context = hook.store.load_closed_session('s', 'gemini')
     assert context['session_span_id'] == f'{roots[0].context.span_id:016x}'
     return tracer, exporter, context, roots[0]
 

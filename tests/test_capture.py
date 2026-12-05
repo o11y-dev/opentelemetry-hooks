@@ -138,7 +138,6 @@ def test_policy_change_isolates_old_queue_but_preserves_reflect_directory(isolat
 
 def test_primary_log_body_and_trace_correlation_without_legacy_fanout(monkeypatch):
     logger = Mock()
-    monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
     use_log_handler(hook, logger)
     body = {"toolInput": {"command": "echo hello"}, "unknown": [None, True, 42]}
     hook.telemetry.emit_log("PreToolUse", {"_hook_attributes": {}, "_hook_log_body": body, "session_id": "s"})
@@ -243,7 +242,6 @@ def test_sdk_exports_raw_json_body_with_active_span_context(monkeypatch):
     handler = Handler(logger_provider=logs)
     logger = logging.Logger("capture-test", level=logging.INFO)
     logger.addHandler(handler)
-    monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
     use_log_handler(hook, logger, logs)
     provider = TracerProvider()
     body = {"camelCase": {"numbers": [1, 2], "null": None, "boolean": True}}
@@ -443,7 +441,6 @@ def test_shell_mcp_and_conversation_evidence_stays_on_spans(
     if logs_enabled:
         data["_hook_log_body"] = captured
     logger = Mock()
-    monkeypatch.setattr(hook, "_LOGS_INITIALIZED", logs_enabled)
     use_log_handler(hook, logger if logs_enabled else None)
     span = emit_callback(hook, event, data, provider)
     attrs = dict(span.attributes)
