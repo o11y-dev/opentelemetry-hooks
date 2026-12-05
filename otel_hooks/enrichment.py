@@ -510,12 +510,12 @@ def _apply_memory_summary_attrs(span, prefix: str, summary: dict) -> None:
 
 
 
-def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, attach_os_attributes: bool = False, span_role: str = 'callback', preview_limit=None, configured_model=None) -> None:
+def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, capture_policy: CapturePolicy, attach_os_attributes: bool = False, span_role: str = 'callback', preview_limit=None, configured_model=None, identity_resolver=None) -> None:
     """Attach bounded hook fields and canonical attributes in priority order."""
     span = AttributeBudget(span, capture_policy)
     span.text_preview_max_chars = capture_policy.max_string_length if preview_limit is None else preview_limit
     span.set_attribute('o11y.span.role', span_role)
-    _set_client_identity_attributes(span, ide, data=data, session_ctx=session_ctx)
+    _set_client_identity_attributes(span, ide, data=data, session_ctx=session_ctx, identity_resolver=identity_resolver)
     _apply_enrichment_attributes(span, data, session_ctx=session_ctx, capture_policy=capture_policy)
 
     # Optionally attach OS / host attributes on every span.
@@ -527,7 +527,7 @@ def populate_span(span, event_name: str, data: dict, ide: str, session_ctx: Opti
             span.set_attribute(attr_key, attr_val)
 
     # Client version
-    client_version = _detect_client_version(data, ide)
+    client_version = _detect_client_version(data, ide, identity_resolver=identity_resolver)
     _set_if_present(span, "o11y.client.version", client_version)
 
     observed = data.get('_hook_observed_time_ns')

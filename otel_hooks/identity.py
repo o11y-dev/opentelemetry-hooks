@@ -3,6 +3,8 @@ import os
 import platform
 import re
 import subprocess
+from threading import Lock
+from types import MappingProxyType
 from typing import Optional
 
 from .parsers.common import _first_present
@@ -41,6 +43,67 @@ _CODEX_VERSION_CACHE: Optional[str] = None  # cached result; None means not yet 
 
 _CODEX_VERSION_DETECTED: bool = False  # True once detection has been attempted
 
+_VERSION_VARIABLES = {
+    'claude': 'CLAUDE_CODE_VERSION', 'cursor': 'CURSOR_VERSION',
+    'copilot': 'COPILOT_VERSION', 'codex': 'CODEX_VERSION',
+}
+_PROBE_ENVIRONMENT = frozenset(('PATH PATHEXT SYSTEMROOT WINDIR COMSPEC LANG LC_ALL LC_CTYPE '
+    'HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy '
+    'SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS '
+    'NODE_USE_SYSTEM_CA').split())
+
+
+def _known_client_version(data, ide, environment):
+    observed = _first_present(data, ('client_version', 'ide_version', 'app_version'))
+    if observed:
+        return str(observed)
+    return environment.get(_VERSION_VARIABLES.get(ide, '')) or None
+
+
+def _probe_codex_version(environment):
+    try:
+        result = subprocess.run(['codex', '--version'], env=environment,
+                                capture_output=True, text=True, timeout=2)
+        return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+class ClientIdentityResolver:
+    """Resolve client facts from an owned snapshot and an optional local probe."""
+    def __init__(self, environment, *, probe=None):
+        self.environment = MappingProxyType(dict(environment))
+        self._probe = _probe_codex_version if probe is None else probe
+        self._probe_lock = Lock()
+        self._codex_version_detected = False
+        self._codex_version = None
+
+    def detect_client_version(self, data, ide):
+        known = _known_client_version(data, ide, self.environment)
+        if known:
+            return known
+        if ide == 'codex':
+            with self._probe_lock:
+                if not self._codex_version_detected:
+                    environment = {key: value for key, value in self.environment.items() if key in _PROBE_ENVIRONMENT}
+                    self._codex_version = self._probe(environment)
+                    self._codex_version_detected = True
+                if self._codex_version:
+                    return self._codex_version
+        return self.environment.get('IDE_OTEL_CLIENT_VERSION') or None
+
+    def detect_agent_engine(self, data):
+        return _detect_agent_engine(data, environment=self.environment)
+
+    def resolved_agent_engine(self, data=None, session_ctx=None, ide=None):
+        return _resolved_agent_engine(data, session_ctx, ide, identity_resolver=self)
+
+    def resolve_client_name(self, ide, data=None, agent_engine=None, session_ctx=None):
+        return _resolve_client_name(ide, data, agent_engine, session_ctx, identity_resolver=self)
+
+    def set_client_identity_attributes(self, span, ide, data=None, agent_engine=None, session_ctx=None):
+        return _set_client_identity_attributes(span, ide, data, agent_engine, session_ctx, identity_resolver=self)
+
 
 def _get_os_info() -> dict:
     """Detect operating system, version, and architecture. Cached after first call."""
@@ -63,30 +126,15 @@ def _get_os_info() -> dict:
     return _OS_INFO
 
 
-def _detect_client_version(data: dict, ide: str) -> Optional[str]:
+def _detect_client_version(data: dict, ide: str, *, identity_resolver=None) -> Optional[str]:
     """Extract client/IDE version from environment variables or input payload."""
     global _CODEX_VERSION_CACHE, _CODEX_VERSION_DETECTED
-    # Check input payload first
-    version = _first_present(data, ("client_version", "ide_version", "app_version"))
+    if identity_resolver is not None:
+        return identity_resolver.detect_client_version(data, ide)
+    version = _known_client_version(data, ide, os.environ)
     if version:
-        return str(version)
-    # IDE-specific env vars
-    if ide == "claude":
-        v = os.getenv("CLAUDE_CODE_VERSION")
-        if v:
-            return v
-    if ide == "cursor":
-        v = os.getenv("CURSOR_VERSION")
-        if v:
-            return v
-    if ide == "copilot":
-        v = os.getenv("COPILOT_VERSION")
-        if v:
-            return v
-    if ide == "codex":
-        v = os.getenv("CODEX_VERSION")
-        if v:
-            return v
+        return version
+    if ide == 'codex':
         if not _CODEX_VERSION_DETECTED:
             _CODEX_VERSION_DETECTED = True
             try:
@@ -195,7 +243,7 @@ def _detect_payload_client_name(data: dict, include_session_fallback: bool = Fal
     return None
 
 
-def _detect_agent_engine(data: dict) -> Optional[str]:
+def _detect_agent_engine(data: dict, *, environment=None) -> Optional[str]:
     """Detect an inner agent engine without consulting IDE_OTEL_IDE_NAME."""
     explicit = _normalize_ide_name(_first_present(
         data,
@@ -213,7 +261,7 @@ def _detect_agent_engine(data: dict) -> Optional[str]:
     if payload_client:
         return payload_client
 
-    if os.getenv("CLAUDE_CODE_ENTRYPOINT"):
+    if (os.environ if environment is None else environment).get('CLAUDE_CODE_ENTRYPOINT'):
         return "claude"
 
     return None
@@ -256,6 +304,7 @@ def _resolved_agent_engine(
     data: Optional[dict] = None,
     session_ctx: Optional[dict] = None,
     ide: Optional[str] = None,
+    *, identity_resolver=None,
 ) -> Optional[str]:
     payload = data or {}
     # This canonical value is generated from the original payload before
@@ -264,7 +313,8 @@ def _resolved_agent_engine(
     observed = _normalize_ide_name(payload.get('_hook_observed_agent_engine'))
     if observed:
         return observed
-    resolved = _detect_agent_engine(payload)
+    resolved = (_detect_agent_engine(payload) if identity_resolver is None
+                else identity_resolver.detect_agent_engine(payload))
     if ide == "gemini" and (payload.get('_hook_original_event') or _get_event_name(payload)) in {
         'BeforeAgent', 'AfterAgent', 'BeforeModel', 'AfterModel', 'BeforeTool', 'AfterTool',
         'BeforeToolSelection', 'PreCompress',
@@ -294,8 +344,10 @@ def _resolve_client_name(
     data: Optional[dict] = None,
     agent_engine: Optional[str] = None,
     session_ctx: Optional[dict] = None,
+    *, identity_resolver=None,
 ) -> str:
-    resolved_engine = agent_engine if agent_engine is not None else _resolved_agent_engine(data, session_ctx, ide=ide)
+    resolved_engine = agent_engine if agent_engine is not None else _resolved_agent_engine(
+        data, session_ctx, ide=ide, identity_resolver=identity_resolver)
     if resolved_engine and resolved_engine != ide:
         return resolved_engine
     return ide
@@ -303,14 +355,17 @@ def _resolve_client_name(
 
 def _set_client_identity_attributes(
     span, ide: str, data: Optional[dict] = None, agent_engine: Optional[str] = None, session_ctx: Optional[dict] = None,
+    *, identity_resolver=None,
 ) -> Optional[str]:
     """Attach canonical client identity and preserve wrapper identity when nested.
 
     Returns the resolved inner engine when one is detected and differs from the
     outer IDE; otherwise returns ``None``.
     """
-    resolved_engine = agent_engine if agent_engine is not None else _resolved_agent_engine(data, session_ctx, ide=ide)
-    client_name = _resolve_client_name(ide, data=data, agent_engine=resolved_engine, session_ctx=session_ctx)
+    resolved_engine = agent_engine if agent_engine is not None else _resolved_agent_engine(
+        data, session_ctx, ide=ide, identity_resolver=identity_resolver)
+    client_name = _resolve_client_name(ide, data=data, agent_engine=resolved_engine,
+                                       session_ctx=session_ctx, identity_resolver=identity_resolver)
     span.set_attribute("o11y.client.name", client_name)
     if resolved_engine and resolved_engine != ide:
         span.set_attribute("o11y.client.wrapper", ide)
