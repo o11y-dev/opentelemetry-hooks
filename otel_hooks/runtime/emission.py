@@ -142,7 +142,7 @@ class ExportSnapshot:
     records: tuple[SpanRecord, ...]
     resource_attributes: Mapping = field(default_factory=dict)
     scope_name: str = 'ide-hooks'
-    scope_version: str = '3'
+    scope_version: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, 'records', tuple(self.records))
@@ -797,7 +797,8 @@ class TelemetryRuntime:
         self.failures.clear()
         wants_logs = self.policy.logs_enabled and any(record.log_body is not _MISSING for record in snapshot.records)
         logs_initialized = not wants_logs or self.initialize_logs(dict(snapshot.resource_attributes))
-        tracer = self.trace.get_tracer(snapshot.scope_name, snapshot.scope_version)
+        version = self.distro_version if snapshot.scope_version is None else snapshot.scope_version
+        tracer = self.trace.get_tracer(snapshot.scope_name, version)
         attempted, contexts, started, visiting = [], {}, {}, set()
         records = {(int(record.trace_id, 16), int(record.span_id, 16)): record for record in snapshot.records}
 

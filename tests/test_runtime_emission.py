@@ -5,6 +5,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.runtime.emission import ExportSnapshot, SpanRecord, TelemetryRuntime
 from otel_hooks.timing import PersistedIdGenerator
@@ -62,6 +64,27 @@ def test_runtime_provider_is_local_and_export_snapshot_is_owned(tmp_path):
     assert second.trace.get_tracer_provider() is None
     assert trace.get_tracer_provider() is global_provider
     first.shutdown()
+
+
+@pytest.mark.parametrize('requested,expected', [(None, '0.16.0'), ('custom-version', 'custom-version')])
+def test_snapshot_scope_uses_package_version_unless_explicit(tmp_path, requested, expected):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    service = runtime(tmp_path)
+    service.load()
+    service.distro_version = '0.16.0'
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    service.trace.set_tracer_provider(provider)
+    record = SpanRecord('callback', '1' * 32, '2' * 16, 1, 2)
+    snapshot = ExportSnapshot((record,)) if requested is None else ExportSnapshot((record,), scope_version=requested)
+    assert service.emit(snapshot).traces_accepted
+    span, = exporter.get_finished_spans()
+    assert (span.instrumentation_scope.name, span.instrumentation_scope.version) == ('ide-hooks', expected)
+    service.shutdown()
 
 
 def test_snapshot_logs_keep_json_types_and_nanoseconds(tmp_path):
