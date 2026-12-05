@@ -14,7 +14,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks import cli as hook_cli
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.identity import _detect_payload_client_name, _get_event_name, _resolved_agent_engine
@@ -323,7 +323,7 @@ def test_native_setup_diagnose_uninstall_preserve_named_groups(tmp_path, monkeyp
     scope = '--global' if global_ else '--no-global'
     args = ['--agent', 'antigravity', scope, '--cwd', project]
     runner = CliRunner()
-    result = runner.invoke(hook_cli.cli, ['setup', *args])
+    result = runner.invoke(hook_cli.cli, ['setup', *args], obj=hook)
     assert result.exit_code == 0, result.output
     first = json.loads(path.read_text())
     assert all(first[k] == v for k, v in unrelated.items())
@@ -333,13 +333,13 @@ def test_native_setup_diagnose_uninstall_preserve_named_groups(tmp_path, monkeyp
         entry = installed[event][0]
         handlers = entry['hooks'] if event in {'PreToolUse', 'PostToolUse'} else [entry]
         assert handlers == [{'type': 'command', 'command': 'otel-hook --antigravity'}]
-    assert runner.invoke(hook_cli.cli, ['setup', *args]).exit_code == 0
+    assert runner.invoke(hook_cli.cli, ['setup', *args], obj=hook).exit_code == 0
     assert json.loads(path.read_text()) == first
     assert hook_cli._registered_hook_events('antigravity', str(path)) == sorted(NATIVE_EVENTS)
-    diagnosed = runner.invoke(hook_cli.cli, ['diagnose', *args])
+    diagnosed = runner.invoke(hook_cli.cli, ['diagnose', *args], obj=hook)
     assert diagnosed.exit_code == 0
     assert '[antigravity] 6 events registered' in diagnosed.output
-    assert runner.invoke(hook_cli.cli, ['uninstall', *args]).exit_code == 0
+    assert runner.invoke(hook_cli.cli, ['uninstall', *args], obj=hook).exit_code == 0
     assert json.loads(path.read_text()) == unrelated
 
 
@@ -348,7 +348,7 @@ def test_native_cli_flag_selects_the_antigravity_source(monkeypatch):
     for name in ('_CLI_HOOK_SOURCE', '_CLI_HOOK_EVENT', '_CLI_REGISTRATION_SCOPE'):
         monkeypatch.setattr(hook, name, getattr(hook, name))
     monkeypatch.setattr(hook, 'main', lambda: observed.append(hook._CLI_HOOK_SOURCE) or 0)
-    result = CliRunner().invoke(hook_cli.cli, ['--antigravity'], input='{}')
+    result = CliRunner().invoke(hook_cli.cli, ['--antigravity'], input='{}', obj=hook)
     assert result.exit_code == 0
     assert observed == ['antigravity']
 

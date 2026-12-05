@@ -9,7 +9,8 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
+from otel_hooks.runtime.application import RuntimeApplication
 from otel_hooks import cli
 from otel_hooks.timing import PersistedIdGenerator
 from tests import test_release_review as sdk_contracts
@@ -17,7 +18,8 @@ from tests.test_closed_session_delivery import event_logs as event_logs
 
 
 runtime = sdk_contracts.runtime
-_REAL_FORCE_FLUSH = hook._force_flush_provider
+def _REAL_FORCE_FLUSH(*args, **kwargs):
+    return RuntimeApplication._force_flush_provider(hook, *args, **kwargs)
 
 
 def observe(monkeypatch, event='workspaceOpen', timestamp=42, *, provider='cursor', **fields):

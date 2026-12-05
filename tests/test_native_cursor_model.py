@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.parsers.base import BaseParser
 from otel_hooks.parsers.cursor import CursorEventAdapter

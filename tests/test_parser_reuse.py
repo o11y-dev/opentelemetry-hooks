@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 
 

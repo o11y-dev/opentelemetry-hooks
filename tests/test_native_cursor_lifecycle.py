@@ -5,7 +5,7 @@ import logging
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.lifecycle import ToolInvocationCorrelator
 from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler

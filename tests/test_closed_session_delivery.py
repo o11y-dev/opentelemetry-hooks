@@ -9,7 +9,7 @@ from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogR
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
 from otel_hooks.timing import PersistedIdGenerator

@@ -93,7 +93,7 @@ runpy.run_path(script, run_name="__main__")
 
 @patch.dict(os.environ, {}, clear=True)
 def test_doctor_uses_current_runtime_policy_and_source(monkeypatch, tmp_path):
-    import otel_hook
+    from tests.runtime_support import app as otel_hook
 
     monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", otel_hook.CapturePolicy())
     monkeypatch.setattr(otel_hook, "_CLI_HOOK_SOURCE", None)
@@ -110,7 +110,7 @@ def test_doctor_uses_current_runtime_policy_and_source(monkeypatch, tmp_path):
         config["capture"]["mode"] = mode
         result = CliRunner().invoke(hook_cli.cli, [
             "--codex", "doctor", "--agent", "codex", "--no-global", "--json",
-        ])
+        ], obj=otel_hook)
         assert result.exit_code in (0, 1), result.output
         report = json.loads(result.output)
         assert report["detected_agent"] == "codex"

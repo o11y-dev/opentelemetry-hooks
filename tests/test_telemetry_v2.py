@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.streaming import plan
 from otel_hooks.telemetry import usage_attributes
@@ -798,6 +798,7 @@ def test_missing_optional_log_bridge_is_reported_without_disabling_spans(runtime
         raise ImportError('Optional bridge unavailable')
 
     monkeypatch.setattr(serialization, 'get_logging_handler', unavailable)
+    monkeypatch.setattr(hook._LOGGER, 'handlers', [caplog.handler])
     with caplog.at_level(logging.WARNING):
         assert hook._init_sdk_logger_provider({}, True) is False
     assert 'opentelemetry-hooks[logs]' in caplog.text
@@ -824,6 +825,8 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf')
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://collector.example.test/v1/traces')
     assert hook._init_sdk_logger_provider({}, True) is True
+    assert providers == []  # Initializing an application must not set the SDK global provider.
+    owned_provider = hook._logger_provider
     logger = logging.Logger('real-bridge', level=logging.INFO)
     logger.addHandler(hook._OTEL_LOG_HANDLER)
     monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
@@ -854,7 +857,7 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
         assert fields['flag'].WhichOneof('value') == 'bool_value' and fields['flag'].bool_value is False
         assert fields['nested'].WhichOneof('value') == 'kvlist_value'
     finally:
-        providers[0].shutdown()
+        owned_provider.shutdown()
 
 
 def test_small_preview_limit_never_shortens_identity_or_fingerprint(runtime, monkeypatch):

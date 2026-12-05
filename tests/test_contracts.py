@@ -11,7 +11,7 @@ from unittest import mock
 
 import pytest
 
-import otel_hook
+from tests.runtime_support import app as otel_hook
 from otel_hooks import enrichment
 from otel_hooks import workspace
 from otel_hooks import cli as hook_cli
@@ -376,7 +376,7 @@ def test_trace_authoritative_flush_does_not_fail_for_log_only_failure(monkeypatc
         "trace",
         mock.MagicMock(get_tracer_provider=lambda: trace_provider),
     )
-    monkeypatch.setattr("opentelemetry._logs.get_logger_provider", lambda: log_provider)
+    monkeypatch.setattr(otel_hook, "_logger_provider", log_provider)
 
     assert not otel_hook._force_flush_provider()
     assert otel_hook._force_flush_provider(authoritative_signal="traces")

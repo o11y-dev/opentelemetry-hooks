@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks import enrichment
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.config import environment_settings
@@ -51,7 +51,8 @@ def test_managed_privacy_beats_environment_and_local_settings(isolated_runtime):
         "_managed": {"capture": {"mode": "metadata_only"}, "logs": {"enabled": False}},
     })
     assert hook._CAPTURE_POLICY.mode == "metadata_only"
-    assert os.environ["IDE_OTEL_ENABLE_LOGS"] == "False"
+    assert hook.environment["IDE_OTEL_ENABLE_LOGS"] == "False"
+    assert os.environ["IDE_OTEL_ENABLE_LOGS"] == "true"
     assert hook._CAPTURE_POLICY.filter({"prompt": "SECRET"}) == {}
 
 
@@ -147,11 +148,11 @@ def test_primary_log_body_and_trace_correlation_without_legacy_fanout(monkeypatc
     ("Stop", "last_assistant_message", "response", "gen_ai.output.messages"),
 ])
 def test_conversation_enrichment_reuses_persisted_facts(isolated_runtime, monkeypatch, mode, event, field, kind, message_attr):
-    capture = policy(mode)
+    capture = policy(mode, mask=True)
     monkeypatch.setattr(hook, "_CAPTURE_POLICY", capture)
     monkeypatch.setenv("IDE_OTEL_MASK_PROMPTS", "true")
     monkeypatch.setenv("IDE_OTEL_TEXT_MAX_CHARS", "20")
-    parsed = hook.ClaudeEventAdapter(capture_policy=capture).parse(
+    parsed = hook._event_adapter_for("claude").parse(
         event, {"session_id": "s", field: "alice@example.test says " + "é" * 20},
     )
     data = json.loads(json.dumps(parsed.to_lifecycle_data()))

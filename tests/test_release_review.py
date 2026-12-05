@@ -9,7 +9,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy, bound_runtime_payload
 from otel_hooks.semconv import completed_data
 from otel_hooks.timing import PersistedIdGenerator
@@ -415,7 +415,7 @@ def test_terminal_interleaving_snapshot_cannot_disappear(runtime, monkeypatch):
                 '_hook_observed_time_ns': 40}, 'claude')
         return original(batch)
 
-    monkeypatch.setattr(hook, 'batch_timing', interleave)
+    monkeypatch.setattr('otel_hooks.runtime.application.batch_timing', interleave)
     assert hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
     state = hook._load_session_context('s')
     assert not [scope for scope in state.get('stream_scopes', []) if scope['data'].get('agent_id') == 'child']

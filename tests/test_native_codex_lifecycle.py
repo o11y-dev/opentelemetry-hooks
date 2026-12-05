@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.parsers import get_parser
 from tests import test_release_review as sdk_contracts

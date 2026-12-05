@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy, bound_runtime_payload
 from otel_hooks.parsers.common import _mask_text
 

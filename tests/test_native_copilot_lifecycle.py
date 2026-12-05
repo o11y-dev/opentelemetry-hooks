@@ -8,7 +8,7 @@ import pytest
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.session_ownership import NativeSessionOwners
 from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler

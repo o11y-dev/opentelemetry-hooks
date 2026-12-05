@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks import enrichment
 from otel_hooks import identity
 from otel_hooks import cli as hook_cli
@@ -112,7 +112,7 @@ def test_copilot_payload_without_event_name_uses_registration(monkeypatch):
     runner = CliRunner()
     for name, payload in [("sessionStart", {}), ("userPromptSubmitted", {"prompt": "fixture"}),
                           ("preToolUse", {"toolName": "bash", "toolArgs": '{"command":"pwd"}'})]:
-        result = runner.invoke(hook_cli.cli, ["--copilot", "--event", name], input=json.dumps({"sessionId": "copilot-fixture", **payload}))
+        result = runner.invoke(hook_cli.cli, ["--copilot", "--event", name], input=json.dumps({"sessionId": "copilot-fixture", **payload}), obj=hook)
         assert result.exit_code == 0, result.output
     ctx = hook._load_session_context("copilot-fixture")
     batch = hook._load_batch_events(ctx["current_generation"])

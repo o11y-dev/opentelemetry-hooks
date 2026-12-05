@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 from click.testing import CliRunner
 
-import otel_hook
+from tests.runtime_support import app as otel_hook
 from otel_hooks import cli as hook_cli
 from otel_hooks import bootstrap
 
@@ -85,7 +85,7 @@ def test_doctor_detects_powershell_only_copilot_hooks(monkeypatch, tmp_path):
         hook_cli.setup_copilot(str(tmp_path))
     result = CliRunner().invoke(hook_cli.cli, [
         "doctor", "--agent", "copilot", "--no-global", "--cwd", str(tmp_path), "--json",
-    ])
+    ], obj=otel_hook)
     # Unconfigured exporters may report degraded health independently of hooks.
     assert result.exit_code in (0, 1), result.output
     registration = json.loads(result.output)["registrations"][0]
@@ -120,10 +120,10 @@ def test_windows_registrations_upgrade_and_uninstall(monkeypatch, tmp_path):
     assert len(entries) == 2
     assert entries[0]["powershell"] == "& 'C:\\Users\\Fixture O''Brien\\Scripts\\otel-hook.exe' --copilot --event sessionStart"
     assert entries[0]["bash"] == "otel-hook --copilot"
-    result = CliRunner().invoke(hook_cli.cli, ["diagnose", "--agent", "copilot", "--no-global", "--cwd", str(tmp_path)])
+    result = CliRunner().invoke(hook_cli.cli, ["diagnose", "--agent", "copilot", "--no-global", "--cwd", str(tmp_path)], obj=otel_hook)
     assert result.exit_code == 0, result.output
     assert "events registered" in result.output
-    result = CliRunner().invoke(hook_cli.cli, ["uninstall", "--agent", "copilot", "--no-global", "--cwd", str(tmp_path)])
+    result = CliRunner().invoke(hook_cli.cli, ["uninstall", "--agent", "copilot", "--no-global", "--cwd", str(tmp_path)], obj=otel_hook)
     assert result.exit_code == 0, result.output
     assert json.loads(copilot_path.read_bytes())["hooks"] == {"sessionStart": [entries[1]]}
 

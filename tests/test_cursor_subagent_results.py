@@ -7,7 +7,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks.timing import PersistedIdGenerator
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.parsers.cursor import CursorEventAdapter

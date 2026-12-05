@@ -1,7 +1,7 @@
 """SDK regressions for Gemini invocation correlation and session closure."""
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from tests.test_release_review import by_role, runtime as sdk_runtime
 
 runtime = sdk_runtime

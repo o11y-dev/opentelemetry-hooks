@@ -6,14 +6,19 @@ from pathlib import Path
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
+from otel_hooks.runtime.application import RuntimeApplication
 from otel_hooks.capture import CapturePolicy
 from tests import test_release_review as sdk_contracts
 
 
 runtime = sdk_contracts.runtime
-_MAINTAIN_SESSIONS = hook._flush_stale_sessions
-_FINALIZE_SESSION = hook._finalize_session
+def _MAINTAIN_SESSIONS(tracer):
+    return RuntimeApplication._flush_stale_sessions(hook, tracer)
+
+
+def _FINALIZE_SESSION(*args, **kwargs):
+    return RuntimeApplication._finalize_session(hook, *args, **kwargs)
 
 
 def identity(span):

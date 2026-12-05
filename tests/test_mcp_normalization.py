@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
 from otel_hooks import enrichment, lifecycle
 from otel_hooks.capture import CapturePolicy
 

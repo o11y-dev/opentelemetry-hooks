@@ -83,7 +83,7 @@ def test_missing_runtime_does_not_suppress_existing_observers(registrations):
 
 
 def test_duplicate_callback_returns_passive_response_without_state(registrations, monkeypatch, capsys):
-    import otel_hook as hook
+    from tests.runtime_support import app as hook
     managed.register("cursor", "machine", str(registrations))
     with patch.dict(os.environ, {}, clear=True):
         monkeypatch.setattr(hook, "_load_config", lambda: {})
@@ -134,7 +134,7 @@ def test_claude_shared_settings_per_key_precedence_and_allowlist(tmp_path, monke
 
 
 def test_enforced_export_clears_environment_and_local_signal_overrides(monkeypatch, tmp_path):
-    import otel_hook as hook
+    from tests.runtime_support import app as hook
     with patch.dict(os.environ, {}, clear=True):
         monkeypatch.setattr(hook, "_STATE_DIR", str(tmp_path))
         monkeypatch.setattr(hook, "_CAPTURE_POLICY", hook.CapturePolicy())
@@ -149,26 +149,29 @@ def test_enforced_export_clears_environment_and_local_signal_overrides(monkeypat
                          "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=managed-secret",
                          "capture": {"mode": "metadata_only"}, "logs": {"enabled": False}},
         })
-        assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://managed.example"
-        assert "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" not in os.environ
-        assert "OTEL_EXPORTER_OTLP_LOGS_HEADERS" not in os.environ
-        assert os.environ["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=managed-secret"
+        assert hook.environment["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://managed.example"
+        assert "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" not in hook.environment
+        assert "OTEL_EXPORTER_OTLP_LOGS_HEADERS" not in hook.environment
+        assert hook.environment["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=managed-secret"
         assert hook._CAPTURE_POLICY.mode == "metadata_only"
         assert not hook._CAPTURE_POLICY.logs_enabled
 
+        assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://wrong.example"
+        assert os.environ["OTEL_EXPORTER_OTLP_LOGS_HEADERS"] == "Authorization=wrong-secret"
+
 
 def test_enforcement_and_shared_settings_survive_skip_flag(tmp_path, monkeypatch):
-    import otel_hook as hook
+    from tests.runtime_support import app as hook
     path = tmp_path / "config.json"
     path.write_text('{"OTEL_EXPORTER_OTLP_ENDPOINT":"https://local.example"}')
-    with patch.dict(os.environ, {"IDE_OTEL_SKIP_MDM": "true"}, clear=True):
-        monkeypatch.setattr(hook, "_CONFIG_DEFAULT", str(path))
+    with patch.dict(hook.environment, {"IDE_OTEL_SKIP_MDM": "true"}, clear=True):
+        monkeypatch.setenv("IDE_OTEL_CONFIG", str(path))
         monkeypatch.setattr(hook, "_CLI_HOOK_SOURCE", "claude")
         monkeypatch.setattr(hook, "_load_mdm_config", lambda: {
             "enforce_export": True, "claude": {"shared_config": True},
             "capture": {"mode": "metadata_only"}, "logs": {"enabled": False},
         })
-        monkeypatch.setattr(hook, "shared_claude_settings", lambda **kwargs: ({
+        monkeypatch.setattr("otel_hooks.runtime.application.shared_claude_settings", lambda **kwargs: ({
             "OTEL_EXPORTER_OTLP_ENDPOINT": "https://shared.example",
             "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
         }, {"OTEL_EXPORTER_OTLP_ENDPOINT": "/managed/settings.json"}))

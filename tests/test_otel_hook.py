@@ -16,7 +16,7 @@ import pytest
 # ---------------------------------------------------------------------------
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import enrichment_connectors
-import otel_hook
+from tests.runtime_support import app as otel_hook, override
 from otel_hooks import cli as hook_cli
 from otel_hooks import bootstrap
 from otel_hooks import enrichment, identity, workspace
@@ -612,13 +612,13 @@ class TestLoadMdmConfig:
 
     def test_dispatches_to_macos(self):
         with mock.patch("sys.platform", "darwin"):
-            with mock.patch.object(otel_hook, "_load_mdm_config_macos", return_value={"k": "v"}) as m:
+            with mock.patch("otel_hooks.runtime.application._load_mdm_config_macos", return_value={"k": "v"}) as m:
                 assert otel_hook._load_mdm_config() == {"k": "v"}
                 m.assert_called_once()
 
     def test_dispatches_to_windows(self):
         with mock.patch("sys.platform", "win32"):
-            with mock.patch.object(otel_hook, "_load_mdm_config_windows", return_value={"k": "v"}) as m:
+            with mock.patch("otel_hooks.runtime.application._load_mdm_config_windows", return_value={"k": "v"}) as m:
                 assert otel_hook._load_mdm_config() == {"k": "v"}
                 m.assert_called_once()
 
@@ -723,9 +723,9 @@ class TestMdmConfigPrecedence:
             "IDE_OTEL_CAPTURE_TEXT": "true",
         }))
         mdm_config = {"OTEL_SERVICE_NAME": "mdm-enforced-service"}
-        with mock.patch.object(otel_hook, "_CONFIG_DEFAULT", str(config_file)):
+        with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_CONFIG": str(config_file)}):
             with mock.patch.object(otel_hook, "_load_mdm_config", return_value=mdm_config):
-                with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_CONFIG": str(config_file)}, clear=True):
                     result = otel_hook._load_config()
         assert result["OTEL_SERVICE_NAME"] == "mdm-enforced-service"
         assert result["IDE_OTEL_CAPTURE_TEXT"] == "true"
@@ -734,28 +734,28 @@ class TestMdmConfigPrecedence:
         config_file = tmp_path / "otel_config.json"
         config_file.write_text(json.dumps({"OTEL_SERVICE_NAME": "json-service"}))
         mdm_config = {"OTEL_SERVICE_NAME": "mdm-service"}
-        with mock.patch.object(otel_hook, "_CONFIG_DEFAULT", str(config_file)):
+        with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_CONFIG": str(config_file)}):
             with mock.patch.object(otel_hook, "_load_mdm_config", return_value=mdm_config):
-                with mock.patch.dict(os.environ, {"OTEL_SERVICE_NAME": "env-service"}, clear=False):
+                with mock.patch.dict(otel_hook.environment, {"OTEL_SERVICE_NAME": "env-service"}, clear=False):
                     result = otel_hook._load_config()
                     otel_hook._apply_config_env(result)
-                    assert os.environ["OTEL_SERVICE_NAME"] == "env-service"
+                    assert otel_hook.environment["OTEL_SERVICE_NAME"] == "env-service"
 
     def test_mdm_empty_no_effect(self, tmp_path):
         config_file = tmp_path / "otel_config.json"
         config_file.write_text(json.dumps({"OTEL_SERVICE_NAME": "json-service"}))
-        with mock.patch.object(otel_hook, "_CONFIG_DEFAULT", str(config_file)):
+        with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_CONFIG": str(config_file)}):
             with mock.patch.object(otel_hook, "_load_mdm_config", return_value={}):
-                with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_CONFIG": str(config_file)}, clear=True):
                     result = otel_hook._load_config()
         assert result["OTEL_SERVICE_NAME"] == "json-service"
 
     def test_apply_config_skips_underscore_keys(self):
         config = {"_comment_1": "=== Section ===", "OTEL_SERVICE_NAME": "test-svc"}
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(otel_hook.environment, {}, clear=True):
             otel_hook._apply_config_env(config)
-            assert "_comment_1" not in os.environ
-            assert os.environ["OTEL_SERVICE_NAME"] == "test-svc"
+            assert "_comment_1" not in otel_hook.environment
+            assert otel_hook.environment["OTEL_SERVICE_NAME"] == "test-svc"
 
 
 # ── Session & generation key extraction ───────────────────────────────────
@@ -1150,22 +1150,22 @@ class TestRepositoryEnrichment:
 
 class TestDeriveLogsEndpoint:
     def test_explicit_override(self):
-        with mock.patch.dict(os.environ, {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://logs:4317"}):
+        with mock.patch.dict(otel_hook.environment, {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://logs:4317"}):
             assert otel_hook._derive_logs_endpoint() == "http://logs:4317"
 
     def test_replace_traces_with_logs(self):
         env = {
             "OTEL_EXPORTER_OTLP_ENDPOINT": "https://host.com:443/v1/traces",
         }
-        with mock.patch.dict(os.environ, env, clear=False):
+        with mock.patch.dict(otel_hook.environment, env, clear=False):
             # Clear the explicit override if set
-            os.environ.pop("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", None)
+            otel_hook.environment.pop("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", None)
             assert otel_hook._derive_logs_endpoint() == "https://host.com:443/v1/logs"
 
     def test_grpc_passthrough(self):
         env = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4317"}
-        with mock.patch.dict(os.environ, env, clear=False):
-            os.environ.pop("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", None)
+        with mock.patch.dict(otel_hook.environment, env, clear=False):
+            otel_hook.environment.pop("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", None)
             assert otel_hook._derive_logs_endpoint() == "http://localhost:4317"
 
 
@@ -1174,8 +1174,8 @@ class TestDeriveLogsEndpoint:
 
 class TestBatchBuffer:
     def test_append_and_load(self, tmp_path):
-        with mock.patch.object(otel_hook, "_BATCH_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_BATCH_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 otel_hook._append_batch_event("test-gen", "PreToolUse", {"tool_name": "grep"})
                 otel_hook._append_batch_event("test-gen", "PostToolUse", {"tool_name": "grep"})
                 events = otel_hook._load_batch_events("test-gen")
@@ -1184,14 +1184,14 @@ class TestBatchBuffer:
                 assert events[1]["event"] == "PostToolUse"
 
     def test_clear(self, tmp_path):
-        with mock.patch.object(otel_hook, "_BATCH_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_BATCH_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 otel_hook._append_batch_event("test-gen", "PreToolUse", {})
                 otel_hook._clear_batch_events("test-gen")
                 assert otel_hook._load_batch_events("test-gen") == []
 
     def test_load_empty(self, tmp_path):
-        with mock.patch.object(otel_hook, "_BATCH_DIR", str(tmp_path)):
+        with override(otel_hook, "_BATCH_DIR", str(tmp_path)):
             assert otel_hook._load_batch_events("nonexistent") == []
 
 
@@ -1778,7 +1778,7 @@ class TestLocalTracePersistence:
         out_file = str(tmp_path / "spans.jsonl")
         exporter = otel_hook._FileSpanExporter(out_file)
         span = self._make_mock_span()
-        with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
             exporter.export([span])
         assert os.path.exists(out_file)
         with open(out_file) as f:
@@ -1791,7 +1791,7 @@ class TestLocalTracePersistence:
     def test_file_span_exporter_appends_multiple_spans(self, tmp_path):
         out_file = str(tmp_path / "spans.jsonl")
         exporter = otel_hook._FileSpanExporter(out_file)
-        with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
             exporter.export([self._make_mock_span("span-1")])
             exporter.export([self._make_mock_span("span-2")])
         with open(out_file) as f:
@@ -1809,7 +1809,7 @@ class TestLocalTracePersistence:
         matching = self._make_mock_span("matching", session_key="session-1")
         other = self._make_mock_span("other", session_key="session-2")
 
-        with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
             exporter.export([matching, other])
 
         with open(out_file) as f:
@@ -1837,8 +1837,8 @@ class TestLocalTracePersistence:
 
 class TestSessionContext:
     def test_create_and_load(self, tmp_path):
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 ctx = otel_hook._create_session_context("sess-1", {}, "cursor")
                 assert "trace_id" in ctx
                 assert len(ctx["trace_id"]) == 32
@@ -1847,8 +1847,8 @@ class TestSessionContext:
                 assert loaded["trace_id"] == ctx["trace_id"]
 
     def test_clear(self, tmp_path):
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 otel_hook._create_session_context("sess-2", {}, "cursor")
                 otel_hook._clear_session_context("sess-2")
                 assert otel_hook._load_session_context("sess-2") is None
@@ -1858,8 +1858,8 @@ class TestSessionContext:
         assert otel_hook._load_session_context("nonexistent-session") is None
 
     def test_create_uses_upstream_trace_context_when_present(self, tmp_path):
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 ctx = otel_hook._create_session_context(
                     "sess-upstream",
                     {"traceparent": f"00-{'a' * 32}-{'b' * 16}-00", "tracestate": "vendor=value"},
@@ -1872,8 +1872,8 @@ class TestSessionContext:
                 assert ctx["context_origin"] == "upstream"
 
     def test_binds_existing_synthetic_session_to_first_upstream_context(self, tmp_path):
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 ctx = otel_hook._create_session_context("sess-bind", {}, "cursor")
                 assert ctx["context_origin"] == "synthetic"
                 updated = otel_hook._maybe_bind_session_to_upstream_context(
@@ -1889,8 +1889,8 @@ class TestSessionContext:
                 assert loaded["upstream_parent_span_id"] == "e" * 16
 
     def test_create_session_context_requires_confirmed_nested_engine(self, tmp_path):
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 ctx = otel_hook._create_session_context(
                     "sess-engine",
                     {"transcript_path": "/tmp/transcript.jsonl"},
@@ -2000,8 +2000,8 @@ class TestTraceContextSelection:
 
 class TestGenerationContext:
     def test_increments_counter(self, tmp_path):
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with mock.patch.object(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
+            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
                 ctx = otel_hook._create_session_context("sess-adv", {}, "copilot")
                 ctx, gen1 = otel_hook._update_session_context(
                     "sess-adv", lambda latest: otel_hook._new_generation_key("sess-adv", latest),
@@ -2139,7 +2139,7 @@ class TestFlushStaleSessions:
         mock_span.__enter__ = mock.MagicMock(return_value=mock_span)
         mock_span.__exit__ = mock.MagicMock(return_value=False)
 
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
             with mock.patch.object(otel_hook, "_force_flush_provider"):
                 otel_hook._flush_stale_sessions(tracer)
 
@@ -2164,7 +2164,7 @@ class TestFlushStaleSessions:
         sess_file.write_text(json.dumps(ctx))
 
         tracer = mock.MagicMock()
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
             otel_hook._flush_stale_sessions(tracer)
 
         tracer.start_span.assert_not_called()
@@ -2173,7 +2173,7 @@ class TestFlushStaleSessions:
     def test_no_crash_on_missing_dir(self):
         """Should not crash when session directory does not exist."""
         tracer = mock.MagicMock()
-        with mock.patch.object(otel_hook, "_SESSION_DIR", "/nonexistent/path"):
+        with override(otel_hook, "_SESSION_DIR", "/nonexistent/path"):
             otel_hook._flush_stale_sessions(tracer)
         tracer.start_span.assert_not_called()
 
@@ -2187,7 +2187,7 @@ class TestFlushStaleSessions:
         os.utime(str(sess_file), (old_mtime, old_mtime))
 
         tracer = mock.MagicMock()
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
             otel_hook._flush_stale_sessions(tracer)
 
         tracer.start_span.assert_not_called()
@@ -2203,8 +2203,8 @@ class TestFlushStaleSessions:
         os.utime(str(sess_file), (old_mtime, old_mtime))
 
         tracer = mock.MagicMock()
-        with mock.patch.object(otel_hook, "_SESSION_DIR", str(session_dir)):
-            with mock.patch.dict(os.environ, {"IDE_OTEL_STATE_TTL_SECONDS": "0"}):
+        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
+            with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_STATE_TTL_SECONDS": "0"}):
                 otel_hook._flush_stale_sessions(tracer)
 
         tracer.start_span.assert_not_called()
@@ -2575,14 +2575,14 @@ class TestFindExampleConfig:
         """When otel_config.example.json is next to __file__, it is returned."""
         example = tmp_path / "otel_config.example.json"
         example.write_text("{}")
-        monkeypatch.setattr(otel_hook, "__file__", str(tmp_path / "otel_hook.py"))
+        monkeypatch.setattr(otel_hook, "source_file", str(tmp_path / "otel_hook.py"))
         result = otel_hook._find_example_config()
         assert result == str(example)
 
     def test_finds_file_in_sys_prefix_share(self, monkeypatch, tmp_path):
         """Falls back to {sys.prefix}/share/opentelemetry-hooks/ when not beside __file__."""
         # Point __file__ to a directory that has NO example config beside it.
-        monkeypatch.setattr(otel_hook, "__file__", str(tmp_path / "no_example" / "otel_hook.py"))
+        monkeypatch.setattr(otel_hook, "source_file", str(tmp_path / "no_example" / "otel_hook.py"))
         share_dir = tmp_path / "share" / "opentelemetry-hooks"
         share_dir.mkdir(parents=True)
         example = share_dir / "otel_config.example.json"
@@ -2594,7 +2594,7 @@ class TestFindExampleConfig:
 
     def test_returns_empty_when_not_found(self, monkeypatch, tmp_path):
         """Returns '' when the example config cannot be located anywhere."""
-        monkeypatch.setattr(otel_hook, "__file__", str(tmp_path / "no_example" / "otel_hook.py"))
+        monkeypatch.setattr(otel_hook, "source_file", str(tmp_path / "no_example" / "otel_hook.py"))
         monkeypatch.setattr(sys, "prefix", str(tmp_path / "fake_prefix"))
         monkeypatch.setattr(sys, "exec_prefix", str(tmp_path / "fake_exec_prefix"))
         result = otel_hook._find_example_config()
@@ -2608,7 +2608,7 @@ class TestLoadConfigWithFindExampleConfig:
         example.write_text(json.dumps({"OTEL_SERVICE_NAME": "example-svc"}))
         config_path = tmp_path / "subdir" / "otel_config.json"
 
-        monkeypatch.setattr(otel_hook, "_CONFIG_DEFAULT", str(config_path))
+        monkeypatch.setattr(otel_hook, "_HOOK_DIR", str(config_path.parent))
         monkeypatch.setattr(otel_hook, "_find_example_config", lambda: str(example))
         monkeypatch.setattr(otel_hook, "_load_mdm_config", lambda: {})
         monkeypatch.delenv("IDE_OTEL_CONFIG", raising=False)
@@ -2621,7 +2621,7 @@ class TestLoadConfigWithFindExampleConfig:
         """When no example config can be found, _load_config returns {}."""
         config_path = tmp_path / "otel_config.json"
 
-        monkeypatch.setattr(otel_hook, "_CONFIG_DEFAULT", str(config_path))
+        monkeypatch.setattr(otel_hook, "_HOOK_DIR", str(config_path.parent))
         monkeypatch.setattr(otel_hook, "_find_example_config", lambda: "")
         monkeypatch.setattr(otel_hook, "_load_mdm_config", lambda: {})
         monkeypatch.delenv("IDE_OTEL_CONFIG", raising=False)
@@ -2829,7 +2829,7 @@ class TestEventEnrichmentAttributes:
             "sandbox_policy": "strict",
             "tool_choice": "required",
             "tool_decision": "auto",
-        })
+        }, capture_policy=otel_hook.CapturePolicy(user_identity=True))
         assert attrs["user.id"] == "user-1"
         assert attrs["user.email"] == "user@example.com"
         assert attrs["o11y.client.permission_mode"] == "acceptEdits"
@@ -2846,7 +2846,7 @@ class TestEventEnrichmentAttributes:
         attrs = enrichment._collect_event_enrichment_attributes({
             "id": "response-123",
             "user": {"id": "user-1", "email": "user@example.com"},
-        })
+        }, capture_policy=otel_hook.CapturePolicy(user_identity=True))
         assert attrs["user.id"] == "user-1"
         assert attrs["user.email"] == "user@example.com"
 
@@ -2862,7 +2862,7 @@ class TestEventEnrichmentAttributes:
                 "sandbox_mode": "workspace-write",
             },
             session_ctx={"vcs.repository.name": "opentelemetry-hooks"},
-        )
+         capture_policy=otel_hook.CapturePolicy(user_identity=True))
         assert span.attrs["user.id"] == "user-1"
         assert span.attrs["o11y.client.permission_mode"] == "acceptEdits"
         assert span.attrs["o11y.client.sandbox.mode"] == "workspace-write"
@@ -2981,7 +2981,7 @@ class TestModelAttributionFallback:
     def test_model_from_data_field(self):
         """Model is taken directly from the event data when present."""
         span = mock.MagicMock()
-        enrichment._apply_genai_semconv(span, "SubagentStop", {"model": "claude-3-7-sonnet"}, "claude", capture_policy=otel_hook._CAPTURE_POLICY)
+        enrichment._apply_genai_semconv(span, "SubagentStop", {"model": "claude-3-7-sonnet"}, "claude", capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "claude-3-7-sonnet"
 
@@ -2989,7 +2989,7 @@ class TestModelAttributionFallback:
         """When event data has no model, fall back to session_ctx['last_known_model']."""
         span = mock.MagicMock()
         session_ctx = {"last_known_model": "claude-3-5-haiku"}
-        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx=session_ctx, capture_policy=otel_hook._CAPTURE_POLICY)
+        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx=session_ctx, capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "claude-3-5-haiku"
 
@@ -2997,7 +2997,7 @@ class TestModelAttributionFallback:
         """When neither data nor session_ctx has a model, fall back to batch_model."""
         span = mock.MagicMock()
         enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude",
-                                       session_ctx={}, batch_model="claude-opus-4", capture_policy=otel_hook._CAPTURE_POLICY)
+                                       session_ctx={}, batch_model="claude-opus-4", capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "claude-opus-4"
 
@@ -3006,7 +3006,7 @@ class TestModelAttributionFallback:
         monkeypatch.setenv("CLAUDE_MODEL", "claude-3-haiku-20240307")
         monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
         span = mock.MagicMock()
-        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx={}, capture_policy=otel_hook._CAPTURE_POLICY)
+        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx={}, capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "claude-3-haiku-20240307"
 
@@ -3015,7 +3015,7 @@ class TestModelAttributionFallback:
         monkeypatch.delenv("CLAUDE_MODEL", raising=False)
         monkeypatch.setenv("ANTHROPIC_MODEL", "claude-3-sonnet-20240229")
         span = mock.MagicMock()
-        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx={}, capture_policy=otel_hook._CAPTURE_POLICY)
+        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx={}, capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "claude-3-sonnet-20240229"
 
@@ -3024,7 +3024,7 @@ class TestModelAttributionFallback:
         span = mock.MagicMock()
         session_ctx = {"last_known_model": "old-model"}
         enrichment._apply_genai_semconv(span, "SubagentStop", {"model": "new-model"}, "claude",
-                                       session_ctx=session_ctx, capture_policy=otel_hook._CAPTURE_POLICY)
+                                       session_ctx=session_ctx, capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "new-model"
 
@@ -3033,7 +3033,7 @@ class TestModelAttributionFallback:
         span = mock.MagicMock()
         session_ctx = {"last_known_model": "session-model"}
         enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude",
-                                       session_ctx=session_ctx, batch_model="batch-model", capture_policy=otel_hook._CAPTURE_POLICY)
+                                       session_ctx=session_ctx, batch_model="batch-model", capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "session-model"
 
@@ -3042,7 +3042,7 @@ class TestModelAttributionFallback:
         monkeypatch.delenv("CLAUDE_MODEL", raising=False)
         monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
         span = mock.MagicMock()
-        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx={}, capture_policy=otel_hook._CAPTURE_POLICY)
+        enrichment._apply_genai_semconv(span, "SubagentStop", {}, "claude", session_ctx={}, capture_policy=otel_hook._CAPTURE_POLICY, configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert "gen_ai.request.model" not in attrs
 
@@ -3061,7 +3061,7 @@ class TestModelAttributionFallback:
              "claude",
             session_ctx=session_ctx,
             capture_policy=otel_hook._CAPTURE_POLICY,
-        )
+         configured_model=otel_hook.models.configured_model)
         attrs = self._attrs(span)
         assert attrs.get("gen_ai.request.model") == "claude-3-7-sonnet-20250219"
 
@@ -3164,7 +3164,7 @@ class TestSetupCodex:
         assert hooks_path.is_file()
         assert config_path.is_file()
         doc = json.loads(hooks_path.read_text())
-        assert set(otel_hook._CODEX_EVENTS).issubset(doc["hooks"])
+        assert set(hook_cli._CODEX_EVENTS).issubset(doc["hooks"])
         hook = doc["hooks"]["PostToolUse"][0]["hooks"][0]
         assert hook["command"] == "otel-hook --codex"
         assert "env" not in hook
