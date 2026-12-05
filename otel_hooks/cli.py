@@ -3,7 +3,6 @@ import glob
 import json
 import os
 import re
-import shlex
 import shutil
 import sys
 import time
@@ -12,60 +11,28 @@ from typing import Optional
 import click
 
 from otel_hooks.parsers.common import _safe_bool
-from otel_hooks.parsers.events import _CODEX_EVENTS, _COPILOT_EVENTS, _WINDSURF_EVENT_ALIASES, _ANTIGRAVITY_NATIVE_EVENTS
 from otel_hooks.workspace import _find_repo_root
 
 
 # ---------------------------------------------------------------------------
 # Setup CLI: per-agent event lists
 # ---------------------------------------------------------------------------
-_CURSOR_EVENTS = [
-    "sessionStart", "sessionEnd", "subagentStart", "subagentStop",
-    "preToolUse", "postToolUse", "postToolUseFailure",
-    "beforeShellExecution", "afterShellExecution",
-    "beforeMCPExecution", "afterMCPExecution",
-    "beforeReadFile", "afterFileEdit",
-    "beforeSubmitPrompt", "stop",
-    "preCompact", "beforeTabFileRead", "afterTabFileEdit",
-    "afterAgentResponse", "afterAgentThought", "workspaceOpen",
-]
-
-_CLAUDE_EVENTS = [
-    "SessionStart", "SessionEnd", "SubagentStart", "SubagentStop",
-    "PreToolUse", "PostToolUse", "PostToolUseFailure",
-    "UserPromptSubmit", "PreCompact", "PostCompact", "Stop",
-    "PermissionRequest", "PermissionDenied", "Notification", "StopFailure",
-    "Setup", "InstructionsLoaded", "UserPromptExpansion", "MessageDisplay",
-    "PostToolBatch", "TaskCreated", "TaskCompleted", "TeammateIdle",
-    "ConfigChange", "CwdChanged", "DirectoryAdded", "WorktreeRemove",
-    "PreModelSwitch", "PostModelSwitch", "Elicitation", "ElicitationResult",
-]
-# WorktreeCreate replaces git worktree creation; FileChanged installs watchers.
-# Neither belongs in an automatically installed telemetry observer.
-_CLAUDE_MATCHER_EVENTS = {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
-
-
-_GEMINI_EVENTS = [
-    "SessionStart", "SessionEnd", "BeforeAgent", "AfterAgent",
-    "BeforeModel", "AfterModel", "BeforeTool", "AfterTool",
-    "BeforeToolSelection", "Notification", "PreCompress",
-]
-_GEMINI_MATCHER_EVENTS = {"BeforeAgent", "AfterAgent", "BeforeModel", "AfterModel", "BeforeTool", "AfterTool"}
-
-_CODEX_MATCHERS = {
-    "SessionStart": "startup|resume|clear|compact",
-    "PreToolUse": "*",
-    "PermissionRequest": "*",
-    "PostToolUse": "*",
-}
-
-# TranscriptReady is accepted, but registration would cause the harness to write
-# full conversation transcripts independently of our content-capture setting.
-_WINDSURF_EVENTS = [event for event in _WINDSURF_EVENT_ALIASES if event != "post_cascade_response_with_transcript"]
-
-# OpenCode plugin — source filename (in plugin/) and destination filename (in plugins/).
-_OPENCODE_PLUGIN_SOURCE_FILENAME = "opencode.ts"
-_OPENCODE_PLUGIN_FILENAME = "otel-hook.ts"
+from .registration.catalog import (
+    PROVIDERS, SUPPORTED_AGENTS,
+    _CODEX_EVENTS as _CODEX_EVENTS, _COPILOT_EVENTS as _COPILOT_EVENTS,
+    _WINDSURF_EVENT_ALIASES as _WINDSURF_EVENT_ALIASES,
+    _ANTIGRAVITY_NATIVE_EVENTS as _ANTIGRAVITY_NATIVE_EVENTS,
+    _CURSOR_EVENTS as _CURSOR_EVENTS, _CLAUDE_EVENTS as _CLAUDE_EVENTS,
+    _CLAUDE_MATCHER_EVENTS as _CLAUDE_MATCHER_EVENTS, _GEMINI_EVENTS as _GEMINI_EVENTS,
+    _GEMINI_MATCHER_EVENTS as _GEMINI_MATCHER_EVENTS, _CODEX_MATCHERS as _CODEX_MATCHERS,
+    _WINDSURF_EVENTS as _WINDSURF_EVENTS,
+    _OPENCODE_PLUGIN_SOURCE_FILENAME as _OPENCODE_PLUGIN_SOURCE_FILENAME,
+    _OPENCODE_PLUGIN_FILENAME as _OPENCODE_PLUGIN_FILENAME,
+)
+from .registration.formats import FORMATS, RegistrationInspection, inspect_document, copilot_command
+from .registration.commands import hook_command, configure_command
+from .registration.service import RegistrationContext, backend as registration_backend, registration_path, available_agents
+from .registration.storage import write_json as write_registration_json
 
 # ---------------------------------------------------------------------------
 # Setup CLI: helpers
@@ -76,22 +43,11 @@ def _resolve_hook_cmd() -> str:
 
 
 def _hook_cmd_for_agent(agent: str) -> str:
-    executable = _resolve_hook_cmd()
-    if sys.platform == "win32":
-        if agent == "copilot":
-            executable = "& '" + executable.replace("'", "''") + "'"
-        else:
-            executable = f'"{executable}"'
-    else:
-        executable = shlex.quote(executable)
-    return f"{executable} --{agent}"
+    return hook_command(agent, _resolve_hook_cmd(), sys.platform)
 
 
 def _is_copilot_hook(hook: dict) -> bool:
-    return any(
-        marker in hook.get(shell, "")
-        for shell in ("bash", "powershell") for marker in ("otel-hook", "otel_hook")
-    )
+    return copilot_command(hook)
 
 
 def _load_json_file(path: str) -> dict:
@@ -105,10 +61,7 @@ def _load_json_file(path: str) -> dict:
 
 
 def _write_json_file(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    write_registration_json(path, data)
 
 
 def _ensure_toml_bool(path: str, section: str, key: str, value: bool) -> None:
@@ -196,27 +149,7 @@ def _remove_toml_key(path: str, section: str, key: str) -> None:
 
 
 def _detect_available_agents() -> list:
-    """Return list of agent names whose home dirs or commands exist."""
-    found = []
-    home = os.path.expanduser("~")
-    if os.path.isdir(os.path.join(home, ".cursor")) or shutil.which("cursor"):
-        found.append("cursor")
-    if os.path.isdir(os.path.join(home, ".claude")) or shutil.which("claude"):
-        found.append("claude")
-    # Copilot: detect via gh CLI or a .github dir in the current working directory
-    if shutil.which("gh") or os.path.isdir(os.path.join(os.getcwd(), ".github")):
-        found.append("copilot")
-    if os.path.isdir(os.path.join(home, ".gemini")) or shutil.which("gemini"):
-        found.append("gemini")
-    if shutil.which("opencode") or os.path.isdir(os.path.join(home, ".config", "opencode")):
-        found.append("opencode")
-    if os.path.isdir(os.path.join(home, ".codeium", "windsurf")) or shutil.which("windsurf"):
-        found.append("windsurf")
-    if os.path.isdir(os.path.join(home, ".codex")) or shutil.which("codex"):
-        found.append("codex")
-    if os.path.isdir(os.path.join(home, ".gemini", "antigravity-cli")) or shutil.which("agy"):
-        found.append("antigravity")
-    return found
+    return available_agents(os.path.expanduser("~"), os.getcwd(), shutil.which)
 
 
 def _find_opencode_plugin_source() -> Optional[str]:
@@ -258,403 +191,83 @@ def _find_opencode_plugin_source() -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def _configure_managed_hook_command(hook: dict, source: str) -> bool:
-    """Stamp a setup-managed hook command with the source-agent CLI flag."""
-    exec_form = sys.platform == "win32" and source == "claude"
-    desired_cmd = _resolve_hook_cmd() if exec_form else _hook_cmd_for_agent(source)
-    changed = False
-    if hook.get("command") != desired_cmd:
-        hook["command"] = desired_cmd
-        changed = True
-    if exec_form:
-        if hook.get("args") != ["--claude"]:
-            hook["args"] = ["--claude"]
-            changed = True
-        if "shell" in hook:
-            del hook["shell"]
-            changed = True
-    elif source == "claude" and "args" in hook:
-        # Converting a managed Windows exec registration back to shell form.
-        del hook["args"]
-        changed = True
-    if source == "codex" and sys.platform == "win32" and hook.get("commandWindows") != desired_cmd:
-        hook["commandWindows"] = desired_cmd
-        changed = True
-    env = hook.get("env")
-    if isinstance(env, dict):
-        next_env = dict(env)
-        next_env.pop("IDE_OTEL_IDE_NAME", None)
-        next_env.pop("IDE_OTEL_HOOK_SOURCE", None)
-        if next_env:
-            if next_env != env:
-                hook["env"] = next_env
-                changed = True
-        else:
-            hook.pop("env", None)
-            changed = True
-    return changed
+    return configure_command(hook, source, executable=_resolve_hook_cmd(), rendered=_hook_cmd_for_agent(source), platform=sys.platform)
+
+
+def _registration_context(global_: bool, cwd: str) -> RegistrationContext:
+    return RegistrationContext(
+        os.path.expanduser("~"), _find_repo_root(cwd), global_, sys.platform,
+        os.getenv("COPILOT_HOME"), _load_json_file, _write_json_file,
+        _hook_cmd_for_agent, _configure_managed_hook_command,
+        _find_opencode_plugin_source, _ensure_toml_bool, _remove_toml_key,
+    )
+
+
+def _registration_inspection(agent: str, path: str) -> RegistrationInspection:
+    if agent == "opencode":
+        return RegistrationInspection(("plugin",) if os.path.isfile(path) else (), int(os.path.isfile(path)))
+    return inspect_document(_load_json_file(path), PROVIDERS[agent])
+
+
+def _setup_registration(agent: str, global_: bool, cwd: str) -> None:
+    try:
+        change = registration_backend(agent, _registration_context(global_, cwd)).setup()
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    if change.plugin_status:
+        unchanged = change.plugin_status == "Already up to date"
+        click.echo(f"  {'·' if unchanged else '✓'} [{agent}] {change.plugin_status} ({change.path})")
+        return
+    if change.feature_path and (change.added or change.updated):
+        click.echo(f"  ✓ [codex] Enabled hooks feature ({change.feature_path})")
+    _log_setup_result(agent, change.path, change.added, change.updated, change.skipped)
 
 
 def setup_cursor(global_: bool = True, cwd: str = ".") -> None:
-    """Register otel-hook in Cursor's hooks.json."""
-    hook_cmd = _resolve_hook_cmd()
-    if global_:
-        hooks_path = os.path.join(os.path.expanduser("~"), ".cursor", "hooks.json")
-    else:
-        repo = _find_repo_root(cwd)
-        hooks_path = os.path.join(repo, ".cursor", "hooks.json")
-
-    doc = _load_json_file(hooks_path)
-    doc.setdefault("version", 1)
-    hooks = doc.setdefault("hooks", {})
-    added, updated, skipped = [], [], []
-
-    for event in _CURSOR_EVENTS:
-        event_hooks = hooks.setdefault(event, [])
-        matches = [h for h in event_hooks if "otel-hook" in h.get("command", "") or "otel_hook" in h.get("command", "")]
-        if matches:
-            changed = False
-            for hook in matches:
-                changed = _configure_managed_hook_command(hook, "cursor") or changed
-            (updated if changed else skipped).append(event)
-        else:
-            hook = {"command": hook_cmd}
-            _configure_managed_hook_command(hook, "cursor")
-            event_hooks.append(hook)
-            added.append(event)
-
-    _write_json_file(hooks_path, doc)
-    _log_setup_result("cursor", hooks_path, added, updated, skipped)
+    """Register the package observer with cursor."""
+    _setup_registration("cursor", global_, cwd)
 
 
 def setup_windsurf(global_: bool = True, cwd: str = ".") -> None:
-    """Register native Cascade hooks (also supported by Devin Desktop)."""
-    hook_cmd = _resolve_hook_cmd()
-    if global_:
-        hooks_path = os.path.join(os.path.expanduser("~"), ".codeium", "windsurf", "hooks.json")
-    else:
-        repo = _find_repo_root(cwd)
-        hooks_path = os.path.join(repo, ".windsurf", "hooks.json")
-        devin_path = os.path.join(repo, ".devin", "hooks.json")
-        if _load_json_file(devin_path).get("hooks"):
-            hooks_path = devin_path
-
-    doc = _load_json_file(hooks_path)
-    hooks = doc.setdefault("hooks", {})
-    added, updated, skipped = [], [], []
-
-    for event in _WINDSURF_EVENTS:
-        event_hooks = hooks.setdefault(event, [])
-        matches = [h for h in event_hooks if "otel-hook" in h.get("command", "") or "otel_hook" in h.get("command", "")]
-        if matches:
-            changed = False
-            for hook in matches:
-                changed = _configure_managed_hook_command(hook, "windsurf") or changed
-            (updated if changed else skipped).append(event)
-        else:
-            hook = {"command": hook_cmd}
-            _configure_managed_hook_command(hook, "windsurf")
-            event_hooks.append(hook)
-            added.append(event)
-
-    _write_json_file(hooks_path, doc)
-    _log_setup_result("windsurf", hooks_path, added, updated, skipped)
+    """Register the package observer with windsurf."""
+    _setup_registration("windsurf", global_, cwd)
 
 
 def setup_antigravity(global_: bool = True, cwd: str = ".") -> None:
-    """Merge the native named-hook group without changing other customizations."""
-    path = (os.path.join(os.path.expanduser("~"), ".gemini", "config", "hooks.json") if global_
-            else os.path.join(_find_repo_root(cwd), ".agents", "hooks.json"))
-    doc = _load_json_file(path)
-    group = doc.setdefault("opentelemetry-hooks", {})
-    if not isinstance(group, dict):
-        raise click.ClickException("opentelemetry-hooks must be a hook-definition object")
-    added, updated, skipped = [], [], []
-    for event in sorted(_ANTIGRAVITY_NATIVE_EVENTS):
-        entries = group.setdefault(event, [])
-        if not isinstance(entries, list):
-            raise click.ClickException(f"{event} must be a list of hook handlers")
-        matcher = event in {"PreToolUse", "PostToolUse"}
-        handlers = [hook for entry in entries for hook in (entry.get("hooks", []) if matcher else [entry])]
-        owned = [hook for hook in handlers if "otel-hook" in hook.get("command", "") or "otel_hook" in hook.get("command", "")]
-        if owned:
-            changed = False
-            for hook in owned:
-                changed = _configure_managed_hook_command(hook, "antigravity") or changed
-            (updated if changed else skipped).append(event)
-        else:
-            hook = {"type": "command", "command": _hook_cmd_for_agent("antigravity")}
-            entries.append({"matcher": "", "hooks": [hook]} if matcher else hook)
-            added.append(event)
-    _write_json_file(path, doc)
-    _log_setup_result("antigravity", path, added, updated, skipped)
+    """Register the package observer with antigravity."""
+    _setup_registration("antigravity", global_, cwd)
 
 
 def setup_claude(global_: bool = True, cwd: str = ".") -> None:
-    """Register otel-hook in Claude Code's settings.json."""
-    hook_cmd = _resolve_hook_cmd()
-    if global_:
-        settings_path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
-    else:
-        repo = _find_repo_root(cwd)
-        settings_path = os.path.join(repo, ".claude", "settings.json")
-
-    settings = _load_json_file(settings_path)
-    hooks = settings.setdefault("hooks", {})
-    added, updated, skipped = [], [], []
-
-    for event in _CLAUDE_EVENTS:
-        event_list = hooks.setdefault(event, [])
-        others, exact = [], []
-        desired_cmd = _hook_cmd_for_agent("claude")
-        for entry in event_list:
-            for h in entry.get("hooks", []):
-                cmd = h.get("command", "")
-                if "otel_hook" in cmd or "otel-hook" in cmd:
-                    (exact if cmd == desired_cmd else others).append(h)
-
-        if exact:
-            changed = False
-            for hook in exact:
-                changed = _configure_managed_hook_command(hook, "claude") or changed
-            (updated if changed else skipped).append(event)
-            continue
-
-        if others:
-            for hook in others:
-                _configure_managed_hook_command(hook, "claude")
-            updated.append(event)
-            continue
-
-        hook = {"type": "command", "command": hook_cmd}
-        _configure_managed_hook_command(hook, "claude")
-        hook_entry: dict = {"hooks": [hook]}
-        if event in _CLAUDE_MATCHER_EVENTS:
-            hook_entry["matcher"] = "*"
-        event_list.append(hook_entry)
-        added.append(event)
-
-    _write_json_file(settings_path, settings)
-    _log_setup_result("claude", settings_path, added, updated, skipped)
+    """Register the package observer with claude."""
+    _setup_registration("claude", global_, cwd)
 
 
 def setup_copilot(cwd: str = ".", global_: bool = False) -> None:
-    """Register otel-hook in GitHub Copilot's otel-hooks.json."""
-    hook_cmd = _hook_cmd_for_agent("copilot")
-    command_key = "powershell" if sys.platform == "win32" else "bash"
-    repo = _find_repo_root(cwd)
-    hooks_path = os.path.join(repo, ".github", "hooks", "otel-hooks.json")
-    if global_:
-        copilot_home = os.getenv("COPILOT_HOME") or os.path.join(os.path.expanduser("~"), ".copilot")
-        hooks_path = os.path.join(copilot_home, "hooks", "otel-hooks.json")
-
-    doc = _load_json_file(hooks_path)
-    doc.setdefault("version", 1)
-    hooks = doc.setdefault("hooks", {})
-    added, updated, skipped = [], [], []
-
-    for event in _COPILOT_EVENTS:
-        # Native Copilot callbacks do not carry hook_event_name.
-        event_cmd = f"{hook_cmd} --event {event}"
-        event_hooks = hooks.setdefault(event, [])
-        plain = [h for h in event_hooks if _is_copilot_hook(h)]
-        if plain:
-            changed = any("timeoutSec" not in h or h.get(command_key) != event_cmd for h in plain)
-            for h in plain:
-                h[command_key] = event_cmd
-                h.setdefault("timeoutSec", 30)
-            (updated if changed else skipped).append(event)
-            continue
-
-        event_hooks.append({"type": "command", command_key: event_cmd, "timeoutSec": 30})
-        added.append(event)
-
-    _write_json_file(hooks_path, doc)
-    _log_setup_result("copilot", hooks_path, added, updated, skipped)
+    """Register the package observer with copilot."""
+    _setup_registration("copilot", global_, cwd)
 
 
 def setup_gemini(global_: bool = True, cwd: str = ".") -> None:
-    """Register otel-hook in Gemini CLI's settings.json."""
-    hook_cmd = _resolve_hook_cmd()
-    if global_:
-        settings_path = os.path.join(os.path.expanduser("~"), ".gemini", "settings.json")
-    else:
-        repo = _find_repo_root(cwd)
-        settings_path = os.path.join(repo, ".gemini", "settings.json")
-
-    settings = _load_json_file(settings_path)
-    hooks = settings.setdefault("hooks", {})
-    added, updated, skipped = [], [], []
-
-    for event in _GEMINI_EVENTS:
-        event_list = hooks.setdefault(event, [])
-        others, exact = [], []
-        desired_cmd = _hook_cmd_for_agent("gemini")
-        for entry in event_list:
-            for h in entry.get("hooks", []):
-                cmd = h.get("command", "")
-                if "otel_hook" in cmd or "otel-hook" in cmd:
-                    (exact if cmd == desired_cmd else others).append(h)
-
-        if exact:
-            changed = False
-            for hook in exact:
-                changed = _configure_managed_hook_command(hook, "gemini") or changed
-            (updated if changed else skipped).append(event)
-            continue
-
-        if others:
-            for hook in others:
-                _configure_managed_hook_command(hook, "gemini")
-            updated.append(event)
-            continue
-
-        hook = {"type": "command", "command": hook_cmd, "name": "otel-hook"}
-        _configure_managed_hook_command(hook, "gemini")
-        hook_entry: dict = {"hooks": [hook]}
-        if event in _GEMINI_MATCHER_EVENTS:
-            hook_entry["matcher"] = "*"
-        event_list.append(hook_entry)
-        added.append(event)
-
-    _write_json_file(settings_path, settings)
-    _log_setup_result("gemini", settings_path, added, updated, skipped)
+    """Register the package observer with gemini."""
+    _setup_registration("gemini", global_, cwd)
 
 
 def setup_codex(global_: bool = True, cwd: str = ".") -> None:
-    """Register otel-hook in Codex's hooks.json and enable Codex hooks."""
-    hook_cmd = _resolve_hook_cmd()
-    if global_:
-        codex_dir = os.path.join(os.path.expanduser("~"), ".codex")
-    else:
-        repo = _find_repo_root(cwd)
-        codex_dir = os.path.join(repo, ".codex")
-
-    hooks_path = os.path.join(codex_dir, "hooks.json")
-    config_path = os.path.join(codex_dir, "config.toml")
-    _ensure_toml_bool(config_path, "features", "hooks", True)
-    _remove_toml_key(config_path, "features", "codex_hooks")
-
-    doc = _load_json_file(hooks_path)
-    hooks = doc.setdefault("hooks", {})
-    added, updated, skipped = [], [], []
-
-    for event in _CODEX_EVENTS:
-        timeout = 3 if event in {"SessionEnd", "Interrupt"} else 30
-        event_list = hooks.setdefault(event, [])
-        matcher = _CODEX_MATCHERS.get(event)
-        if event == "SessionStart":
-            # Move only our legacy registration, even if the new one already exists.
-            for entry in list(event_list):
-                if entry.get("matcher") == "startup|resume|clear":
-                    entry["hooks"] = [h for h in entry.get("hooks", []) if not any(token in h.get("command", "") for token in ("otel-hook", "otel_hook"))]
-                    if not entry["hooks"]:
-                        event_list.remove(entry)
-        matches = []
-        for entry in event_list:
-            if matcher is not None and entry.get("matcher", "") != matcher:
-                continue
-            if matcher is None and "matcher" in entry:
-                continue
-            for h in entry.get("hooks", []):
-                cmd = h.get("command", "")
-                if "otel_hook" in cmd or "otel-hook" in cmd:
-                    matches.append(h)
-
-        if matches:
-            changed = False
-            desired_cmd = _hook_cmd_for_agent("codex")
-            for hook in matches:
-                if hook.get("command") != desired_cmd:
-                    hook["command"] = desired_cmd
-                    changed = True
-                if hook.get("type") != "command":
-                    hook["type"] = "command"
-                    changed = True
-                if "timeout" not in hook or (event in {"SessionEnd", "Interrupt"} and hook["timeout"] != timeout):
-                    hook["timeout"] = timeout
-                    changed = True
-                changed = _configure_managed_hook_command(hook, "codex") or changed
-            (updated if changed else skipped).append(event)
-            continue
-
-        hook = {"type": "command", "command": hook_cmd, "timeout": timeout}
-        _configure_managed_hook_command(hook, "codex")
-        hook_entry: dict = {
-            "hooks": [hook]
-        }
-        if matcher is not None:
-            hook_entry["matcher"] = matcher
-        event_list.append(hook_entry)
-        added.append(event)
-
-    _write_json_file(hooks_path, doc)
-    if added or updated:
-        click.echo(f"  ✓ [codex] Enabled hooks feature ({config_path})")
-    _log_setup_result("codex", hooks_path, added, updated, skipped)
+    """Register the package observer with codex."""
+    _setup_registration("codex", global_, cwd)
 
 
 def setup_opencode(global_: bool = True, cwd: str = ".") -> None:
-    """Install the otel-hook TypeScript plugin into OpenCode's plugins directory.
-
-    Global install (default): ~/.config/opencode/plugins/otel-hook.ts
-    Project install:           <repo>/.opencode/plugins/otel-hook.ts
-    """
-    src = _find_opencode_plugin_source()
-    if src is None:
-        raise click.ClickException(
-            "Cannot find plugin/opencode.ts — ensure the opentelemetry-hooks package "
-            "is installed correctly (pip install opentelemetry-hooks)."
-        )
-
-    home = os.path.expanduser("~")
-    if global_:
-        plugins_dir = os.path.join(home, ".config", "opencode", "plugins")
-    else:
-        repo = _find_repo_root(cwd)
-        plugins_dir = os.path.join(repo, ".opencode", "plugins")
-
-    dest = os.path.join(plugins_dir, _OPENCODE_PLUGIN_FILENAME)
-
-    # Check if already installed and identical
-    if os.path.isfile(dest):
-        with open(src, encoding="utf-8") as f:
-            src_content = f.read()
-        with open(dest, encoding="utf-8") as f:
-            dest_content = f.read()
-        if src_content == dest_content:
-            click.echo(f"  · [opencode] Already up to date ({dest})")
-            return
-        # Content differs — update
-        os.makedirs(plugins_dir, exist_ok=True)
-        shutil.copy2(src, dest)
-        click.echo(f"  ✓ [opencode] Updated plugin ({dest})")
-        return
-
-    os.makedirs(plugins_dir, exist_ok=True)
-    shutil.copy2(src, dest)
-    click.echo(f"  ✓ [opencode] Installed plugin ({dest})")
+    """Register the package observer with opencode."""
+    _setup_registration("opencode", global_, cwd)
 
 
 def setup_agent(agent: str, global_: bool = True, cwd: str = ".") -> None:
-    """Dispatcher: configure hooks for a single agent by name."""
-    if agent == "cursor":
-        setup_cursor(global_=global_, cwd=cwd)
-    elif agent == "windsurf":
-        setup_windsurf(global_=global_, cwd=cwd)
-    elif agent == "claude":
-        setup_claude(global_=global_, cwd=cwd)
-    elif agent == "copilot":
-        setup_copilot(cwd=cwd, global_=global_)
-    elif agent == "gemini":
-        setup_gemini(global_=global_, cwd=cwd)
-    elif agent == "codex":
-        setup_codex(global_=global_, cwd=cwd)
-    elif agent == "opencode":
-        setup_opencode(global_=global_, cwd=cwd)
-    elif agent == "antigravity":
-        setup_antigravity(global_=global_, cwd=cwd)
-    else:
+    """Configure one catalogued agent through its compatibility wrapper."""
+    if agent not in PROVIDERS:
         raise ValueError(f"Unknown agent: {agent}")
+    globals()[f"setup_{agent}"](global_=global_, cwd=cwd)
 
 
 def _log_setup_result(agent: str, path: str, added: list, updated: list, skipped: list) -> None:
@@ -712,7 +325,7 @@ def cli(ctx: click.Context, hook_source: Optional[str], hook_event: Optional[str
 @cli.command("setup")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(["cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode", "antigravity"]),
+    type=click.Choice(list(SUPPORTED_AGENTS)),
     multiple=True,
     help="Agent to configure. Omit to auto-detect all available agents.",
 )
@@ -737,63 +350,25 @@ def setup_cmd(agents: tuple, global_: bool, cwd: str) -> None:
         raise SystemExit(1)
 
 
-_SUPPORTED_AGENTS = ("cursor", "windsurf", "claude", "copilot", "gemini", "codex", "opencode", "antigravity")
+_SUPPORTED_AGENTS = SUPPORTED_AGENTS
 
 
 def _agent_config_paths(global_: bool, cwd: str) -> dict[str, str]:
-    home = os.path.expanduser("~")
-    repo_root = _find_repo_root(cwd)
-    return {
-        "cursor": os.path.join(home, ".cursor", "hooks.json") if global_ else os.path.join(repo_root, ".cursor", "hooks.json"),
-        "windsurf": os.path.join(home, ".codeium", "windsurf", "hooks.json") if global_ else (
-            os.path.join(repo_root, ".devin", "hooks.json") if _load_json_file(os.path.join(repo_root, ".devin", "hooks.json")).get("hooks")
-            else os.path.join(repo_root, ".windsurf", "hooks.json")
-        ),
-        "claude": os.path.join(home, ".claude", "settings.json") if global_ else os.path.join(repo_root, ".claude", "settings.json"),
-        "copilot": os.path.join(os.getenv("COPILOT_HOME") or os.path.join(home, ".copilot"), "hooks", "otel-hooks.json") if global_ else os.path.join(repo_root, ".github", "hooks", "otel-hooks.json"),
-        "gemini": os.path.join(home, ".gemini", "settings.json") if global_ else os.path.join(repo_root, ".gemini", "settings.json"),
-        "codex": os.path.join(home, ".codex", "hooks.json") if global_ else os.path.join(repo_root, ".codex", "hooks.json"),
-        "opencode": (
-            os.path.join(home, ".config", "opencode", "plugins", _OPENCODE_PLUGIN_FILENAME)
-            if global_
-            else os.path.join(repo_root, ".opencode", "plugins", _OPENCODE_PLUGIN_FILENAME)
-        ),
-        "antigravity": (os.path.join(home, ".gemini", "config", "hooks.json") if global_
-                        else os.path.join(repo_root, ".agents", "hooks.json")),
-    }
+    context = _registration_context(global_, cwd)
+    return {agent: registration_path(agent, context) for agent in PROVIDERS}
 
 
 def _registration_hooks(agent: str, doc: dict) -> dict:
-    if agent != "antigravity":
-        return doc.get("hooks", {})
     hooks = {}
-    for group in doc.values():
-        if isinstance(group, dict) and group.get("enabled") is not False:
-            for event, entries in group.items():
-                if isinstance(entries, list):
-                    hooks.setdefault(event, []).extend(entries)
+    for container in FORMATS[PROVIDERS[agent].format].containers(doc, enabled_only=True):
+        for event, entries in container.items():
+            if isinstance(entries, list):
+                hooks.setdefault(event, []).extend(entries)
     return hooks
 
 
 def _registered_hook_events(agent: str, path: str) -> list[str]:
-    if agent == "opencode":
-        return ["plugin"] if os.path.isfile(path) else []
-    if not os.path.exists(path):
-        return []
-    doc = _load_json_file(path)
-    hooks = _registration_hooks(agent, doc)
-    enabled = set()
-    for event_name, entries in hooks.items():
-        for entry in entries if isinstance(entries, list) else []:
-            for field in ("command", "bash", "powershell"):
-                command = entry.get(field, "")
-                if "otel-hook" in command or "otel_hook" in command:
-                    enabled.add(event_name)
-            for nested in entry.get("hooks", []):
-                command = nested.get("command", "")
-                if "otel-hook" in command or "otel_hook" in command:
-                    enabled.add(event_name)
-    return sorted(enabled)
+    return list(_registration_inspection(agent, path).enabled_events)
 
 
 def _pending_state_summary(runtime) -> dict:
@@ -1068,37 +643,18 @@ def doctor_cmd(ctx: click.Context, agents: tuple, global_: bool, cwd: str, json_
 @click.option("--cwd", default=".")
 def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
     """Show hook registration status for each agent."""
-    targets = list(agents) or list(_SUPPORTED_AGENTS)
     paths = _agent_config_paths(global_, cwd)
-
-    for agent in targets:
+    for agent in list(agents) or list(_SUPPORTED_AGENTS):
         path = paths[agent]
         if agent == "opencode":
-            if os.path.isfile(path):
-                click.echo(f"  ✓ [opencode] Plugin installed ({path})")
-            else:
-                click.echo(f"  · [opencode] Not installed ({path})")
-            continue
-        if not os.path.exists(path):
+            installed = bool(_registration_inspection(agent, path).enabled_events)
+            click.echo(f"  {'✓' if installed else '·'} [opencode] {'Plugin installed' if installed else 'Not installed'} ({path})")
+        elif not os.path.exists(path):
             click.echo(f"  · [{agent}] Not found ({path})")
-            continue
-        doc = _load_json_file(path)
-        hooks = _registration_hooks(agent, doc)
-        count = 0
-        for entries in hooks.values():
-            for entry in (entries if isinstance(entries, list) else []):
-                # cursor: {"command": "otel-hook"}
-                if "otel-hook" in entry.get("command", "") or "otel_hook" in entry.get("command", ""):
-                    count += 1
-                # copilot: {"bash": "otel-hook"}
-                if _is_copilot_hook(entry):
-                    count += 1
-                # claude/gemini: {"hooks": [{"command": "otel-hook"}]}
-                for h in entry.get("hooks", []):
-                    if "otel-hook" in h.get("command", "") or "otel_hook" in h.get("command", ""):
-                        count += 1
-        status = f"{count} events registered" if count else "not registered"
-        click.echo(f"  {'✓' if count else '·'} [{agent}] {status} ({path})")
+        else:
+            count = _registration_inspection(agent, path).handler_count
+            status = f"{count} events registered" if count else "not registered"
+            click.echo(f"  {'✓' if count else '·'} [{agent}] {status} ({path})")
 
 
 @cli.command("uninstall")
@@ -1111,151 +667,15 @@ def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
 @click.option("--global/--no-global", "global_", default=True)
 @click.option("--cwd", default=".")
 def uninstall_cmd(agents: tuple, global_: bool, cwd: str) -> None:
-    """Remove otel-hook entries from agent configs."""
-    home = os.path.expanduser("~")
+    """Remove only owned package handlers from each selected agent."""
+    context = _registration_context(global_, cwd)
+    paths = _agent_config_paths(global_, cwd)
     for agent in agents:
-        if agent == "antigravity":
-            path = _agent_config_paths(global_, cwd)[agent]
-            doc = _load_json_file(path)
-            removed = 0
-            for name, group in list(doc.items()):
-                if not isinstance(group, dict):
-                    continue
-                for event in _ANTIGRAVITY_NATIVE_EVENTS:
-                    entries = group.get(event)
-                    if not isinstance(entries, list):
-                        continue
-                    surviving = []
-                    for entry in entries:
-                        if "hooks" in entry:
-                            handlers = entry["hooks"]
-                            retained = [h for h in handlers if "otel-hook" not in h.get("command", "") and "otel_hook" not in h.get("command", "")]
-                            removed += len(handlers) - len(retained)
-                            if retained:
-                                surviving.append({**entry, "hooks": retained})
-                        elif "otel-hook" in entry.get("command", "") or "otel_hook" in entry.get("command", ""):
-                            removed += 1
-                        else:
-                            surviving.append(entry)
-                    if surviving:
-                        group[event] = surviving
-                    else:
-                        group.pop(event)
-                if not group:
-                    doc.pop(name)
-            if removed:
-                _write_json_file(path, doc)
-            click.echo(f"  {'✓' if removed else '·'} [antigravity] Removed {removed} entries ({path})")
-            continue
-
-        if agent == "opencode":
-            path = (
-                os.path.join(home, ".config", "opencode", "plugins", _OPENCODE_PLUGIN_FILENAME)
-                if global_ else
-                os.path.join(_find_repo_root(cwd), ".opencode", "plugins", _OPENCODE_PLUGIN_FILENAME)
-            )
-            if os.path.isfile(path):
-                os.remove(path)
-                click.echo(f"  ✓ [opencode] Removed plugin ({path})")
-            else:
-                click.echo(f"  · [opencode] Not installed ({path})")
-            continue
-
-        elif agent == "cursor":
-            path = os.path.join(home, ".cursor", "hooks.json") if global_ else os.path.join(_find_repo_root(cwd), ".cursor", "hooks.json")
-            doc = _load_json_file(path)
-            hooks = doc.get("hooks", {})
-            removed = 0
-            for event in list(hooks.keys()):
-                before = len(hooks[event])
-                hooks[event] = [h for h in hooks[event] if "otel-hook" not in h.get("command", "") and "otel_hook" not in h.get("command", "")]
-                removed += before - len(hooks[event])
-                if not hooks[event]:
-                    del hooks[event]
-            if removed:
-                _write_json_file(path, doc)
-            click.echo(f"  {'✓' if removed else '·'} [cursor] Removed {removed} entries ({path})")
-
-        elif agent == "claude":
-            path = os.path.join(home, ".claude", "settings.json") if global_ else os.path.join(_find_repo_root(cwd), ".claude", "settings.json")
-            settings = _load_json_file(path)
-            hooks = settings.get("hooks", {})
-            removed = 0
-            for event in list(hooks.keys()):
-                new_list = []
-                for entry in hooks[event]:
-                    surviving = [h for h in entry.get("hooks", []) if "otel-hook" not in h.get("command", "") and "otel_hook" not in h.get("command", "")]
-                    if surviving:
-                        entry["hooks"] = surviving
-                        new_list.append(entry)
-                    else:
-                        removed += 1
-                hooks[event] = new_list
-                if not hooks[event]:
-                    del hooks[event]
-            if removed:
-                _write_json_file(path, settings)
-            click.echo(f"  {'✓' if removed else '·'} [claude] Removed {removed} entries ({path})")
-
-        elif agent == "copilot":
-            path = _agent_config_paths(global_, cwd)["copilot"]
-            doc = _load_json_file(path)
-            hooks = doc.get("hooks", {})
-            removed = 0
-            for event in list(hooks.keys()):
-                before = len(hooks[event])
-                hooks[event] = [h for h in hooks[event] if not _is_copilot_hook(h)]
-                removed += before - len(hooks[event])
-                if not hooks[event]:
-                    del hooks[event]
-            if removed:
-                _write_json_file(path, doc)
-            click.echo(f"  {'✓' if removed else '·'} [copilot] Removed {removed} entries ({path})")
-
-        elif agent == "gemini":
-            path = os.path.join(home, ".gemini", "settings.json") if global_ else os.path.join(_find_repo_root(cwd), ".gemini", "settings.json")
-            settings = _load_json_file(path)
-            hooks = settings.get("hooks", {})
-            removed = 0
-            for event in list(hooks.keys()):
-                new_list = []
-                for entry in hooks[event]:
-                    surviving = [h for h in entry.get("hooks", []) if "otel-hook" not in h.get("command", "") and "otel_hook" not in h.get("command", "")]
-                    if surviving:
-                        entry["hooks"] = surviving
-                        new_list.append(entry)
-                    else:
-                        removed += 1
-                hooks[event] = new_list
-                if not hooks[event]:
-                    del hooks[event]
-            if removed:
-                _write_json_file(path, settings)
-            click.echo(f"  {'✓' if removed else '·'} [gemini] Removed {removed} entries ({path})")
-
-        elif agent == "codex":
-            path = os.path.join(home, ".codex", "hooks.json") if global_ else os.path.join(_find_repo_root(cwd), ".codex", "hooks.json")
-            doc = _load_json_file(path)
-            hooks = doc.get("hooks", {})
-            removed = 0
-            for event in list(hooks.keys()):
-                new_list = []
-                for entry in hooks[event]:
-                    before = len(entry.get("hooks", []))
-                    surviving = [
-                        h for h in entry.get("hooks", [])
-                        if "otel-hook" not in h.get("command", "") and "otel_hook" not in h.get("command", "")
-                    ]
-                    removed += before - len(surviving)
-                    if surviving:
-                        entry["hooks"] = surviving
-                        new_list.append(entry)
-                hooks[event] = new_list
-                if not hooks[event]:
-                    del hooks[event]
-            if removed:
-                _write_json_file(path, doc)
-            click.echo(f"  {'✓' if removed else '·'} [codex] Removed {removed} entries ({path})")
+        change = registration_backend(agent, context, path=paths[agent]).remove()
+        if change.plugin_status:
+            click.echo(f"  {'✓' if change.removed else '·'} [{agent}] {change.plugin_status} ({change.path})")
+        else:
+            click.echo(f"  {'✓' if change.removed else '·'} [{agent}] Removed {change.removed} entries ({change.path})")
 
 
 def run_cli(runtime=None) -> None:
