@@ -8,25 +8,29 @@ facts and stable replay identities are preserved. See the
 
 ## Candidate verification
 
-Candidate source: [`00b9c52`](https://github.com/o11y-dev/opentelemetry-hooks/commit/00b9c52e88e41b01139e9c0d0b17f4e70ee5283f).
+Candidate source: [`bf7933b`](https://github.com/o11y-dev/opentelemetry-hooks/commit/bf7933bce66ec6fc33b8e695822bad2af4a62f75).
 
 | Verification | Result |
 |---|---|
-| Python suite with OpenTelemetry SDK 1.46.1 | 1,610 passed; three platform skips |
+| Python suite with OpenTelemetry SDK 1.46.1 | 1,618 passed; three platform skips |
 | Lint and Bun contracts | Passed; four Bun tests |
-| SDK compatibility | 847 targeted checks passed on SDK 1.46.0; focused identity, isolation and delivery checks also passed on 1.45.3 |
+| SDK compatibility | 852 targeted checks passed on SDK 1.46.0; focused identity, isolation and delivery checks also passed on 1.45.3 |
 | Runtime replay parity | All 48 cases across eight adapters, three capture modes and both delivery modes matched responses, state and telemetry: 501 spans and 192 logs |
 | Model and delivery regressions | Passed on SDK 1.45.3, 1.46.0 and 1.46.1: operation identity, child correlation, durable callbacks, provider isolation and stable retries |
-| Captured native callback replay | Passed on installed SDK 1.46.0: recorded ancestry, original observation facts and resolved model attribution |
+| Captured native callback replay | Passed on installed SDK 1.46.0: recorded ancestry, an original tool-input hash and resolved model attribution |
 | Runtime performance checks | Latency and memory checks passed; encoded OTLP sizes unchanged; CLI help does not load the SDK |
 | Wheel/source builds, package metadata and RECORD | Passed |
-| Packaged runtime and installed assets | Source hashes matched: 59 Python/TypeScript assets, 56 runtime files and 97 packaged source assets |
+| Packaged runtime and installed assets | Source hashes matched: 58 Python/TypeScript assets, 55 runtime files and 96 packaged source assets |
 | Installed 0.15.0 upgrade matrix | All 15 scenarios passed |
 | Fresh installation, upgrade and rollback | Passed; configuration and unrelated registrations preserved |
 | Span-only install without the optional logging package | Passed on SDK 1.46.0: eight authenticated schema 3 spans, no logs |
 | Hash-locked managed Linux bundle | Offline installation passed on SDK 1.45.1; eight schema 3 spans and no logs |
-| [PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47485481405) | All six jobs passed |
-| [Push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47485476705) | All six jobs passed |
+| [PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47537770468) | All six jobs passed |
+| [Push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47537765725) | All six jobs passed |
+
+Runtime replay, installed-package and recorded-callback checks use
+[`e0a9e9a`](https://github.com/o11y-dev/opentelemetry-hooks/commit/e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9).
+Runtime code is identical in the candidate.
 
 Runtime checks at
 [`4d540ec`](https://github.com/o11y-dev/opentelemetry-hooks/commit/4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18)
@@ -43,7 +47,7 @@ Antigravity checks use
 [`bc5903f`](https://github.com/o11y-dev/opentelemetry-hooks/commit/bc5903fc533d9795a93a6e0a69216db3249cc676)
 and SDK 1.45.3. Cursor Auto model observations use
 [`6d84b94`](https://github.com/o11y-dev/opentelemetry-hooks/commit/6d84b947913e0a4447ea1f20f2279e180ca58259)
-and SDK 1.46.0; candidate recorded callback replay uses `4d540ec`. Current
+and SDK 1.46.0; candidate recorded callback replay uses `e0a9e9a`. Current
 automated candidate checks are recorded separately above. Unverified native
 obligations are excluded from passed-case counts.
 

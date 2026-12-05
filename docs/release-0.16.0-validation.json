@@ -1,7 +1,7 @@
 {
   "candidate_version": "0.16.0",
   "schema_version": 3,
-  "source_commit": "00b9c52e88e41b01139e9c0d0b17f4e70ee5283f",
+  "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
   "release_ready": false,
   "defaults": {
     "capture_mode": "metadata_only",
@@ -11,9 +11,9 @@
     "python_suite": {
       "sdk_version": "1.46.1",
       "status": "passed",
-      "passed": 1610,
+      "passed": 1618,
       "skipped": 3,
-      "source_commit": "00b9c52e88e41b01139e9c0d0b17f4e70ee5283f"
+      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
     },
     "lint": "passed",
     "bun_contract_tests": {
@@ -25,7 +25,8 @@
     "installed_assets_match_source": true,
     "installed_upgrade_scenarios": {
       "status": "passed",
-      "passed": 15
+      "passed": 15,
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
     },
     "fresh_install_upgrade_and_rollback": "passed",
     "config_and_unrelated_registrations_preserved": true,
@@ -36,7 +37,7 @@
       "log_count": 0,
       "schema_version": 3,
       "status": "passed",
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18"
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
     },
     "optional_logs": {
       "sdk_versions": [
@@ -52,16 +53,16 @@
     },
     "ci": {
       "pull_request": {
-        "run_id": 47485481405,
+        "run_id": 47537770468,
         "status": "passed",
         "jobs_passed": 6,
-        "source_commit": "00b9c52e88e41b01139e9c0d0b17f4e70ee5283f"
+        "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
       },
       "push": {
-        "run_id": 47485476705,
+        "run_id": 47537765725,
         "status": "passed",
         "jobs_passed": 6,
-        "source_commit": "00b9c52e88e41b01139e9c0d0b17f4e70ee5283f"
+        "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
       }
     },
     "model_and_delivery_regression": {
@@ -87,28 +88,28 @@
         "transactional_snapshot_acknowledgments",
         "unrelated_registration_preservation"
       ],
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18"
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
     },
-    "packaged_python_and_typescript_files": 59,
-    "installed_runtime_files_matched": 56,
+    "packaged_python_and_typescript_files": 58,
+    "installed_runtime_files_matched": 55,
     "installed_sdk_versions": [
       "1.45.3",
       "1.46.0"
     ],
     "captured_native_callback_replay": {
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
       "sdk_version": "1.46.0",
       "status": "passed",
       "verified": [
         "recorded_trace_ancestry",
-        "original_observation_facts",
+        "original_input_hash_observed",
         "resolved_model_attribution",
         "schema3_metadata_without_logs"
       ]
     },
-    "installed_source_assets_matched": 97,
+    "installed_source_assets_matched": 96,
     "runtime_differential_replay": {
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
       "status": "passed",
       "adapters": 8,
       "cases": 48,
@@ -117,7 +118,7 @@
       "responses_state_and_telemetry_match": true
     },
     "runtime_performance_regression": {
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
       "status": "passed",
       "latency": "passed",
       "peak_memory": "passed",
@@ -125,7 +126,7 @@
       "help_loads_sdk": false
     },
     "managed_linux_bundle": {
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
       "status": "passed",
       "sdk_version": "1.45.1",
       "hash_locked_offline_install": true,
@@ -133,11 +134,12 @@
       "log_count": 0
     },
     "sdk_compatibility": {
-      "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
       "sdk_version": "1.46.0",
       "status": "passed",
-      "passed": 847
-    }
+      "passed": 852
+    },
+    "packaging_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
   },
   "native_canaries": {
     "supported_cases_passed": 53,
@@ -253,7 +255,7 @@
         "limits": [
           "Complete native end-to-end lifecycle and background completion remain unverified for the candidate."
         ],
-        "candidate_replay_source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
+        "candidate_replay_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
         "auto_model_attribution": {
           "status": "passed",
           "native_observations": 7,
