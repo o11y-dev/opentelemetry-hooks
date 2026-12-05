@@ -2,7 +2,7 @@
 import json
 import math
 
-from .events import _CANONICAL_EVENT
+from ..events import _CANONICAL_EVENT
 from .base import BaseParser
 
 

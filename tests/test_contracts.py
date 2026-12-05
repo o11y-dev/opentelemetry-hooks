@@ -16,6 +16,8 @@ from tests.runtime_support import app as otel_hook
 from otel_hooks import enrichment
 from otel_hooks import workspace
 from otel_hooks import cli as hook_cli
+from otel_hooks.parsers import get_parser
+from otel_hooks.registration.catalog import PROVIDERS
 
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.identity import _get_event_name
@@ -100,7 +102,8 @@ def test_sanitized_provider_contract_fixture(fixture_path, monkeypatch):
 def test_capability_manifest_matches_provider_adapters():
     manifest = json.loads((FIXTURE_DIR / "capabilities.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == 1
-    assert set(manifest["providers"]) == set(otel_hook._PROVIDER_EVENT_ADAPTERS)
+    assert set(manifest["providers"]) == set(PROVIDERS)
+    assert all(get_parser(provider).provider == provider for provider in manifest["providers"])
     assert all("conversation" in capabilities for capabilities in manifest["providers"].values())
 
 

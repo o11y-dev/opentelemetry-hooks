@@ -7,6 +7,7 @@ import pytest
 
 from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
+from otel_hooks.model_identity import effective_model_provider, remember_model_observation
 from tests import test_release_review as sdk_contracts
 
 
@@ -153,7 +154,7 @@ def test_generation_waits_for_native_model_and_freezes_on_first_export(runtime, 
     send('AfterAgent', 30)
     original = sdk_contracts.by_role(exporter, 'generation')[-1]
     assert original.attributes['gen_ai.request.model'] == MODEL_A
-    hook._update_session_context('s', lambda state: hook.enrichment.remember_model_observation(state, {'model': MODEL_B}))
+    hook._update_session_context('s', lambda state: remember_model_observation(state, {'model': MODEL_B}))
     set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     if batch:
         assert hook._flush_generation(tracer, 's_gen_1', hook._load_session_context('s'), 'gemini')
@@ -241,27 +242,27 @@ def test_stale_branch_model_expires_with_the_session_correlation_ttl(runtime, mo
 @pytest.mark.parametrize('agent', [['child'], {'id': 'child'}])
 def test_unusual_branch_ids_do_not_break_model_observation(agent):
     state = {'ide': 'cursor'}
-    hook.enrichment.remember_model_observation(state, {'model': MODEL_A, 'agent_id': agent})
-    assert hook.enrichment.effective_model_provider({'agent_id': agent}, state) == (MODEL_A, None, 'session')
-    assert hook.enrichment.effective_model_provider({}, state) == (None, None, None)
+    remember_model_observation(state, {'model': MODEL_A, 'agent_id': agent})
+    assert effective_model_provider({'agent_id': agent}, state) == (MODEL_A, None, 'session')
+    assert effective_model_provider({}, state) == (None, None, None)
 
 
 def test_branch_observation_cache_is_bounded():
     state = {'ide': 'cursor'}
     for number in range(130):
-        hook.enrichment.remember_model_observation(state, {'model': MODEL_A, 'agent_id': f'child-{number}'})
+        remember_model_observation(state, {'model': MODEL_A, 'agent_id': f'child-{number}'})
     assert len(state['model_observations']) == 128
-    assert hook.enrichment.effective_model_provider({'agent_id': 'child-0'}, state) == (None, None, None)
-    assert hook.enrichment.effective_model_provider({'agent_id': 'child-129'}, state) == (MODEL_A, None, 'session')
+    assert effective_model_provider({'agent_id': 'child-0'}, state) == (None, None, None)
+    assert effective_model_provider({'agent_id': 'child-129'}, state) == (MODEL_A, None, 'session')
 
 
 def test_model_cache_keeps_unsanitized_session_and_conversation_identity_separate():
     state = {'ide': 'cursor', 'session_id': 'native/session'}
     original = {'session_id': 'native/session', 'conversation_id': 'conversation-a'}
-    hook.enrichment.remember_model_observation(state, {**original, 'model': MODEL_A})
-    assert hook.enrichment.effective_model_provider(original, state) == (MODEL_A, None, 'session')
-    assert hook.enrichment.effective_model_provider({**original, 'session_id': 'native?session'}, state) == (None, None, None)
-    assert hook.enrichment.effective_model_provider({**original, 'conversation_id': 'conversation-b'}, state) == (None, None, None)
+    remember_model_observation(state, {**original, 'model': MODEL_A})
+    assert effective_model_provider(original, state) == (MODEL_A, None, 'session')
+    assert effective_model_provider({**original, 'session_id': 'native?session'}, state) == (None, None, None)
+    assert effective_model_provider({**original, 'conversation_id': 'conversation-b'}, state) == (None, None, None)
 
 
 @pytest.mark.parametrize('batch', [False, True])

@@ -7,7 +7,7 @@ from ..capture import CapturePolicy
 from ..enrichment import _apply_enrichment_attributes, _apply_memory_summary_attrs
 from ..identity import _set_client_identity_attributes
 from ..parsers.common import _first_present, _session_key
-from ..parsers.events import _GENERATION_START_EVENTS
+from ..events import _GENERATION_START_EVENTS
 from ..semconv import completed_data, scope_role, span_name
 from ..timing import batch_timing, branch
 from .emission import SpanRecord

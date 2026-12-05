@@ -10,6 +10,13 @@ def first_present(data: dict, keys: tuple):
     return None
 
 
+def lower_or_none(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    lowered = value.strip().lower()
+    return lowered or None
+
+
 def stringify(value) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=True)

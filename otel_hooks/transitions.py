@@ -5,7 +5,7 @@ from typing import Mapping, NamedTuple
 
 from .lifecycle import BufferedEventDecision, ToolInvocationCorrelator, correlate_native_subagent_launch
 from .parsers.common import _generation_key_from_data
-from .parsers.events import _GENERATION_START_EVENTS, _GENERATION_END_EVENTS
+from .events import _GENERATION_START_EVENTS, _GENERATION_END_EVENTS
 from .streaming import active_agent_scope, batch_delivery_scope
 
 

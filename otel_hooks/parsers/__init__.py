@@ -1,6 +1,4 @@
 """Provider parser registry; imports no SDK and performs no runtime setup."""
-from collections.abc import Mapping
-
 from ..capture import CapturePolicy
 from .models import (
     ConversationRecord as ConversationRecord,
@@ -31,24 +29,6 @@ _PARSER_TYPES = {
     "copilot": CopilotEventAdapter,
     "opencode": OpenCodeEventAdapter,
 }
-
-
-class _AdapterView(Mapping):
-    """Compatibility instance lookup without retaining shared parser state."""
-
-    def __getitem__(self, ide):
-        return _PARSER_TYPES[ide]()
-
-    def __iter__(self):
-        return iter(_PARSER_TYPES)
-
-    def __len__(self):
-        return len(_PARSER_TYPES)
-
-
-# These historical exports do not supply the authoritative parser factory.
-_DEFAULT_EVENT_ADAPTER = ProviderEventAdapter()
-_PROVIDER_EVENT_ADAPTERS = _AdapterView()
 
 
 def get_parser(ide: str, *, capture_policy: CapturePolicy | None = None) -> BaseParser:

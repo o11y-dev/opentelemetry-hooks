@@ -7,7 +7,7 @@ import uuid
 from typing import Callable, Optional, Tuple
 
 from otel_hooks.parsers.common import _first_present, _hash_text, _normalize_mcp_event_data, _stringify
-from otel_hooks.parsers.events import _GENERATION_END_EVENTS, _MCP_EVENTS
+from otel_hooks.events import _GENERATION_END_EVENTS, _MCP_EVENTS
 
 
 _SESSION_EVENT_LIMIT = 512

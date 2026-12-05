@@ -1,6 +1,6 @@
 """Copilot hook parsing; independent of the telemetry runtime."""
 import json
-from .events import (
+from ..events import (
     _CANONICAL_EVENT,
     _COPILOT_EVENTS,
 )

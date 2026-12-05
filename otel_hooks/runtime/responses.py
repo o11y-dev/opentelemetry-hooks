@@ -1,7 +1,7 @@
 """Passive response contracts for native hook runners."""
 from dataclasses import dataclass
 from typing import Optional
-from ..parsers.events import _CODEX_EVENTS
+from ..events import _CODEX_EVENTS
 
 @dataclass(slots=True)
 class GovernanceResponse:

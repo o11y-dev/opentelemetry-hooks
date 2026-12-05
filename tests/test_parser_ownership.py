@@ -122,13 +122,17 @@ def test_factory_preserves_subclass_normalize_dispatch(monkeypatch):
     assert parser.parse('CustomEvent', {}).to_lifecycle_data()['extension'] == ['custom']
 
 
-def test_capture_and_payload_helpers_do_not_import_parsers(tmp_path):
+def test_capture_and_identity_helpers_do_not_import_parsers(tmp_path):
     root = str(Path(__file__).parent.parent)
     code = '''
 import sys
 sys.path.insert(0, sys.argv[1])
 from otel_hooks.capture import CapturePolicy, payload_facts
+from otel_hooks.identity import ClientIdentityResolver
+from otel_hooks.model_identity import ModelIdentityResolver
 assert payload_facts({'tool_input': 'value'})['tool_input']['length'] == 5
+assert ClientIdentityResolver({}).detect_client_version({}, 'claude') is None
+assert ModelIdentityResolver(CapturePolicy()).resolve({}) == (None, None, None)
 assert not any(name.startswith(('otel_hooks.parsers', 'opentelemetry', 'click')) for name in sys.modules)
 '''
     result = subprocess.run([sys.executable, '-S', '-c', code, root], cwd=tmp_path,

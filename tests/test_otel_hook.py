@@ -2747,16 +2747,12 @@ class TestDetectClientVersion:
 
     def test_codex_from_env(self, monkeypatch):
         monkeypatch.setenv("CODEX_VERSION", "1.5.0")
-        monkeypatch.setattr(identity, "_CODEX_VERSION_DETECTED", False)
-        monkeypatch.setattr(identity, "_CODEX_VERSION_CACHE", None)
         assert identity._detect_client_version({}, "codex") == "1.5.0"
 
     def test_codex_subprocess_cached(self, monkeypatch):
-        """codex --version subprocess must only be called once per process."""
+        """One resolver probes codex --version only once across observations."""
         monkeypatch.delenv("CODEX_VERSION", raising=False)
         monkeypatch.delenv("IDE_OTEL_CLIENT_VERSION", raising=False)
-        monkeypatch.setattr(identity, "_CODEX_VERSION_DETECTED", False)
-        monkeypatch.setattr(identity, "_CODEX_VERSION_CACHE", None)
         call_count = []
 
         import subprocess as _sp
@@ -2772,8 +2768,9 @@ class TestDetectClientVersion:
             return real_run(args, **kwargs)
 
         monkeypatch.setattr(_sp, "run", fake_run)
-        assert identity._detect_client_version({}, "codex") == "2.0.0"
-        assert identity._detect_client_version({}, "codex") == "2.0.0"
+        resolver = identity.ClientIdentityResolver(os.environ)
+        assert resolver.detect_client_version({}, "codex") == "2.0.0"
+        assert resolver.detect_client_version({}, "codex") == "2.0.0"
         assert len(call_count) == 1, "subprocess must only be invoked once"
 
 

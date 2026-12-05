@@ -7,8 +7,8 @@ from threading import Lock
 from types import MappingProxyType
 from typing import Optional
 
-from .parsers.common import _first_present
-from .parsers.events import _CODEX_EVENTS, _WINDSURF_EVENT_ALIASES, _is_native_antigravity_payload
+from .payloads import first_present as _first_present
+from .events import _CODEX_EVENTS, _WINDSURF_EVENT_ALIASES, _is_native_antigravity_payload
 
 
 _CANONICAL_IDE_NAMES = {"cursor", "copilot", "claude", "antigravity", "opencode", "windsurf", "zed", "vscode", "gemini", "codex"}
@@ -38,10 +38,6 @@ _IDE_NAME_ALIASES = {
 _IDE_NAME_NORM_PATTERN = re.compile(r"[-_\s]+")
 
 _OS_INFO: Optional[dict] = None
-
-_CODEX_VERSION_CACHE: Optional[str] = None  # cached result; None means not yet detected or not found
-
-_CODEX_VERSION_DETECTED: bool = False  # True once detection has been attempted
 
 _VERSION_VARIABLES = {
     'claude': 'CLAUDE_CODE_VERSION', 'cursor': 'CURSOR_VERSION',
@@ -98,12 +94,6 @@ class ClientIdentityResolver:
     def resolved_agent_engine(self, data=None, session_ctx=None, ide=None):
         return _resolved_agent_engine(data, session_ctx, ide, identity_resolver=self)
 
-    def resolve_client_name(self, ide, data=None, agent_engine=None, session_ctx=None):
-        return _resolve_client_name(ide, data, agent_engine, session_ctx, identity_resolver=self)
-
-    def set_client_identity_attributes(self, span, ide, data=None, agent_engine=None, session_ctx=None):
-        return _set_client_identity_attributes(span, ide, data, agent_engine, session_ctx, identity_resolver=self)
-
 
 def _get_os_info() -> dict:
     """Detect operating system, version, and architecture. Cached after first call."""
@@ -127,34 +117,9 @@ def _get_os_info() -> dict:
 
 
 def _detect_client_version(data: dict, ide: str, *, identity_resolver=None) -> Optional[str]:
-    """Extract client/IDE version from environment variables or input payload."""
-    global _CODEX_VERSION_CACHE, _CODEX_VERSION_DETECTED
-    if identity_resolver is not None:
-        return identity_resolver.detect_client_version(data, ide)
-    version = _known_client_version(data, ide, os.environ)
-    if version:
-        return version
-    if ide == 'codex':
-        if not _CODEX_VERSION_DETECTED:
-            _CODEX_VERSION_DETECTED = True
-            try:
-                result = subprocess.run(
-                    ["codex", "--version"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                )
-                if result.returncode == 0:
-                    _CODEX_VERSION_CACHE = result.stdout.strip()
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                pass
-        if _CODEX_VERSION_CACHE:
-            return _CODEX_VERSION_CACHE
-    # Generic fallback
-    v = os.getenv("IDE_OTEL_CLIENT_VERSION")
-    if v:
-        return v
-    return None
+    """Resolve standalone calls from current settings, or reuse an owned resolver."""
+    resolver = ClientIdentityResolver(os.environ) if identity_resolver is None else identity_resolver
+    return resolver.detect_client_version(data, ide)
 
 
 def _normalize_ide_name(value: Optional[str]) -> Optional[str]:

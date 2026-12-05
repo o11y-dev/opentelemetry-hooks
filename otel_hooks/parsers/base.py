@@ -2,7 +2,7 @@
 from typing import Optional
 import json
 import hashlib
-from .events import (
+from ..events import (
     _INPUT_ALIASES,
     _GENERATION_START_EVENTS,
     _TRACE_ID_RE,

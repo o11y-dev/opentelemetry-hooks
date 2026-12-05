@@ -1,5 +1,5 @@
 """Antigravity hook parsing; independent of the telemetry runtime."""
-from .events import _CANONICAL_EVENT, _ANTIGRAVITY_NATIVE_EVENTS
+from ..events import _CANONICAL_EVENT, _ANTIGRAVITY_NATIVE_EVENTS
 from .base import BaseParser
 
 

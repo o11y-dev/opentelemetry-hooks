@@ -1,9 +1,6 @@
 """Claude hook parsing; independent of the telemetry runtime."""
-from .common import (
-    _stringify,
-    _hash_text,
-    _mask_text,
-)
+from ..payloads import stringify as _stringify, hash_text as _hash_text
+from ..redaction import mask_text as _mask_text
 from .base import BaseParser
 
 

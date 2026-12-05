@@ -10,7 +10,7 @@ from opentelemetry.sdk.trace import TracerProvider
 
 from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy, bound_runtime_payload
-from otel_hooks.parsers.common import _mask_text
+from otel_hooks.redaction import mask_text as _mask_text
 
 from otel_hooks import enrichment
 from otel_hooks.parsers.copilot import CopilotEventAdapter

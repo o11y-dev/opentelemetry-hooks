@@ -1,5 +1,5 @@
 """Windsurf hook parsing; independent of the telemetry runtime."""
-from .events import _WINDSURF_EVENT_ALIASES
+from ..events import _WINDSURF_EVENT_ALIASES
 from .base import BaseParser
 from .cursor import CursorEventAdapter
 

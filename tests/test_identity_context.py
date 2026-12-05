@@ -30,12 +30,10 @@ def test_resolvers_snapshot_versions_without_reading_later_process_changes(monke
     assert first.detect_client_version({}, 'claude') == 'first'
 
 
-def test_codex_probe_and_failed_probe_cache_belong_to_each_resolver(monkeypatch):
+def test_codex_probe_and_failed_probe_cache_belong_to_each_resolver():
     calls = []
     first = identity.ClientIdentityResolver({'PATH': '/first'}, probe=lambda env: calls.append(env['PATH']) or 'one')
     second = identity.ClientIdentityResolver({'PATH': '/second'}, probe=lambda env: calls.append(env['PATH']) or None)
-    monkeypatch.setattr(identity, '_CODEX_VERSION_CACHE', 'legacy-cache')
-    monkeypatch.setattr(identity, '_CODEX_VERSION_DETECTED', True)
     assert first.detect_client_version({}, 'codex') == 'one'
     assert second.detect_client_version({}, 'codex') is None
     assert first.detect_client_version({}, 'codex') == 'one'

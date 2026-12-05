@@ -1,13 +1,8 @@
 """Common hook parsing; independent of the telemetry runtime."""
 from typing import Optional
 from typing import Tuple
-import os
 from .. import payloads
-from ..redaction import (
-    _EMAIL_RE as _EMAIL_RE, _TOKEN_RE as _TOKEN_RE, _HOME_RE as _HOME_RE,
-    _WINDOWS_HOME_RE as _WINDOWS_HOME_RE, mask_text,
-)
-from .events import (
+from ..events import (
     _INPUT_ALIASES,
     _MCP_EVENTS,
 )
@@ -33,22 +28,6 @@ def _normalize_input_data(data: dict) -> dict:
                 normalized = dict(data)
             normalized[target_key] = data[source_key]
     return normalized or data
-
-
-def _bound_tool_response_payload(data: dict, *, retain_content: bool = False) -> None:
-    """Compatibility boundary for callers using the legacy preview setting."""
-    payloads.bound_tool_response_payload(data, retain_content=retain_content, max_chars=_text_max_chars())
-
-
-def _mask_text(text: str) -> str:
-    return mask_text(text)
-
-
-def _text_max_chars() -> int:
-    try:
-        return max(0, int(os.getenv("IDE_OTEL_TEXT_MAX_CHARS", "4000")))
-    except (TypeError, ValueError):
-        return 4000
 
 
 def _session_key(data: dict) -> Optional[str]:
@@ -113,10 +92,3 @@ def _normalize_mcp_event_data(data: dict, event_name: str, ide: Optional[str] = 
     normalized = dict(data)
     normalized.update(updates)
     return normalized
-
-
-def _lower_or_none(value: Optional[str]) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    lowered = value.strip().lower()
-    return lowered or None

@@ -4,7 +4,7 @@ import json
 import time
 from typing import Optional
 from .capture import CapturePolicy
-from .parsers.common import _first_present, _lower_or_none
+from .payloads import first_present as _first_present, lower_or_none as _lower_or_none
 from .semconv import text
 
 
