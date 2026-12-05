@@ -21,7 +21,7 @@ from otel_hooks.cursor_subagents import CursorSubagentBindings
 from otel_hooks.streaming import plan as plan_streaming, defer_batch_scopes
 from otel_hooks.semconv import operation_attributes
 from otel_hooks.timing import (
-    export_identity, new_span_id, boundaries as boundaries, matching_terminal as matching_terminal,
+    new_span_id, boundaries as boundaries, matching_terminal as matching_terminal,
 )
 from otel_hooks.lifecycle import (
     BufferedEventDecision, enrich_buffered_event,
@@ -36,7 +36,7 @@ from otel_hooks.enrichment import (
     _apply_memory_summary_attrs, _set_if_present,
 )
 from otel_hooks.attributes import _OBSERVATION_FIELDS as _OBSERVATION_FIELDS
-from otel_hooks.capture import CapturePolicy, bound_runtime_payload
+from otel_hooks.capture import CapturePolicy
 from otel_hooks.config import (
     environment_settings, merge_settings, shared_claude_settings,
     export_enforced, _coerce_env_value as _coerce_env_value,
@@ -127,6 +127,7 @@ from ..identity import ClientIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
+from .preparation import CallbackPreparer
 from .batching import BatchPlanningServices, allocate_identity, build_generation_plan, accepted_trace_ids
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
 from .context import (HookInvocation, RuntimeContext, default_source_file, preview_limit)
@@ -479,6 +480,7 @@ class RuntimeApplication:
 
     def diagnostics(self, invocation=None):
         from .diagnostics import build_snapshot
+        self.environment = dict(self._input_environment)
         self.context = replace(self.context, invocation=invocation or HookInvocation())
         self._apply_config_env(self._load_config())
         return build_snapshot(self.context.settings, self.context.paths,
@@ -2518,81 +2520,14 @@ class RuntimeApplication:
     def _process_callback(self, *, input_data, original_data, data, ide, raw_event, captured_payload, input_unchanged, observed_time_ns, initial_session_key) -> int:
         _runtime = self
         initial_session_ctx = _runtime._load_session_context(initial_session_key)
-        adapter = _runtime._event_adapter_for(ide)
-        canonical_event = adapter.parse(
-            raw_event,
-            data,
-            session_ctx=initial_session_ctx,
-        )
-        event_name = canonical_event.event_name
-        data = canonical_event.to_lifecycle_data()
-        # Resolve provider evidence before capture can omit discriminating fields
-        # (for example Claude transcript_path alongside a shared turn_id). Persist
-        # only the canonical identity, never the omitted source value. Incoming
-        # private fields cannot supply this runtime-owned observation.
-        observed_engine = _resolved_agent_engine({**{key: value for key, value in original_data.items() if not key.startswith('_')}, '_hook_original_event': raw_event}, initial_session_ctx, ide=ide, identity_resolver=self.identity)
-        data['_hook_observed_agent_engine'] = observed_engine or ide
-        # Pure parsing can retain identity and length/hash facts from omitted
-        # conversation content, without persisting that content.
-        observed = canonical_event if input_unchanged else adapter.parse(
-            raw_event, {key: value for key, value in original_data.items() if not key.startswith('_')},
-            session_ctx=initial_session_ctx,
-        )
-        observed_payload = data if observed is canonical_event else observed.to_lifecycle_data()
-        if observed_payload.get('_hook_generation_pending'):
-            data['_hook_generation_pending'] = True
-        if observed_payload.get('_hook_spawned_agent_id'):
-            data['_hook_spawned_agent_id'] = observed_payload['_hook_spawned_agent_id']
-        if observed_payload.get('_hook_cursor_child_result'):
-            data['_hook_cursor_child_result'] = observed_payload['_hook_cursor_child_result']
-        if canonical_event.event_id_source != "provider":
-            # Content equality is not callback identity. Generate once at observation,
-            # then persist it with the record for replay.
-            data['_hook_event_id'] = 'hook:' + str(_runtime.new_uuid())
-        if _runtime._operation_failed(event_name, {key: value for key, value in original_data.items() if not key.startswith('_')}):
-            data['_hook_failure_observed'] = True
-        data['_hook_observed_time_ns'] = observed_time_ns
-        event_ns = input_data.get('timestamp_ns')
-        if type(event_ns) is int and event_ns > 0:
-            data['_hook_event_time_ns'] = event_ns
-        else:
-            data['_hook_event_time_ns'] = observed_time_ns
-        selected_facts = data.get('_payload_facts', {})
-        data['_payload_facts'] = {**selected_facts, **observed_payload.get('_payload_facts', {})}
-        if _runtime._CAPTURE_POLICY.content_enabled and (_runtime._CAPTURE_POLICY.exclude or _runtime._CAPTURE_POLICY.mode == 'selected_content'):
-            # Compare selection before masking; redaction is a permitted transform,
-            # whereas an excluded argument/result must not claim to be complete.
-            selected = selected_facts
-            if _runtime._CAPTURE_POLICY.mask and not input_unchanged:
-                selected = replace(_runtime._CAPTURE_POLICY, mask=False).filter(input_data)
-                selected = adapter.parse(raw_event, {key: value for key, value in selected.items() if not key.startswith('_')},
-                                         session_ctx=initial_session_ctx).to_lifecycle_data().get('_payload_facts', {})
-            omitted = [label for label, facts in data['_payload_facts'].items()
-                       if facts.get('fingerprint.sha256') != selected.get(label, {}).get('fingerprint.sha256')]
-            if omitted:
-                data['_canonical_dropped_fields'] = 1
-                data['_canonical_incomplete_payloads'] = omitted
-        for label, facts in data['_payload_facts'].items():
-            data[f'{label}_length'] = facts['length']
-            data[f'{label}_sha256'] = facts['sha256']
-        records = data.setdefault("_conversation_records", [])
-        retained = {record['kind']: record for record in records}
-        for record in observed.conversation:
-            facts = {'kind': record.kind, 'role': record.role, 'length': record.length,
-                     'bytes': record.bytes, 'sha256': record.sha256}
-            if record.kind in retained:
-                retained[record.kind].update(facts)
-            else:
-                records.append(facts)
-        data["_hook_attributes"] = _runtime._CAPTURE_POLICY.attributes(captured_payload)
-        if _safe_bool(_runtime.getenv("IDE_OTEL_ENABLE_LOGS", "false")):
-            log_size = len(json.dumps(captured_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
-            limit = _runtime._CAPTURE_POLICY.max_log_body_bytes
-            if limit is not None and log_size > limit:
-                data['_hook_log_body'] = {'o11y.body.omitted_reason': 'max_body_bytes', 'o11y.body.bytes': log_size}
-            else:
-                data['_hook_log_body'] = captured_payload
-        data = bound_runtime_payload(data, _runtime._CAPTURE_POLICY)
+        prepared = CallbackPreparer(
+            policy=self._CAPTURE_POLICY, adapter_factory=self._event_adapter_for,
+            identity_resolver=self.identity, id_source=self.new_uuid,
+            failure_detector=self._operation_failed, logs_enabled=self._CAPTURE_POLICY.logs_enabled,
+        ).prepare(provider=ide, raw_event=raw_event, input_data=input_data, original_data=original_data,
+                  selected_data=data, captured_payload=captured_payload, input_unchanged=input_unchanged,
+                  observed_time_ns=observed_time_ns, session_context=initial_session_ctx)
+        event_name, data = prepared.event_name, prepared.data
         sk = None if data.get('_hook_unresolved_session_owner') else _session_key(data)
         session_ctx = initial_session_ctx if sk == initial_session_key else _runtime._load_session_context(sk)
         closed_observation = False
