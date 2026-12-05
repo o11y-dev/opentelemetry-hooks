@@ -1,17 +1,15 @@
 """Agent registration and diagnostics CLI; runtime loads only when needed."""
-import glob
 import json
 import os
 import re
 import shutil
 import sys
-import time
-from typing import Optional
+from typing import Optional, Protocol
 
 import click
 
-from otel_hooks.parsers.common import _safe_bool
 from otel_hooks.workspace import _find_repo_root
+from .runtime.context import HookInvocation, RuntimeSnapshot
 
 
 # ---------------------------------------------------------------------------
@@ -283,17 +281,29 @@ def _log_setup_result(agent: str, path: str, added: list, updated: list, skipped
 # CLI entry point
 # ---------------------------------------------------------------------------
 
-def _runtime(ctx: click.Context):
-    """Load the hook runtime only for execution or health inspection."""
+class RuntimeApi(Protocol):
+    def run(self, invocation: HookInvocation) -> int: ...
+    def diagnostics(self, invocation: HookInvocation) -> RuntimeSnapshot: ...
+
+
+def _runtime(ctx: click.Context) -> RuntimeApi:
+    """Resolve an injected runtime or lazy factory only for execution/doctor."""
     root = ctx.find_root()
     if root.obj is None:
-        import otel_hook
-        root.obj = otel_hook
-    runtime = root.obj
-    runtime._CLI_HOOK_SOURCE = root.params.get("hook_source")
-    runtime._CLI_HOOK_EVENT = root.params.get("hook_event")
-    runtime._CLI_REGISTRATION_SCOPE = "machine" if root.params.get("managed") else root.params.get("registration_scope")
-    return runtime
+        from .runtime.application import RuntimeApplication
+        root.obj = RuntimeApplication()
+    elif callable(root.obj) and (isinstance(root.obj, type) or not all(
+            callable(getattr(root.obj, method, None)) for method in ("run", "diagnostics"))):
+        root.obj = root.obj()
+    return root.obj
+
+
+def _invocation(ctx: click.Context) -> HookInvocation:
+    params = ctx.find_root().params
+    return HookInvocation(
+        source=params.get("hook_source"), event=params.get("hook_event"),
+        registration_scope="machine" if params.get("managed") else params.get("registration_scope"),
+    )
 
 
 @click.group(invoke_without_command=True)
@@ -317,7 +327,7 @@ def cli(ctx: click.Context, hook_source: Optional[str], hook_event: Optional[str
     """
     if ctx.invoked_subcommand is None:
         if not sys.stdin.isatty():
-            raise SystemExit(_runtime(ctx).main())
+            raise SystemExit(_runtime(ctx).run(_invocation(ctx)))
         else:
             click.echo(ctx.get_help())
 
@@ -371,123 +381,45 @@ def _registered_hook_events(agent: str, path: str) -> list[str]:
     return list(_registration_inspection(agent, path).enabled_events)
 
 
-def _pending_state_summary(runtime) -> dict:
-    def files(directory: str, pattern: str) -> list[str]:
-        return glob.glob(os.path.join(directory, pattern)) if os.path.isdir(directory) else []
-
-    sessions = files(runtime._SESSION_DIR, "*.json")
-    batches = files(runtime._BATCH_DIR, "*.jsonl")
-    callbacks = files(os.path.join(os.path.dirname(runtime._SESSION_DIR), 'closed-events'), '*.json')
-    locks = files(runtime._LOCK_DIR, "*.lock") + files(os.path.join(runtime._LOCK_DIR, "batches"), "*.lock")
-    mtimes = [os.path.getmtime(path) for path in sessions + batches + callbacks if os.path.exists(path)]
-    oldest_age = max(0, int(time.time() - min(mtimes))) if mtimes else 0
-    return {
-        "sessions": len(sessions),
-        "batches": len(batches),
-        "callbacks": len(callbacks),
-        "locks": len(locks),
-        "oldest_pending_age_seconds": oldest_age,
-        "state_directory_writable": os.access(runtime._STATE_DIR, os.W_OK) if os.path.exists(runtime._STATE_DIR) else os.access(runtime._HOOK_DIR, os.W_OK),
-    }
+def _pending_state_summary(snapshot: RuntimeSnapshot) -> dict:
+    return dict(snapshot.state)
 
 
-def _doctor_report(runtime, agents: tuple, global_: bool, cwd: str) -> tuple[dict, int]:
+def _doctor_report(snapshot: RuntimeSnapshot, agents: tuple, global_: bool, cwd: str) -> tuple[dict, int]:
     from . import managed
-    targets = list(agents) or list(_SUPPORTED_AGENTS)
-    paths = _agent_config_paths(global_, cwd)
     registrations = []
-    for agent in targets:
-        path = paths[agent]
+    context = _registration_context(global_, cwd)
+    for agent in list(agents) or list(_SUPPORTED_AGENTS):
         scope = "user" if global_ else "project"
         if managed.active(agent, "machine"):
             path, scope = managed.registration_path(agent, "machine"), "machine"
             enabled_events = sorted(managed._events(agent))
         else:
+            path = registration_path(agent, context)
             enabled_events = _registered_hook_events(agent, path)
         registrations.append({
-            "agent": agent,
-            "path": path,
-            "scope": scope,
-            "registered_events": len(enabled_events),
-            "enabled_events": enabled_events,
+            "agent": agent, "path": path, "scope": scope,
+            "registered_events": len(enabled_events), "enabled_events": enabled_events,
         })
+    return _assemble_doctor_report(snapshot, registrations)
 
-    endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-    health = runtime._load_delivery_health()
-    signal_health = health.get("signals", {}) if isinstance(health, dict) else {}
-    logs_enabled = _safe_bool(os.getenv("IDE_OTEL_ENABLE_LOGS", "false"))
 
-    def signal_failed_recently(signal: str) -> bool:
-        record = signal_health.get(signal, {})
-        return bool(
-            isinstance(record, dict)
-            and record.get("last_failure_at_ns", 0)
-            >= record.get("last_success_at_ns", 0)
-            and record.get("last_failure_at_ns")
-        )
-
-    exporter_status = "disabled"
-    if endpoint:
-        exporter_status = "configured_unknown"
-        traces = signal_health.get("traces", {})
-        if signal_failed_recently("traces") or (logs_enabled and signal_failed_recently("logs")):
-            exporter_status = "failing_recent"
-        elif traces.get("last_success_at_ns"):
-            exporter_status = "healthy_recent"
-    elif runtime._local_spans_enabled():
-        exporter_status = "local_only"
-
-    failures = []
-    for signal, record in signal_health.items():
-        if not isinstance(record, dict):
-            continue
-        if record.get("last_failure_at_ns", 0) >= record.get("last_success_at_ns", 0) and record.get("last_failure_at_ns"):
-            failures.append({
-                "signal": signal,
-                "at_ns": record.get("last_failure_at_ns"),
-                "endpoint": record.get("endpoint"),
-                "error": record.get("last_error"),
-            })
-
-    distro = runtime._hook_distro_attributes()
+def _assemble_doctor_report(snapshot: RuntimeSnapshot, registrations: list[dict]) -> tuple[dict, int]:
+    """Combine sanitized runtime facts and registration inspections, without I/O."""
     report = {
-        "schema_version": 1,
-        "status": "healthy",
-        "package": {
-            "name": "opentelemetry-hooks",
-            "version": distro.get("telemetry.distro.version", "source-checkout"),
-            "executable": shutil.which("otel-hook"),
-        },
-        "detected_agent": runtime._detect_ide({}),
-        "hook_schema_version": runtime._HOOK_SCHEMA_VERSION,
-        "registrations": registrations,
-        "privacy": {
-            "capture_mode": runtime._CAPTURE_POLICY.mode,
-            "hook_log_body": (
-                runtime._CAPTURE_POLICY.mode if logs_enabled else "disabled"
-            ),
-            "conversation_content": runtime._CAPTURE_POLICY.content_enabled,
-            "tool_input_content": runtime._CAPTURE_POLICY.content_enabled,
-            "user_identity": _safe_bool(os.getenv("IDE_OTEL_CAPTURE_USER_IDENTITY", "")),
-            "masking": _safe_bool(os.getenv("IDE_OTEL_MASK_PROMPTS", "")),
-        },
-        "exporter": {
-            "status": exporter_status,
-            "protocol": (os.getenv("OTEL_EXPORTER_OTLP_PROTOCOL") or "grpc").lower(),
-            "endpoint": runtime._sanitized_exporter_endpoint(endpoint),
-            "logs_enabled": logs_enabled,
-            "headers_present": bool(os.getenv("OTEL_EXPORTER_OTLP_HEADERS")),
-        },
-        "state": _pending_state_summary(runtime),
-        "configuration_sources": getattr(runtime, "_POLICY_SOURCES", {}),
-        "recent_delivery_failures": failures,
+        "schema_version": 1, "status": "healthy", "package": dict(snapshot.package),
+        "detected_agent": snapshot.detected_agent, "hook_schema_version": snapshot.hook_schema_version,
+        "registrations": registrations, "privacy": dict(snapshot.privacy),
+        "exporter": dict(snapshot.exporter), "state": _pending_state_summary(snapshot),
+        "configuration_sources": dict(snapshot.policy_sources),
+        "recent_delivery_failures": [dict(failure) for failure in snapshot.recent_delivery_failures],
     }
     warnings = []
     if not any(item["registered_events"] for item in registrations):
         warnings.append("no requested agent hooks are registered")
-    if exporter_status in {"disabled", "failing_recent"}:
+    if report["exporter"].get("status", "disabled") in {"disabled", "failing_recent"}:
         warnings.append("authoritative trace exporter or enabled log exporter is not healthy")
-    if not report["state"]["state_directory_writable"]:
+    if not report["state"].get("state_directory_writable", False):
         warnings.append("hook state directory is not writable")
     if warnings:
         report["status"] = "degraded"
@@ -613,9 +545,8 @@ def _doctor_human_lines(report: dict) -> list[str]:
 def doctor_cmd(ctx: click.Context, agents: tuple, global_: bool, cwd: str, json_output: bool) -> None:
     """Inspect hook registration, privacy, exporter health, and pending state."""
     try:
-        runtime = _runtime(ctx)
-        runtime._apply_config_env(runtime._load_config())
-        report, exit_code = _doctor_report(runtime, agents, global_, cwd)
+        snapshot = _runtime(ctx).diagnostics(_invocation(ctx))
+        report, exit_code = _doctor_report(snapshot, agents, global_, cwd)
     except Exception as exc:
         report = {
             "schema_version": 1,

@@ -97,11 +97,15 @@ class RuntimeSnapshot:
     state: Mapping
     policy_sources: Mapping
     detected_agent: str | None = None
+    hook_schema_version: int = 3
+    recent_delivery_failures: tuple[Mapping, ...] = ()
 
     def to_dict(self):
         return {'package': dict(self.package), 'privacy': dict(self.privacy),
                 'exporter': dict(self.exporter), 'state': dict(self.state),
-                'policy_sources': dict(self.policy_sources), 'detected_agent': self.detected_agent}
+                'policy_sources': dict(self.policy_sources), 'detected_agent': self.detected_agent,
+                'hook_schema_version': self.hook_schema_version,
+                'recent_delivery_failures': [dict(record) for record in self.recent_delivery_failures]}
 
 
 def default_source_file() -> str:
