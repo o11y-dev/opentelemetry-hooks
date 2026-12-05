@@ -547,3 +547,195 @@ def test_intentional_sampler_drop_can_retire_after_flush_budget_expires(tmp_path
                            budget=SimpleNamespace(deadline=time.monotonic() - 1))
     assert receipt.traces_accepted and receipt.sampled_out_span_ids == ('2' * 16,)
     service.shutdown()
+
+
+def test_sampler_without_returned_attributes_still_retains_final_canonical_attributes(tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider, sampling
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import TraceState
+
+    seen = []
+    class Sampling(sampling.Sampler):
+        def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
+            seen.append(dict(attributes or {}))
+            return sampling.SamplingResult(sampling.Decision.RECORD_AND_SAMPLE,
+                trace_state=TraceState([('sampler', 'observed')]))
+        def get_description(self):
+            return 'without-returned-attributes'
+    service = runtime(tmp_path)
+    service.load()
+    exported = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator(), sampler=Sampling())
+    provider.add_span_processor(SimpleSpanProcessor(exported))
+    service.trace.set_tracer_provider(provider)
+    attributes = {'o11y.client.session_id': 'child-session', 'gen_ai.request.model': 'served-model'}
+    receipt = service.emit(ExportSnapshot((SpanRecord('child', '1' * 32, '2' * 16, 1, 2, attributes=attributes),)))
+    assert receipt.traces_accepted and seen == [attributes]
+    span, = exported.get_finished_spans()
+    assert dict(span.attributes) == attributes
+    assert receipt.span_contexts['2' * 16].tracestate == 'sampler=observed'
+    service.shutdown()
+
+
+def test_http_requests_freeze_resolved_proxies_and_ca_bundle(tmp_path, monkeypatch):
+    import requests
+    captured = []
+    def send(self, prepared, **kwargs):
+        captured.append((prepared, kwargs))
+        response = requests.Response()
+        response.status_code, response._content = 200, b''
+        return response
+    monkeypatch.setattr(requests.Session, 'send', send)
+    service = runtime(tmp_path, environment={'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+        'OTEL_EXPORTER_OTLP_ENDPOINT': 'https://collector.example.test/v1/traces',
+        'https_proxy': 'http://snapshot-proxy.example:3128', 'REQUESTS_CA_BUNDLE': '/snapshot/ca.pem'})
+    assert service.initialize({'service.name': 'frozen'}, disable_batch=True)
+    monkeypatch.setenv('HTTPS_PROXY', 'http://ambient-proxy.example:8888')
+    monkeypatch.setenv('REQUESTS_CA_BUNDLE', '/ambient/ca.pem')
+    monkeypatch.setenv('CURL_CA_BUNDLE', '/ambient/curl-ca.pem')
+    assert service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),))).traces_accepted
+    _, settings = captured[0]
+    assert settings['proxies'] == {'https': 'http://snapshot-proxy.example:3128'}
+    assert settings['verify'] == '/snapshot/ca.pem'
+    service.shutdown()
+
+
+def test_http_signal_headers_merge_with_common_overriding_duplicates(tmp_path, monkeypatch):
+    import requests
+    captured = []
+    def send(self, prepared, **kwargs):
+        captured.append({key.lower(): value for key, value in prepared.headers.items()})
+        response = requests.Response()
+        response.status_code, response._content = 200, b''
+        return response
+    monkeypatch.setattr(requests.Session, 'send', send)
+    service = runtime(tmp_path, environment={'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+        'OTEL_EXPORTER_OTLP_ENDPOINT': 'https://collector.example.test/v1/traces',
+        'OTEL_EXPORTER_OTLP_HEADERS': 'common=value,Authorization=common-auth',
+        'OTEL_EXPORTER_OTLP_TRACES_HEADERS': 'signal=value,authorization=signal-auth'})
+    assert service.initialize({'service.name': 'merged'}, disable_batch=True)
+    assert service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),))).traces_accepted
+    assert captured[0]['common'] == 'value' and captured[0]['signal'] == 'value'
+    assert captured[0]['authorization'] == 'common-auth'
+    service.shutdown()
+
+
+def test_sdk_components_never_resolve_an_ambient_meter_provider(tmp_path, monkeypatch):
+    import importlib
+    import opentelemetry.metrics as metrics
+    # Load both signals and processor modules before replacing imported getter aliases.
+    for name in ('opentelemetry.sdk.trace.export', 'opentelemetry.sdk._logs.export',
+                 'opentelemetry.exporter.otlp.proto.http.trace_exporter',
+                 'opentelemetry.exporter.otlp.proto.http._log_exporter'):
+        importlib.import_module(name)
+    def ambient_getter():
+        raise AssertionError('ambient meter provider must not be resolved')
+    for name, module in tuple(sys.modules.items()):
+        if name.startswith('opentelemetry') and getattr(module, 'get_meter_provider', None) is not None:
+            monkeypatch.setattr(module, 'get_meter_provider', ambient_getter)
+    monkeypatch.setattr(metrics, 'get_meter_provider', ambient_getter)
+    monkeypatch.setenv('OTEL_PYTHON_METER_PROVIDER', 'not-installed-must-not-load')
+    service = runtime(tmp_path, logs=True, environment={'IDE_OTEL_LOCAL_SPANS': 'true'})
+    assert service.initialize({'service.name': 'local'}, disable_batch=True)
+    assert service.initialize_logs({'service.name': 'local'}, disable_batch=True)
+    service.enable_file(str(tmp_path / 'local.jsonl'))
+    service.enable_console()
+    service.enable_console_logs()
+    for signal in ('traces', 'logs'):
+        for protocol in ('grpc', 'http/protobuf'):
+            service._exporter(signal, protocol).shutdown()
+    service.shutdown()
+
+
+def test_http_snapshot_proxy_bypass_and_ca_precedence(tmp_path, monkeypatch):
+    import requests
+    captured = []
+    def send(self, prepared, **kwargs):
+        captured.append(kwargs)
+        response = requests.Response()
+        response.status_code, response._content = 200, b''
+        return response
+    monkeypatch.setattr(requests.Session, 'send', send)
+    monkeypatch.setenv('HTTPS_PROXY', 'http://ambient-proxy:8888')
+    monkeypatch.setenv('REQUESTS_CA_BUNDLE', '/ambient/ca.pem')
+    monkeypatch.setenv('CURL_CA_BUNDLE', '/ambient/curl.pem')
+    vectors = [
+        ('https://collector.example.test/v1/traces',
+         {'HTTPS_PROXY': 'http://upper:3128', 'https_proxy': 'http://lower:3128',
+          'REQUESTS_CA_BUNDLE': '/snapshot/requests.pem', 'CURL_CA_BUNDLE': '/snapshot/curl.pem'},
+         {'https': 'http://lower:3128'}, '/snapshot/requests.pem'),
+        ('https://collector.example.test/v1/traces',
+         {'HTTPS_PROXY': 'http://upper:3128', 'https_proxy': '', 'CURL_CA_BUNDLE': '/snapshot/curl.pem'},
+         {}, '/snapshot/curl.pem'),
+        ('https://collector.example.test:443/v1/traces',
+         {'HTTPS_PROXY': 'http://proxy:3128', 'NO_PROXY': 'collector.example.test:443'}, {}, True),
+        ('https://10.1.2.3/v1/traces',
+         {'ALL_PROXY': 'http://proxy:3128', 'NO_PROXY': '10.0.0.0/8'}, {}, True),
+        ('https://collector.example.test/v1/traces',
+         {'HTTPS_PROXY': 'http://proxy:3128', 'NO_PROXY': '.example.test'}, {}, True),
+        ('https://collector.example.test/v1/traces',
+         {'OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE': '/snapshot/otel.pem',
+          'REQUESTS_CA_BUNDLE': '/snapshot/requests.pem'}, {}, '/snapshot/otel.pem'),
+        ('http://collector.example.test/v1/traces',
+         {'REQUEST_METHOD': 'POST', 'HTTP_PROXY': 'http://untrusted:3128'}, {}, True),
+    ]
+    for index, (endpoint, environment, proxies, verify) in enumerate(vectors):
+        service = runtime(tmp_path / str(index), environment={'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+            'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint, **environment})
+        assert service.initialize({'service.name': 'precedence'}, disable_batch=True)
+        assert service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),))).traces_accepted
+        assert captured[-1]['proxies'] == proxies
+        assert captured[-1]['verify'] == verify
+        service.shutdown()
+
+
+def test_real_http_receiver_uses_snapshot_no_proxy_after_ambient_change(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    received = []
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(self.rfile.read(int(self.headers['Content-Length'])))
+            self.send_response(200)
+            self.end_headers()
+        def log_message(self, *args):
+            pass
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    service = runtime(tmp_path, environment={'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+        'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{server.server_port}/v1/traces',
+        'HTTP_PROXY': 'http://127.0.0.1:1', 'NO_PROXY': '127.0.0.0/8',
+        'OTEL_EXPORTER_OTLP_TIMEOUT': '0.2'})
+    try:
+        assert service.initialize({'service.name': 'bypass'}, disable_batch=True)
+        monkeypatch.setenv('http_proxy', 'http://127.0.0.1:1')
+        monkeypatch.setenv('HTTP_PROXY', 'http://127.0.0.1:1')
+        monkeypatch.setenv('no_proxy', '')
+        monkeypatch.setenv('NO_PROXY', '')
+        assert service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),))).traces_accepted
+        assert len(received) == 1
+    finally:
+        service.shutdown()
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
+def test_grpc_headers_preserve_common_or_signal_fallback_without_http_merging(tmp_path, monkeypatch):
+    import opentelemetry.exporter.otlp.proto.grpc.trace_exporter as exporters
+    captured = []
+    class Exporter:
+        def __init__(self, **kwargs):
+            captured.append(dict(kwargs['headers']))
+        def shutdown(self):
+            pass
+    monkeypatch.setattr(exporters, 'OTLPSpanExporter', Exporter)
+    common = runtime(tmp_path / 'common', environment={
+        'OTEL_EXPORTER_OTLP_HEADERS': 'common=value', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS': 'signal=value'})
+    common._exporter('traces', 'grpc').shutdown()
+    signal = runtime(tmp_path / 'signal', environment={
+        'OTEL_EXPORTER_OTLP_HEADERS': '', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS': 'signal=value'})
+    signal._exporter('traces', 'grpc').shutdown()
+    assert captured == [{'common': 'value'}, {'signal': 'value'}]

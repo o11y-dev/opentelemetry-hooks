@@ -9,6 +9,7 @@ import contextvars
 from dataclasses import dataclass, field
 import importlib
 import importlib.metadata
+import ipaddress
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import re
 import threading
 import time
 from types import MappingProxyType, SimpleNamespace
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from ..serialization import CallbackLogTimeMixin, _span_to_dict, get_logging_handler
 from ..timing import PersistedIdGenerator, export_identity
@@ -37,6 +38,48 @@ class _ExplicitHeaders(dict):
     # SDK exporters use truthiness to select process-environment fallbacks.
     def __bool__(self):
         return True
+
+
+def _proxy_settings(environment, endpoint):
+    from urllib.request import proxy_bypass_environment
+    proxies = {}
+    for name, value in environment.items():
+        lower = name.lower()
+        if value and lower.endswith('_proxy'):
+            proxies[lower[:-6]] = value
+    if 'REQUEST_METHOD' in environment:
+        proxies.pop('http', None)
+    for name, value in environment.items():
+        if name.endswith('_proxy'):
+            if value:
+                proxies[name.lower()[:-6]] = value
+            else:
+                proxies.pop(name.lower()[:-6], None)
+    parsed = urlparse(endpoint)
+    hostname = parsed.hostname
+    if hostname is None:
+        return {}
+    bypass = proxies.get('no', '')
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = None
+    for pattern in bypass.replace(' ', '').split(','):
+        if not pattern:
+            continue
+        if isinstance(address, ipaddress.IPv4Address):
+            try:
+                if '/' in pattern and address in ipaddress.IPv4Network(pattern, strict=False):
+                    return {}
+            except ValueError:
+                pass
+            if hostname == pattern:
+                return {}
+        elif hostname.endswith(pattern) or (parsed.netloc and parsed.netloc.endswith(pattern)):
+            return {}
+    if proxy_bypass_environment(parsed.netloc, {'no': bypass}):
+        return {}
+    return {key: value for key, value in proxies.items() if key != 'no'}
 
 
 def _freeze(value):
@@ -253,6 +296,7 @@ class TelemetryRuntime:
         self.lock_provider = lock_provider
         self.tracer_provider = self.logger_provider = self.log_handler = None
         self.loaded = False
+        self._local_meter_provider = None
         try:
             self.distro_version = importlib.metadata.version('opentelemetry-hooks')
         except importlib.metadata.PackageNotFoundError:
@@ -285,6 +329,12 @@ class TelemetryRuntime:
         self.loaded = True
         return True
 
+    def _meter(self):
+        if self._local_meter_provider is None:
+            from opentelemetry.metrics import NoOpMeterProvider
+            self._local_meter_provider = NoOpMeterProvider()
+        return self._local_meter_provider
+
     @property
     def sdk_disabled(self):
         return str(self.environment.get('OTEL_SDK_DISABLED', '')).lower().strip() == 'true'
@@ -298,6 +348,8 @@ class TelemetryRuntime:
         self.tracer_provider = provider
         if hasattr(provider, '_disabled'):
             provider._disabled = self.sdk_disabled
+        if hasattr(provider, '_meter_provider') and provider._meter_provider is None:
+            provider._meter_provider = self._meter()
         sampler = getattr(provider, 'sampler', None)
         if sampler is not None and not (isinstance(sampler, _TrackingSampler) and sampler.runtime is self):
             sampler = _TrackingSampler(self, sampler)
@@ -343,16 +395,22 @@ class TelemetryRuntime:
         except (TypeError, ValueError):
             return default
 
-    def _headers(self, signal):
-        result = {}
-        raw = self.environment.get('OTEL_EXPORTER_OTLP_HEADERS') or self.environment.get(
-            'OTEL_EXPORTER_OTLP_' + signal.upper() + '_HEADERS', '')
-        for pair in raw.split(','):
-            if '=' in pair:
-                key, value = pair.split('=', 1)
-                if key.strip():
-                    result[key.strip()] = unquote(value.strip())
-        return result
+    def _headers(self, signal, protocol='grpc'):
+        def parse(raw):
+            result = {}
+            for pair in raw.split(','):
+                if '=' in pair:
+                    key, value = pair.split('=', 1)
+                    if key.strip():
+                        result[key.strip()] = unquote(value.strip())
+            return result
+        common = parse(self.environment.get('OTEL_EXPORTER_OTLP_HEADERS', ''))
+        signal_headers = parse(self.environment.get('OTEL_EXPORTER_OTLP_' + signal.upper() + '_HEADERS', ''))
+        if protocol == 'grpc':
+            return common or signal_headers
+        merged = {key.lower(): value for key, value in signal_headers.items()}
+        merged.update({key.lower(): value for key, value in common.items()})
+        return merged
 
     def _resource(self, attributes):
         from opentelemetry.sdk.resources import Resource
@@ -453,7 +511,8 @@ class TelemetryRuntime:
         name = 'OTLPSpanExporter' if signal == 'traces' else 'OTLPLogExporter'
         protocol_path = 'grpc' if protocol == 'grpc' else 'http'
         module = importlib.import_module(f'opentelemetry.exporter.otlp.proto.{protocol_path}.{suffix}')
-        kwargs = {'endpoint': self._endpoint(signal, protocol), 'headers': _ExplicitHeaders(self._headers(signal))}
+        kwargs = {'endpoint': self._endpoint(signal, protocol),
+                  'headers': _ExplicitHeaders(self._headers(signal, protocol)), 'meter_provider': self._meter()}
         timeout_name = 'OTEL_EXPORTER_OTLP_' + signal.upper() + '_TIMEOUT'
         kwargs['timeout'] = self._number(timeout_name,
             self._number('OTEL_EXPORTER_OTLP_TIMEOUT', 10))
@@ -483,15 +542,18 @@ class TelemetryRuntime:
             client_cert = self.environment.get(option + 'CLIENT_CERTIFICATE', self.environment.get('OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE'))
             cert = (client_cert, client_key) if client_cert and client_key else client_cert
             session = requests.Session()
+            session.trust_env = False
             session.auth = _NoAmbientAuth()
-            kwargs['_transport'] = RequestsHTTPTransport(verify=certificate or True, cert=cert, session=session)
+            session.proxies = _proxy_settings(self.environment, kwargs['endpoint'])
+            verify = certificate or self.environment.get('REQUESTS_CA_BUNDLE') or self.environment.get('CURL_CA_BUNDLE') or True
+            kwargs['_transport'] = RequestsHTTPTransport(verify=verify, cert=cert, session=session)
         exporter = getattr(module, name)(**kwargs)
         if protocol != 'grpc':
             # HTTP SDK constructors merge process headers even when headers are
             # explicitly supplied. Replace only this exporter's final headers.
             from opentelemetry.exporter.otlp.proto.http._common import _OTLP_HTTP_HEADERS
             headers = {key.lower(): value for key, value in _OTLP_HTTP_HEADERS.items()}
-            headers.update({key.lower(): value for key, value in self._headers(signal).items()})
+            headers.update({key.lower(): value for key, value in self._headers(signal, protocol).items()})
             if compression != 'none' and 'content-encoding' not in headers:
                 headers['content-encoding'] = compression
             exporter._client._headers = headers
@@ -507,7 +569,8 @@ class TelemetryRuntime:
             from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
             provider = TracerProvider(resource=self._resource(resource_attrs), id_generator=self.id_generator,
                                       sampler=self._sampler(), span_limits=self._span_limits(),
-                                      shutdown_on_exit=getattr(self.budget, 'deadline', None) is None)
+                                      shutdown_on_exit=getattr(self.budget, 'deadline', None) is None,
+                                      meter_provider=self._meter())
             provider._disabled = self.sdk_disabled
             local_value = self.environment.get('IDE_OTEL_LOCAL_SPANS') or self.environment.get('IDE_OTEL_LOCAL_TRACE_SAVING')
             local = (str(local_value).lower() in ('1', 'true', 'yes', 'on') if local_value
@@ -520,8 +583,8 @@ class TelemetryRuntime:
                     if protocol != 'grpc':
                         raise
                     exporter = self._exporter('traces', 'http/protobuf')
-                processor = (SimpleSpanProcessor(exporter) if disable_batch and getattr(self.budget, 'deadline', None) is None
-                             else BatchSpanProcessor(exporter, **self._processor_options('traces')))
+                processor = (SimpleSpanProcessor(exporter, meter_provider=self._meter()) if disable_batch and getattr(self.budget, 'deadline', None) is None
+                             else BatchSpanProcessor(exporter, **self._processor_options('traces'), meter_provider=self._meter()))
                 provider.add_span_processor(processor)
             self._adopt_provider(provider)
             return True
@@ -558,11 +621,11 @@ class TelemetryRuntime:
                     exporter = self._exporter('logs', 'http/protobuf')
             provider = LoggerProvider(resource=self._resource(resource_attrs),
                                       shutdown_on_exit=getattr(self.budget, 'deadline', None) is None,
-                                      log_record_limits=self._log_limits())
+                                      log_record_limits=self._log_limits(), meter_provider=self._meter())
             provider._disabled = self.sdk_disabled
             if exporter is not None:
-                processor = (SimpleLogRecordProcessor(exporter) if disable_batch and getattr(self.budget, 'deadline', None) is None
-                             else BatchLogRecordProcessor(exporter, **self._processor_options('logs')))
+                processor = (SimpleLogRecordProcessor(exporter, meter_provider=self._meter()) if disable_batch and getattr(self.budget, 'deadline', None) is None
+                             else BatchLogRecordProcessor(exporter, **self._processor_options('logs'), meter_provider=self._meter()))
                 provider.add_log_record_processor(processor)
             self.use_logger_provider(provider)
             return True
@@ -616,14 +679,14 @@ class TelemetryRuntime:
         from opentelemetry.sdk.trace.export import SimpleSpanProcessor
         if self.tracer_provider is not None:
             exporter = _FileSpanExporter(self, path, expected_session_key, standalone_only=standalone_only)
-            self.tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+            self.tracer_provider.add_span_processor(SimpleSpanProcessor(exporter, meter_provider=self._meter()))
             self.file_exporter_paths.add(path)
 
     def enable_console(self):
         if self.console_exporter_registered or self.tracer_provider is None:
             return
         from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
-        self.tracer_provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
+        self.tracer_provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter(), meter_provider=self._meter()))
         self.console_exporter_registered = True
 
     def enable_console_logs(self):
@@ -634,7 +697,7 @@ class TelemetryRuntime:
             from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter as Exporter
         except ImportError:
             from opentelemetry.sdk._logs.export import ConsoleLogExporter as Exporter
-        self.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(Exporter()))
+        self.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(Exporter(), meter_provider=self._meter()))
 
     def _flush_signal(self, provider, signal, timeout_millis, budget):
         if provider is None:
@@ -763,6 +826,9 @@ class TelemetryRuntime:
                                              attributes=dict(record.attributes), links=links)
             finally:
                 self._sampling_identity.reset(sampling_token)
+            # SamplingResult may intentionally omit returned attributes. These
+            # are also applied after creation, as canonical enrichment requires.
+            span.set_attributes(dict(record.attributes))
             started[key] = span
             context = span.get_span_context()
             contexts[record.span_id] = SpanContextFacts(f'{context.trace_id:032x}', f'{context.span_id:016x}',
