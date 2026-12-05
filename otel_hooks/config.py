@@ -4,14 +4,12 @@ The runtime still reads legacy environment variables. Only this module translate
 the public JSON format; arbitrary JSON keys are never exported to the environment.
 """
 import json
-import logging
 import os
 import sys
 import urllib.parse
 
 _MDM_DOMAIN = "dev.o11y.opentelemetry-hook"
 _MDM_REGISTRY_PATH = r"SOFTWARE\Policies\OpenTelemetryHook"
-_LOGGER = logging.getLogger("otel_hook")
 
 # Only telemetry configuration is imported from another application's settings.
 _SHARED_KEYS = {"OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME"}

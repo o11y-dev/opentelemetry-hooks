@@ -97,8 +97,10 @@ existing installation.
 
 Cursor dashboards may show **Auto** without identifying the model that served a
 request. When Cursor exposes the resolved model ID in its hooks, this package
-records it in `gen_ai.request.model`. This works in `metadata_only` mode with logs
-disabled; model availability depends on the metadata Cursor exposes.
+records it directly on OpenTelemetry spans, including generation spans, as
+`gen_ai.request.model`. Model capture works in `metadata_only` mode with logs
+disabled; model availability depends on the metadata Cursor exposes and the
+configured exclusions.
 
 Spans contain canonical attributes and recursively extracted `hook.*`
 attributes. Generated names use lowercase snake case. Values stay typed;

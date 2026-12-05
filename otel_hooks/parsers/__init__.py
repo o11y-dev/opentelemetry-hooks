@@ -37,7 +37,3 @@ _PROVIDER_EVENT_ADAPTERS = {
 def get_parser(ide: str, *, capture_policy: CapturePolicy | None = None) -> BaseParser:
     parser = _PROVIDER_EVENT_ADAPTERS.get(ide, _DEFAULT_EVENT_ADAPTER)
     return type(parser)(capture_policy=capture_policy) if capture_policy is not None else parser
-
-
-# Public parser lookup; the private spelling remains available in otel_hook.
-_event_adapter_for = get_parser
