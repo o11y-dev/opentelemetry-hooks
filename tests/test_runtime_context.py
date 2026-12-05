@@ -32,6 +32,19 @@ def test_reused_application_does_not_inherit_prior_configuration_aliases(tmp_pat
     assert current.context.invocation.source == 'cursor'
 
 
+def test_resource_encoding_is_resolved_before_explicit_provider_attributes(tmp_path):
+    current = application(tmp_path, 'resource', IDE_OTEL_LOCAL_SPANS='true',
+                          OTEL_RESOURCE_ATTRIBUTES='team=platform%2Cinfra,tag=a+b')
+    current._apply_config_env({})
+    assert current._init_tracing('claude')
+    try:
+        attributes = current.telemetry.tracer_provider.resource.attributes
+        assert attributes['team'] == 'platform,infra'
+        assert attributes['tag'] == 'a+b'
+    finally:
+        current.telemetry.shutdown()
+
+
 def test_configuration_is_local_to_each_application(tmp_path, monkeypatch):
     monkeypatch.delenv('IDE_OTEL_ENABLE_LOGS', raising=False)
     first = application(tmp_path, 'first')

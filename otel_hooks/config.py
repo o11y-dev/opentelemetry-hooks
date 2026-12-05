@@ -228,7 +228,7 @@ def _parse_resource_attributes(value: str) -> dict:
             continue
         k, v = pair.split("=", 1)
         if k.strip():
-            attrs[k.strip()] = v.strip()
+            attrs[k.strip()] = urllib.parse.unquote(v.strip())
     return attrs
 
 
