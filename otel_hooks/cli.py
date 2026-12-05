@@ -1,15 +1,18 @@
 """Agent registration and diagnostics CLI; runtime loads only when needed."""
+from __future__ import annotations
+
 import json
 import os
 import re
 import shutil
 import sys
-from typing import Optional, Protocol
+from typing import TYPE_CHECKING, Optional, Protocol
 
 import click
 
 from otel_hooks.workspace import _find_repo_root
-from .runtime.context import HookInvocation, RuntimeSnapshot
+if TYPE_CHECKING:
+    from .runtime.context import HookInvocation, RuntimeSnapshot
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +302,8 @@ def _runtime(ctx: click.Context) -> RuntimeApi:
 
 
 def _invocation(ctx: click.Context) -> HookInvocation:
+    from .runtime.context import HookInvocation
+
     params = ctx.find_root().params
     return HookInvocation(
         source=params.get("hook_source"), event=params.get("hook_event"),

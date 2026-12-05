@@ -37,6 +37,7 @@ import sys
 class NoRuntimeImports:
     def find_spec(self, fullname, path=None, target=None):
         assert fullname != "otel_hook", "management command imported the hook runtime"
+        assert not fullname.startswith("otel_hooks.runtime"), "management command imported runtime services"
         assert not fullname.startswith("opentelemetry"), "management command imported the SDK"
 sys.meta_path.insert(0, NoRuntimeImports())
 from otel_hooks.cli import run_cli
