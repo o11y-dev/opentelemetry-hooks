@@ -14,12 +14,46 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Iterator, NamedTuple, Protocol
 
 from ..parsers.base import ProviderEventAdapter
 from ..parsers.common import _session_key
 from ..timing import new_span_id
+
+
+@dataclass(slots=True)
+class _LockHold:
+    path: str
+    domain: str
+    pid: int
+    thread_id: int
+    probe: ContextVar
+    token: Any
+
+    @classmethod
+    def create(cls, path: str, domain: str):
+        probe = ContextVar('state_lock_context')
+        return cls(path, domain, os.getpid(), threading.get_ident(), probe, probe.set(True))
+
+    def same_execution(self) -> bool:
+        return self.pid == os.getpid() and self.thread_id == threading.get_ident()
+
+    def same_context(self) -> bool:
+        # A copied Context inherits ContextVar values, but it cannot reset a
+        # token created in the original Context. Refreshing the token after a
+        # successful probe keeps the owner's final reset valid.
+        try:
+            self.probe.reset(self.token)
+        except (ValueError, RuntimeError):
+            return False
+        self.token = self.probe.set(True)
+        return True
+
+
+_HELD_LOCKS: ContextVar[tuple[_LockHold, ...]] = ContextVar('state_lock_ownership', default=())
+_LEGACY_LOCK_ALIASES = {frozenset(('session', 'generation')), frozenset(('session', 'finalization'))}
 
 
 class StatePaths(Protocol):
@@ -124,6 +158,11 @@ class SessionStore(Protocol):
     def snapshot_root(self, session_key: str, context: dict,
                       expected: ExecutionSignature | tuple) -> RootExportSnapshot | None: ...
     def ack_root(self, snapshot: RootExportSnapshot) -> AckResult: ...
+    def observe(self, session_key: str, ide: str, event: str, data: dict,
+                initial_context: dict | None, new_context_factory: Callable[[], dict]) -> ObservationOwner: ...
+    def queue_observation(self, record: dict) -> ObservationSnapshot: ...
+    def load_export_identity(self, generation_key: str) -> dict | None: ...
+    def save_export_identity(self, generation_key: str, identity: dict) -> None: ...
 
 
 class FileSessionStore:
@@ -171,14 +210,26 @@ class FileSessionStore:
         batch locks while performing network I/O.
         """
         held = self._held_domains.get()
-        if domain == 'session' and 'batch' in held:
+        ownership = _HELD_LOCKS.get()
+        execution_holds = [item for item in ownership if item.same_execution()]
+        if domain == 'session' and any(item.domain == 'batch' for item in execution_holds):
             raise RuntimeError('session lock cannot be acquired inside a batch lock')
         path = Path(path)
+        physical_path = os.path.normcase(os.path.abspath(path))
+        same_file = [item for item in execution_holds if item.path == physical_path and item.same_context()]
+        if any(item.domain == domain for item in same_file):
+            raise RuntimeError('recursive acquisition of the same state lock domain')
+        # Preserve legacy filenames for cross-version serialization. Their
+        # prefixes can alias native session IDs such as "flush_x". Reenter
+        # only those known logical aliases owned by this exact execution and
+        # Context; another thread, process or copied Context still waits.
+        reentry = bool(same_file) and all(frozenset((item.domain, domain)) in _LEGACY_LOCK_ALIASES
+                                         for item in same_file)
         path.parent.mkdir(parents=True, exist_ok=True)
         timeout = self.settings.lock_timeout_seconds
         start = self.clock.time()
         fd = None
-        while True:
+        while not reentry:
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
                 break
@@ -191,11 +242,15 @@ class FileSessionStore:
                 if self.clock.time() - start > timeout:
                     raise TimeoutError(f'timed out acquiring state lock: {path}')
                 self.clock.sleep(0.01)
+        owner = _LockHold.create(physical_path, domain)
+        ownership_token = _HELD_LOCKS.set((*ownership, owner))
         token = self._held_domains.set((*held, domain))
         try:
             yield
         finally:
             self._held_domains.reset(token)
+            _HELD_LOCKS.reset(ownership_token)
+            owner.probe.reset(owner.token)
             if fd is not None:
                 try:
                     os.close(fd)
@@ -455,8 +510,8 @@ class FileSessionStore:
             return records
         owner = (session_context or {}).get('session_id')
         if owner:
-            transaction = self.transact_session(owner, snapshot)
-            if transaction.context is not None:
+            transaction = self.transact_session(owner, snapshot, expected_owner=execution_owner(session_context))
+            if transaction.matched and transaction.context is not None:
                 session_context.update(transaction.context)
                 records = transaction.value
             else:
@@ -539,10 +594,20 @@ class FileSessionStore:
         with self.session_lock(snapshot.session_key):
             latest = self.load_session(snapshot.session_key)
             if latest and execution_signature(latest) == snapshot.expected_signature:
-                self.remember_closed_session(snapshot.session_key, accepted_context)
-                self.clear_batch(f'{snapshot.session_key}_session')
-                self.clear_session(snapshot.session_key)
-            elif latest and latest.get('session_span_id') != snapshot.expected_signature.span_id:
+                # A producer journals before committing the session revision.
+                # Revision equality therefore cannot alone prove that every
+                # callback in the journal was in the accepted export snapshot.
+                journal_key = f'{snapshot.session_key}_session'
+                with self.batch_lock(journal_key):
+                    consumed = {batch_record_key(item) for item in snapshot.events}
+                    remaining = [item for item in self.load_batch(journal_key)
+                                 if batch_record_key(item) not in consumed]
+                    if remaining:
+                        return AckResult(False, len(remaining))
+                    self.remember_closed_session(snapshot.session_key, accepted_context)
+                    self.clear_batch(journal_key)
+                    self.clear_session(snapshot.session_key)
+            elif latest and execution_owner(latest) != snapshot.expected_signature[:2]:
                 self.remember_closed_session(snapshot.session_key, accepted_context)
                 latest['pending_session_exports'] = [item for item in latest.get('pending_session_exports', [])
                                                      if item != snapshot.filename]
@@ -645,15 +710,19 @@ class FileSessionStore:
                     context = json.load(stream)
                 if isinstance(context, dict) and context.get('finalizing') is True:
                     ready.append((mtime, path, context))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 continue
         candidates = sorted(ready) + [(mtime, path, None) for mtime, path in sorted(stale)]
         result = []
-        for _mtime, path, context in candidates[:self.settings.stale_flush_session_limit]:
+        for _mtime, path, context in candidates:
+            if len(result) >= self.settings.stale_flush_session_limit:
+                break
             try:
                 if context is None:
                     with path.open(encoding='utf-8') as stream:
                         context = json.load(stream)
+                if not isinstance(context, dict):
+                    continue
                 if not context:
                     path.unlink()
                     continue
@@ -662,6 +731,6 @@ class FileSessionStore:
                     key = path.name.removesuffix('.json')
                 if self.session_path(key).absolute() == path.absolute():
                     result.append((path, context))
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, RecursionError):
                 continue
         return result

@@ -1,7 +1,9 @@
 """File transactions preserve observed ownership and exact retry snapshots."""
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 import json
+import multiprocessing
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,6 +62,84 @@ def test_equal_native_session_and_generation_ids_use_distinct_lock_domains(store
                 pytest.fail('reverse lock order entered')
 
 
+@pytest.mark.parametrize('outer,key', [('generation', 'flush_x'), ('finalization', 'finalize_x')])
+def test_known_legacy_lock_alias_reentry_holds_outer_file(store, outer, key):
+    outer_lock = getattr(store, outer + '_lock')
+    path = getattr(store, outer + '_lock_path')('x')
+    store.settings = replace(store.settings, lock_timeout_seconds=0.01)
+    with outer_lock('x'):
+        assert path.exists()
+        with store.session_lock(key):
+            assert path.exists()
+            assert store._held_domains.get() == (outer, 'session')
+        assert path.exists()
+        assert store._held_domains.get() == (outer,)
+    assert not path.exists()
+
+
+def test_same_domain_lock_reentry_still_rejects_nested_transaction(store):
+    store.settings = replace(store.settings, lock_timeout_seconds=0.01)
+    with store.session_lock('s'):
+        with pytest.raises((RuntimeError, TimeoutError)):
+            with store.session_lock('s'):
+                pytest.fail('same-domain recursive lock entered')
+        assert store.session_lock_path('s').exists()
+
+
+def test_copied_context_cannot_claim_legacy_alias_reentry(store):
+    store.settings = replace(store.settings, lock_timeout_seconds=0.01)
+    with store.generation_lock('x'):
+        def copied_lock():
+            with pytest.raises(TimeoutError):
+                with store.session_lock('flush_x'):
+                    pytest.fail('copied context bypassed the physical lock')
+        copy_context().run(copied_lock)
+        assert store.generation_lock_path('x').exists()
+
+
+def test_other_thread_cannot_claim_legacy_alias_reentry(store):
+    store.settings = replace(store.settings, lock_timeout_seconds=0.01)
+    with store.generation_lock('x'):
+        def foreign_lock():
+            with pytest.raises(TimeoutError):
+                with store.session_lock('flush_x'):
+                    pytest.fail('other thread bypassed the physical lock')
+        inherited = copy_context()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            workers.submit(inherited.run, foreign_lock).result(timeout=3)
+        assert store.generation_lock_path('x').exists()
+
+
+@pytest.mark.skipif('fork' not in multiprocessing.get_all_start_methods(), reason='requires inherited fork context')
+def test_forked_process_cannot_claim_inherited_legacy_alias_ownership(store):
+    store.settings = replace(store.settings, lock_timeout_seconds=0.01)
+    fork = multiprocessing.get_context('fork')
+    receive, send = fork.Pipe(duplex=False)
+    def child():
+        try:
+            with store.session_lock('flush_x'):
+                send.send('acquired')
+        except TimeoutError:
+            send.send('blocked')
+        finally:
+            send.close()
+    with store.generation_lock('x'):
+        process = fork.Process(target=child)
+        process.start()
+        send.close()
+        try:
+            assert receive.poll(3), 'child lock probe did not finish'
+            assert receive.recv() == 'blocked'
+        finally:
+            process.join(timeout=3)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=3)
+            receive.close()
+        assert process.exitcode == 0
+        assert store.generation_lock_path('x').exists()
+
+
 def test_ack_does_not_drop_callbacks_appended_during_export(store):
     store.append_batch('g', 'PreToolUse', callback(10))
     snapshot = store.snapshot_batch('g')
@@ -84,6 +164,28 @@ def test_batch_snapshot_publishes_handoff_without_dropping_unknown_state(store):
     assert snapshot.consumed == {snapshot.records[0]['span_id']}
 
 
+def test_batch_snapshot_does_not_publish_a_prior_execution_handoff_into_successor(store):
+    prior = context()
+    successor = context(session_span_id='3' * 16, execution_epoch=1, future_successor_field=True)
+    store.write_session('s', successor)
+    event = store.append_batch('g', 'Stop', callback())
+    snapshot = store.snapshot_batch('g', prior)
+    assert snapshot.records == (event,)
+    assert prior == context()
+    assert store.load_session('s') == successor
+    assert 'batch_handoffs' not in store.load_session('s')
+
+
+def test_batch_snapshot_checks_epoch_even_when_span_id_matches(store):
+    prior = context()
+    successor = context(execution_epoch=1)
+    store.write_session('s', successor)
+    store.append_batch('g', 'Stop', callback())
+    store.snapshot_batch('g', prior)
+    assert prior == context()
+    assert store.load_session('s') == successor
+
+
 def test_root_ack_refuses_new_observations_and_extends_frozen_snapshot(store):
     current = context()
     store.write_session('s', current)
@@ -104,6 +206,27 @@ def test_root_ack_refuses_new_observations_and_extends_frozen_snapshot(store):
     assert store.load_closed_session('s', 'copilot')['session_span_id'] == '1' * 16
 
 
+def test_root_ack_retains_journal_append_when_revision_commit_failed(store, monkeypatch):
+    current = context()
+    store.write_session('s', current)
+    store.append_batch('s_session', 'SessionStart', callback(10))
+    snapshot = store.snapshot_root('s', current, execution_signature(current))
+    with monkeypatch.context() as failed_write:
+        def fail(*_args):
+            raise OSError('fixture replacement failed')
+        failed_write.setattr(os, 'replace', fail)
+        def append_before_commit(latest):
+            store.append_batch('s_session', 'SessionEnd', callback(30))
+            latest['observation_revision'] += 1
+        with pytest.raises(OSError):
+            store.transact_session('s', append_before_commit)
+    assert execution_signature(store.load_session('s')) == snapshot.expected_signature
+    assert not store.ack_root(snapshot)
+    assert store.load_session('s') is not None
+    assert len(store.load_batch('s_session')) == 2
+    assert (Path(store.paths.batch_dir) / snapshot.filename).exists()
+
+
 def test_ack_prior_root_preserves_successor_context_and_callback_journal(store):
     prior = context()
     store.write_session('s', prior)
@@ -118,6 +241,20 @@ def test_ack_prior_root_preserves_successor_context_and_callback_journal(store):
     assert latest['session_span_id'] == '3' * 16
     assert latest['future_extension'] == successor['future_extension']
     assert latest['pending_session_exports'] == []
+    assert store.load_batch('s_session') == [next_event]
+
+
+def test_ack_prior_root_recognizes_successor_epoch_with_reused_span_id(store):
+    prior = context()
+    store.write_session('s', prior)
+    store.append_batch('s_session', 'SessionEnd', callback())
+    snapshot = store.snapshot_root('s', prior, execution_signature(prior))
+    successor = context(execution_epoch=1, pending_session_exports=[snapshot.filename])
+    store.write_session('s', successor)
+    store.clear_batch('s_session')
+    next_event = store.append_batch('s_session', 'SessionStart', callback(40))
+    assert store.ack_root(snapshot)
+    assert store.load_session('s') == {**successor, 'pending_session_exports': []}
     assert store.load_batch('s_session') == [next_event]
 
 
@@ -234,3 +371,34 @@ def test_stale_selection_is_bounded_and_does_not_expire_recent_pending_sessions(
     selected = store.stale_sessions()
     assert [item[0] for item in selected] == [store.session_path('old')]
     assert store.load_session('new') is not None
+
+
+@pytest.mark.parametrize('invalid', ['[1]', '1', '"not-an-object"', 'true', '[' * 2000 + ']' * 2000])
+def test_malformed_stale_record_does_not_hide_a_valid_candidate(store, invalid):
+    store.settings = StoreSettings(ttl_seconds=10, stale_flush_session_limit=1)
+    store.write_session('valid', context(session_id='valid'))
+    bad = store.session_path('bad')
+    bad.write_text(invalid)
+    os.utime(bad, (1, 1))
+    os.utime(store.session_path('valid'), (2, 2))
+    assert store.stale_sessions() == [(store.session_path('valid'), store.load_session('valid'))]
+    assert bad.read_text() == invalid
+
+
+@pytest.mark.parametrize('recent', [False, True])
+def test_stale_record_recursion_failure_does_not_abort_other_candidates(store, monkeypatch, recent):
+    store.settings = StoreSettings(ttl_seconds=10, stale_flush_session_limit=1)
+    store.write_session('valid', context(session_id='valid', finalizing=recent))
+    store.write_session('bad', context(session_id='bad', finalizing=recent))
+    bad = store.session_path('bad')
+    if not recent:
+        os.utime(bad, (1, 1))
+        os.utime(store.session_path('valid'), (2, 2))
+    original_load = json.load
+    def recursive_read(stream, *args, **kwargs):
+        if Path(stream.name) == bad:
+            raise RecursionError('fixture nested data')
+        return original_load(stream, *args, **kwargs)
+    monkeypatch.setattr(json, 'load', recursive_read)
+    assert store.stale_sessions() == [(store.session_path('valid'), store.load_session('valid'))]
+    assert bad.exists()
