@@ -402,12 +402,14 @@ def test_batch_terminal_is_journaled_before_initialization(runtime, monkeypatch,
 
 
 def test_terminal_interleaving_snapshot_cannot_disappear(runtime, monkeypatch):
+    from otel_hooks.runtime import batching
+
     tracer, exporter, send, _ = runtime
     send('UserPromptSubmit', 10)
     send('SubagentStart', 20, agent_id='child')
     decision = hook._buffer_generation_end('s', 'Stop', {
         'session_id': 's', '_hook_event_time_ns': 30, '_hook_observed_time_ns': 30}, 'claude')
-    original = hook.batch_timing
+    original = batching.batch_timing
     inserted = False
 
     def interleave(batch):
@@ -419,7 +421,7 @@ def test_terminal_interleaving_snapshot_cannot_disappear(runtime, monkeypatch):
                 '_hook_observed_time_ns': 40}, 'claude')
         return original(batch)
 
-    monkeypatch.setattr('otel_hooks.runtime.application.batch_timing', interleave)
+    monkeypatch.setattr(batching, 'batch_timing', interleave)
     assert hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
     state = hook._load_session_context('s')
     assert not [scope for scope in state.get('stream_scopes', []) if scope['data'].get('agent_id') == 'child']

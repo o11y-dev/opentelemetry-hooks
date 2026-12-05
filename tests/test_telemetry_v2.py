@@ -677,7 +677,8 @@ def test_oversized_log_body_omission_happens_before_persistence(tmp_path, monkey
     monkeypatch.setattr(hook, '_buffer_session_event', buffer)
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_emit_stdout_response', lambda *args: None)
-    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', max_log_body_bytes=40, max_string_length=8))
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(
+        mode='full', max_log_body_bytes=40, max_string_length=8, logs_enabled=True))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     monkeypatch.setattr(hook, '_load_input', lambda: {'hook_event_name': 'PreToolUse', 'session_id': 's',
                         'tool_use_id': 'call', 'tool_input': {'command': 'é' * 1000}})

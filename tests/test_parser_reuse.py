@@ -1,5 +1,6 @@
 """Parsing shortcuts preserve original evidence and the capture boundary."""
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ def prepare_callback(monkeypatch):
 
         def run(payload, capture, provider="claude"):
             original = deepcopy(payload)
+            capture = replace(capture, logs_enabled=True)
             monkeypatch.setattr(hook, "_CAPTURE_POLICY", capture)
             adapter = adapter_for(provider)
             parse = Mock(wraps=adapter.parse)

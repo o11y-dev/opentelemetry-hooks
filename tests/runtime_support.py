@@ -65,7 +65,8 @@ class _TestTransport:
             receipt = (self.emitter or emit)(snapshot, execution_budget)
             if receipt.initialized and self.trace_delivery is not None:
                 accepted = self.trace_delivery(authoritative_signal='traces')
-                receipt = replace(receipt, traces_accepted=receipt.traces_accepted and accepted)
+                receipt = replace(receipt, traces_accepted=receipt.traces_accepted and accepted,
+                                  exported_span_ids=receipt.exported_span_ids if accepted else ())
             return receipt
 
         service.emit = deliver
