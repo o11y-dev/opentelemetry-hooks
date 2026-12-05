@@ -253,7 +253,9 @@ class FileSessionStore:
             owner.active = False
             self._held_domains.reset(token)
             _HELD_LOCKS.reset(ownership_token)
-            self._held_domains.set(tuple(item.domain for item in _HELD_LOCKS.get() if item.same_execution()))
+            active_domains = tuple(item.domain for item in _HELD_LOCKS.get() if item.same_execution())
+            if self._held_domains.get() != active_domains:
+                self._held_domains.set(active_domains)
             owner.probe.reset(owner.token)
             if fd is not None:
                 try:

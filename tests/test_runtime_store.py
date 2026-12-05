@@ -33,6 +33,16 @@ def context(**updates):
             'future_extension': {'items': [1, 2]}, **updates}
 
 
+def test_short_lived_store_does_not_leave_context_bindings(store):
+    isolated = copy_context()
+    before = {key for key, _value in isolated.items()}
+    def acquire():
+        with store.session_lock('s'):
+            pass
+    isolated.run(acquire)
+    assert {key for key, _value in isolated.items()} == before
+
+
 def callback(timestamp=20):
     return {'session_id': 's', '_hook_event_time_ns': timestamp, '_hook_observed_time_ns': timestamp}
 
