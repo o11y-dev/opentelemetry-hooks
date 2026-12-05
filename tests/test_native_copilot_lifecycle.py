@@ -272,15 +272,15 @@ def test_resume_after_failed_finalization_keeps_new_events_and_retry_identity(
     send('postToolUse', 40, **tool_fields('original-call'),
          toolResult={'resultType': 'success', 'textResultForLlm': 'original result'})
     if failure_stage == 'generation':
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+        set_trace_delivery(hook, lambda **kwargs: False)
     send('agentStop', 50, stopReason='end_turn')
     if failure_stage == 'session':
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: not by_role(copilot.spans, 'session'))
+        set_trace_delivery(hook, lambda **kwargs: not by_role(copilot.spans, 'session'))
     send('sessionEnd', 60, reason='complete')
     original = by_role(copilot.spans, 'generation')[0]
     original_root = by_role(copilot.spans, 'session')[0] if failure_stage == 'session' else None
     assert hook._load_session_context(ROOT)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     send('sessionStart', 70, source='resume')
     send('userPromptSubmitted', 80, prompt='resumed generation')
     send('preToolUse', 90, **tool_fields('resumed-call', 'printf "resumed generation\\n"'))

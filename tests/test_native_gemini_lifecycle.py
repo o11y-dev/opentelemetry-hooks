@@ -132,12 +132,12 @@ def test_idless_gemini_invocation_identity_survives_export_retry(runtime, monkey
     send('BeforeAgent', 1)
     send('BeforeTool', 3, tool_name='run_shell_command', tool_input=arguments)
     send('BeforeModel', 5)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('AfterTool', 9, tool_name='run_shell_command', tool_input=arguments)
     send('AfterAgent', 11)
     before_exports = by_role(exporter, 'tool')
     before = before_exports[-1]
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     send('SessionEnd', 12)
     after_exports = by_role(exporter, 'tool')
     assert len(after_exports) > len(before_exports)
@@ -233,11 +233,11 @@ def test_gemini_failed_root_replay_does_not_replace_later_end_observations(
     send('SessionStart', 10, event_id=None)
     send('BeforeAgent', 20, event_id=None)
     send('AfterAgent', 30, event_id=None)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('SessionEnd', 40, event_id=None, reason='exit')
     first = by_role(exporter, 'session')[-1]
     first_export_count = len(by_role(exporter, 'session'))
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     send('SessionEnd', 50, event_id=None, reason='exit')
     send('SessionEnd', 60, event_id=None, reason='exit')
 
@@ -377,13 +377,13 @@ def test_gemini_end_appended_after_root_snapshot_survives_earlier_acknowledgemen
             return result
         return journal(session_key, event_name, data, **kwargs)
 
-    def pause_first_export(tracer, session_key, session_ctx, ide, flush=True, *, session_events=None):
+    def pause_first_export(session_key, session_ctx, ide, *, session_events=None):
         if inputs.payload['timestamp_ns'] == 40:
             assert {entry['timestamp_ns'] for entry in session_events
                     if entry['event'] == 'SessionEnd'} == {40}
             first_snapshot_frozen.set()
             assert second_journaled.wait(timeout=5)
-        return flush_session(tracer, session_key, session_ctx, ide, flush=flush,
+        return flush_session(session_key, session_ctx, ide,
                              session_events=session_events)
 
     monkeypatch.setattr(hook, '_journal_session_end', pause_second_journal)
@@ -433,14 +433,14 @@ def test_failed_gemini_late_end_replays_exact_observation_without_reexporting_ro
     send('AfterAgent', 30, event_id=None)
     send('SessionEnd', 40, event_id=None, reason='exit')
     session = by_role(exporter, 'session')[0]
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('SessionEnd', 50, event_id=None, reason='exit', note='API_KEY=late-secret')
     first_exports = [span for span in _gemini_end_callbacks(exporter) if span.start_time == 50]
     assert len(first_exports) == 1
     first_log = next(record for record in _gemini_end_logs(native_gemini_logs)
                      if record.body['timestamp_ns'] == 50)
     assert all('late-secret' not in path.read_text() for path in root.rglob('*.json*'))
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     send('SessionEnd', 60, event_id=None, reason='exit')
 
     replayed = [span for span in _gemini_end_callbacks(exporter) if span.start_time == 50]

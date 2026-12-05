@@ -1,4 +1,5 @@
 """Real SDK regressions from the final 0.16.0 release review."""
+from tests.runtime_support import emit_callback
 from tests.runtime_support import use_tracer
 from tests.runtime_support import use_log_handler
 from tests.runtime_support import set_trace_delivery, use_trace_provider
@@ -33,8 +34,8 @@ def runtime(tmp_path, monkeypatch):
         monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
-        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda: None)
+        set_trace_delivery(hook, lambda **kwargs: True)
         exporter = InMemorySpanExporter()
         provider = TracerProvider(id_generator=PersistedIdGenerator())
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -97,15 +98,15 @@ def test_streaming_generation_identity_and_key_survive_export_retry(runtime, mon
     tracer, exporter, send, _ = runtime
     monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
     send('UserPromptSubmit', 10)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('Stop', 20)
     before = by_role(exporter, 'generation')[-1]
     queued = hook._load_session_context('s')['stream_outbox']
     generation = next(record for record in queued if record['role'] == 'generation')
     assert generation['generation_key'] == 's_gen_1'
     assert 'generation_id' not in generation['data']
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    assert hook._emit_streaming_event(tracer, 's', 'Stop', {'_replay_only': True}, 'claude', None)
+    set_trace_delivery(hook, lambda **kwargs: True)
+    assert hook._emit_streaming_event('s', 'Stop', {'_replay_only': True}, 'claude', None)
     after = by_role(exporter, 'generation')[-1]
     assert after.context == before.context
     assert (after.start_time, after.end_time) == (before.start_time, before.end_time)
@@ -175,15 +176,15 @@ def test_native_claude_message_identity_survives_batch_retry(runtime, monkeypatc
     send('UserPromptSubmit', 5)
     send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
          turn_id='turn', message_id='message', final=True, delta='DONE')
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('Stop', 20)
     before = next(span for span in by_role(exporter, 'callback') if span.name.endswith('.MessageDisplay'))
     queued = next(entry['data'] for entry in hook._load_batch_events('s_gen_1')
                   if entry['event'] == 'MessageDisplay')
     assert queued['_hook_observed_agent_engine'] == 'claude'
     assert 'transcript_path' not in queued
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    assert hook._flush_generation(tracer, 's_gen_1', hook._load_session_context('s'), 'claude')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    assert hook._flush_generation('s_gen_1', hook._load_session_context('s'), 'claude')
     after = [span for span in by_role(exporter, 'callback') if span.name.endswith('.MessageDisplay')][-1]
     assert after.attributes['o11y.client.name'] == 'claude'
     assert after.context == before.context
@@ -201,7 +202,7 @@ def test_native_claude_message_identity_survives_streaming_retry(runtime, monkey
     # the first observed generation callback and contributes a shared turn_id.
     send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
          turn_id='turn', message_id='message', final=True, delta='DONE')
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('Stop', 20)
     before = by_role(exporter, 'generation')[-1]
     assert before.attributes['o11y.client.name'] == 'claude'
@@ -210,8 +211,8 @@ def test_native_claude_message_identity_survives_streaming_retry(runtime, monkey
     assert queued['data']['_hook_observed_agent_engine'] == 'claude'
     assert 'transcript_path' not in queued['data']
     generation_key = queued['generation_key']
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    assert hook._emit_streaming_event(tracer, 's', 'Stop', {'_replay_only': True}, 'claude', None)
+    set_trace_delivery(hook, lambda **kwargs: True)
+    assert hook._emit_streaming_event('s', 'Stop', {'_replay_only': True}, 'claude', None)
     after = by_role(exporter, 'generation')[-1]
     assert after.attributes['o11y.client.name'] == 'claude'
     assert after.attributes['o11y.client.generation_id'] == generation_key
@@ -308,13 +309,13 @@ def test_native_claude_nested_launch_retains_parent_and_generation(runtime, monk
     send('PreToolUse', 60, agent_id='child', tool_name='Bash', tool_use_id='bash')
     send('PostToolUse', 70, agent_id='child', tool_name='Bash', tool_use_id='bash')
     if retry_child:
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+        set_trace_delivery(hook, lambda **kwargs: False)
     send('SubagentStop', 80, agent_id='child', agent_type='fork')
     if retry_child:
         before = next(span for span in by_role(exporter, 'subagent')
                       if span.attributes['o11y.client.agent_id'] == 'child')
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-        assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {'_replay_only': True}, 'claude', None)
+        set_trace_delivery(hook, lambda **kwargs: True)
+        assert hook._emit_streaming_event('s', 'SubagentStop', {'_replay_only': True}, 'claude', None)
         after = [span for span in by_role(exporter, 'subagent')
                  if span.attributes['o11y.client.agent_id'] == 'child'][-1]
         assert after.context == before.context
@@ -422,10 +423,10 @@ def test_terminal_interleaving_snapshot_cannot_disappear(runtime, monkeypatch):
         return original(batch)
 
     monkeypatch.setattr(batching, 'batch_timing', interleave)
-    assert hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
+    assert hook._flush_generation(decision.generation_key, hook._load_session_context('s'), 'claude')
     state = hook._load_session_context('s')
     assert not [scope for scope in state.get('stream_scopes', []) if scope['data'].get('agent_id') == 'child']
-    assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {'_replay_only': True}, 'claude', None)
+    assert hook._emit_streaming_event('s', 'SubagentStop', {'_replay_only': True}, 'claude', None)
     children = by_role(exporter, 'subagent')
     assert len(children) == 1
     assert (children[0].start_time, children[0].end_time) == (20, 40)
@@ -440,8 +441,8 @@ def test_snapshot_ack_retains_a_callback_appended_during_export(runtime, monkeyp
         hook._append_batch_event(decision.generation_key, 'Notification', {
             'session_id': 's', '_hook_event_time_ns': 40, '_hook_observed_time_ns': 40})
         return True
-    set_trace_delivery(monkeypatch, hook, flush)
-    assert not hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
+    set_trace_delivery(hook, flush)
+    assert not hook._flush_generation(decision.generation_key, hook._load_session_context('s'), 'claude')
     assert any(entry['event'] == 'Notification' for entry in hook._load_batch_events(decision.generation_key))
 
 
@@ -452,8 +453,8 @@ def test_quarantine_retires_source_markers_but_keeps_deferred_scope(runtime, mon
     decision = hook._buffer_generation_end('s', 'Stop', {
         'session_id': 's', '_hook_event_time_ns': 30, '_hook_observed_time_ns': 30}, 'claude')
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(max_export_attempts=1))
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
-    assert not hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
+    set_trace_delivery(hook, lambda **kwargs: False)
+    assert not hook._flush_generation(decision.generation_key, hook._load_session_context('s'), 'claude')
     state = hook._load_session_context('s')
     assert decision.generation_key not in state.get('batch_scope_sources', {})
     assert len(state['stream_scopes']) == 1
@@ -468,7 +469,7 @@ def test_finalization_keeps_discovered_generation_count_and_memory(runtime):
                                      ('Stop', 40, {})]:
         hook._append_batch_event('discovered', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
                                                       '_hook_observed_time_ns': timestamp, **fields})
-    assert hook._finalize_session(tracer, 's', context, 'claude')
+    assert hook._finalize_session('s', context, 'claude')
     root = by_role(exporter, 'session')[0]
     assert root.attributes['o11y.client.generation_count'] == 1
     assert root.attributes['o11y.client.memory.tools_used_count'] == 1
@@ -480,8 +481,7 @@ def test_byte_bounded_structured_result_carries_incompleteness(runtime, monkeypa
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     terminal = bound_runtime_payload({'filler': 'x' * 3000, 'tool_output': {'a': 'y' * 1500}}, policy)
     data = completed_data({'tool_name': 'read', 'tool_use_id': 'call'}, terminal, 'PostToolUse')
-    with tracer.start_as_current_span('tool') as span:
-        hook._populate_span(span, 'PreToolUse', data, 'claude', span_role='tool')
+    span = emit_callback(hook, 'PreToolUse', data, 'claude', role='tool')
     assert 'gen_ai.tool.call.result' not in span.attributes
     assert terminal['_payload_facts']['tool_output']['length'] == 1509
 
@@ -492,8 +492,7 @@ def test_incomplete_result_does_not_remove_complete_start_arguments(runtime, mon
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     start = bound_runtime_payload({'tool_name': 'read', 'tool_use_id': 'call', 'tool_input': {'path': '/fixture'}}, policy)
     end = bound_runtime_payload({'filler': 'x' * 3000, 'tool_output': {'a': 'y' * 1500}}, policy)
-    with tracer.start_as_current_span('tool') as span:
-        hook._populate_span(span, 'PreToolUse', completed_data(start, end, 'PostToolUse'), 'claude', span_role='tool')
+    span = emit_callback(hook, 'PreToolUse', completed_data(start, end, 'PostToolUse'), 'claude', role='tool')
     assert json.loads(span.attributes['gen_ai.tool.call.arguments']) == {'path': '/fixture'}
     assert 'gen_ai.tool.call.result' not in span.attributes
 
@@ -513,8 +512,7 @@ def test_excluded_result_fields_never_claim_a_complete_result(runtime, monkeypat
 def test_response_provider_evidence_wins_over_historical_model_for_accounting(runtime):
     tracer, _, _, _ = runtime
     data = {'response_model': 'gpt-4o', 'usage': {'input_tokens': 300, 'cache_read_input_tokens': 200, 'output_tokens': 100}}
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'Stop', data, 'cursor', session_ctx={'last_known_model': 'claude-sonnet'})
+    span = emit_callback(hook, 'Stop', data, 'cursor', session_ctx={'last_known_model': 'claude-sonnet'})
     assert span.attributes['gen_ai.provider.name'] == 'openai'
     assert span.attributes['gen_ai.usage.input_tokens'] == 300
     assert span.attributes['o11y.usage.total_tokens'] == 400
@@ -528,8 +526,7 @@ def test_masking_omits_unsafe_configured_model_before_sampling(runtime, monkeypa
     monkeypatch.setenv('CLAUDE_MODEL', secret)
     initial = hook._initial_span_attributes('callback', 'Stop', {})
     assert secret not in initial.values()
-    with tracer.start_as_current_span('callback', attributes=initial) as span:
-        hook._populate_span(span, 'Stop', {}, 'claude')
+    span = emit_callback(hook, 'Stop', {}, 'claude')
     assert secret not in span.attributes.values()
 
 
@@ -557,8 +554,7 @@ def test_final_budget_does_not_shorten_mcp_or_agent_identity(runtime, monkeypatc
     policy = CapturePolicy(mode='full', max_string_length=3)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     data = bound_runtime_payload({'mcp_server': 'catalog', 'mcp_tool': 'lookup', 'agent_version': '1.23.45'}, policy)
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'AfterMCPExecution', data, 'cursor')
+    span = emit_callback(hook, 'AfterMCPExecution', data, 'cursor')
     for key, expected in {'o11y.client.mcp_server': 'catalog', 'o11y.client.mcp_tool': 'lookup',
                           'gen_ai.agent.version': '1.23.45'}.items():
         assert key not in span.attributes or span.attributes[key] == expected
@@ -570,8 +566,7 @@ def test_mcp_facts_describe_original_output_across_masking(runtime, monkeypatch,
     policy = CapturePolicy(mode='full', mask=True)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     data = bound_runtime_payload({'mcp_server': 'catalog', 'mcp_tool': 'lookup', source: {'password': 'xyz'}}, policy)
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'AfterMCPExecution', data, 'cursor')
+    span = emit_callback(hook, 'AfterMCPExecution', data, 'cursor')
     original = '{"password": "xyz"}'
     assert span.attributes['o11y.client.mcp.output.length'] == len(original)
     assert span.attributes['o11y.client.mcp.output.sha256'] == hashlib.sha256(original.encode()).hexdigest()

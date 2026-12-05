@@ -90,7 +90,7 @@ def test_foreign_provider_backlog_cannot_starve_accepted_root_callback(runtime, 
         retained[path] = path.read_bytes()
     target, record = _queue(context, 'gemini', 'zzz-current-provider', 100)
 
-    hook._drain_closed_session_observations(tracer, 'gemini')
+    hook._drain_closed_session_observations('gemini')
 
     assert not target.exists()
     assert all(path.read_bytes() == original for path, original in retained.items())
@@ -104,7 +104,7 @@ def test_invalid_queue_record_cannot_block_valid_callback(runtime, monkeypatch, 
     invalid_path = target.parent / '000-invalid.json'
     invalid_path.write_text(invalid)
 
-    hook._drain_closed_session_observations(tracer, 'gemini')
+    hook._drain_closed_session_observations('gemini')
 
     assert not target.exists()
     assert not invalid_path.exists()
@@ -117,7 +117,7 @@ def test_late_callback_retried_by_another_session_reaches_its_own_file(runtime, 
     _, exporter, context, root = _accepted_root(runtime, monkeypatch)
     target, record = _queue(context, 'gemini', 'late-from-earlier-session', 100)
     monkeypatch.setattr(hook, '_local_spans_enabled', lambda: True)
-    monkeypatch.setattr(hook, '_FILE_EXPORTER_PATHS', set())
+    monkeypatch.setattr(hook.telemetry, 'file_exporter_paths', set())
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     use_trace_provider(hook, provider)
@@ -126,7 +126,7 @@ def test_late_callback_retried_by_another_session_reaches_its_own_file(runtime, 
     current_path = Path(hook._local_span_path('another-session'))
     hook._enable_file_exporter(str(current_path), expected_session_key='another-session')
     try:
-        hook._drain_closed_session_observations(provider.get_tracer('closed-session-file-delivery'), 'gemini')
+        hook._drain_closed_session_observations('gemini')
     finally:
         provider.shutdown()
 
@@ -161,10 +161,10 @@ def test_deferred_callback_append_after_root_snapshot_survives_ack(runtime, even
     assert observe('SessionStart', 10) == 0
     assert observe('BeforeAgent', 20) == 0
     assert observe('AfterAgent', 30) == 0
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     assert observe('SessionEnd', 40) == 0
     original = sdk_contracts.by_role(exporter, 'session')[-1]
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
 
     before_append = threading.Event()
     snapshot_frozen = threading.Event()

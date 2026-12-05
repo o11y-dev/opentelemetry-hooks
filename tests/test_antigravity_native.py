@@ -155,8 +155,8 @@ def native_runtime(tmp_path, monkeypatch):
         monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
-        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda: None)
+        set_trace_delivery(hook, lambda **kwargs: True)
         exporter = InMemorySpanExporter()
         provider = TracerProvider(id_generator=PersistedIdGenerator())
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -188,17 +188,17 @@ def test_native_sdk_generation_tools_privacy_and_retry(native_runtime, monkeypat
     send('PostInvocation', 50, invocationNum=0, initialNumSteps=0)
     send('PreInvocation', 60, invocationNum=1, initialNumSteps=2)
     send('PostInvocation', 70, invocationNum=1, initialNumSteps=2)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     send('Stop', 80, executionNum=0, terminationReason='NO_TOOL_CALL', fullyIdle=True, continuationActive=False)
     generations = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'generation']
     assert len(generations) == 1
     before = generations[0]
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     state = hook._load_session_context('native-conversation')
     if batch:
-        assert hook._flush_generation(tracer, 'native-conversation_gen_1', state, 'antigravity')
+        assert hook._flush_generation('native-conversation_gen_1', state, 'antigravity')
     else:
-        assert hook._emit_streaming_event(tracer, 'native-conversation', 'Stop', {'_replay_only': True}, 'antigravity', None)
+        assert hook._emit_streaming_event('native-conversation', 'Stop', {'_replay_only': True}, 'antigravity', None)
     after = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'generation'][-1]
     assert before.context == after.context
     assert (before.start_time, before.end_time) == (after.start_time, after.end_time)

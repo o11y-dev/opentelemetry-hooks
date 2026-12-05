@@ -20,9 +20,7 @@ from otel_hooks.session_ownership import NativeSessionOwners
 from otel_hooks.cursor_subagents import CursorSubagentBindings
 from otel_hooks.streaming import plan as plan_streaming, defer_batch_scopes
 from otel_hooks.semconv import operation_attributes
-from otel_hooks.timing import (
-    new_span_id, boundaries as boundaries, matching_terminal as matching_terminal,
-)
+from otel_hooks.timing import new_span_id
 from otel_hooks.lifecycle import (
     BufferedEventDecision, enrich_buffered_event,
 )
@@ -35,114 +33,47 @@ from otel_hooks.enrichment import (
     _HOOK_SCHEMA_VERSION, _TELEMETRY_SOURCE, _apply_enrichment_attributes,
     _apply_memory_summary_attrs, _set_if_present,
 )
-from otel_hooks.attributes import _OBSERVATION_FIELDS as _OBSERVATION_FIELDS
+
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.config import (
-    environment_settings, merge_settings, shared_claude_settings,
-    export_enforced, _coerce_env_value as _coerce_env_value,
-    _headers_to_env as _headers_to_env,
-    _load_mdm_config_macos as _load_mdm_config_macos,
-    _load_mdm_config_windows as _load_mdm_config_windows,
-    _load_json_config as _load_json_config,
-    _parse_resource_attributes as _parse_resource_attributes,
-    _parse_otlp_headers as _parse_otlp_headers,
+    environment_settings, merge_settings, shared_claude_settings, export_enforced,
+    _coerce_env_value, _load_mdm_config_macos, _load_mdm_config_windows,
+    _load_json_config, _parse_resource_attributes,
 )
-from otel_hooks.parsers.events import (
-    _COPILOT_EVENTS as _COPILOT_EVENTS,
-    _WINDSURF_EVENT_ALIASES as _WINDSURF_EVENT_ALIASES,
-    _INPUT_ALIASES as _INPUT_ALIASES,
-    _GENERATION_START_EVENTS as _GENERATION_START_EVENTS,
-    _GENERATION_END_EVENTS as _GENERATION_END_EVENTS,
-    _TRACE_ID_RE as _TRACE_ID_RE,
-    _SPAN_ID_RE as _SPAN_ID_RE,
-    _MCP_EVENTS as _MCP_EVENTS,
+from otel_hooks.events import (
+    _GENERATION_START_EVENTS, _GENERATION_END_EVENTS, _TRACE_ID_RE, _SPAN_ID_RE,
 )
 from otel_hooks.parsers.common import (
-    _EMAIL_RE as _EMAIL_RE,
-    _TOKEN_RE as _TOKEN_RE,
-    _HOME_RE as _HOME_RE,
-    _safe_bool as _safe_bool,
-    _stringify as _stringify,
-    _first_present as _first_present,
-    _normalize_input_data as _normalize_input_data,
-    _hash_text as _hash_text,
-    _lower_or_none,
-    _mask_text as _mask_text,
-    _text_max_chars as _text_max_chars,
-    _session_key as _session_key,
-    _generation_key_from_data as _generation_key_from_data,
-    _parse_encoded_mcp_tool_name as _parse_encoded_mcp_tool_name,
-    _normalize_mcp_event_data as _normalize_mcp_event_data,
+    _safe_bool, _first_present, _normalize_input_data,
+    _session_key, _generation_key_from_data,
 )
-from otel_hooks.parsers.models import (
-    ConversationRecord as ConversationRecord,
-    AgentRelationship as AgentRelationship,
-    WorkspaceIdentity as WorkspaceIdentity,
-    NativeTelemetryContext as NativeTelemetryContext,
-    CanonicalHookEvent as CanonicalHookEvent,
-)
-from otel_hooks.parsers.base import (
-    ProviderEventAdapter as ProviderEventAdapter,
-)
-from otel_hooks.parsers.cursor import (
-    CursorEventAdapter as CursorEventAdapter,
-)
-from otel_hooks.parsers.windsurf import (
-    WindsurfEventAdapter as WindsurfEventAdapter,
-)
-from otel_hooks.parsers.claude import (
-    ClaudeEventAdapter as ClaudeEventAdapter,
-)
-from otel_hooks.parsers.codex import (
-    CodexEventAdapter as CodexEventAdapter,
-)
-from otel_hooks.parsers.gemini import (
-    GeminiEventAdapter as GeminiEventAdapter,
-)
-from otel_hooks.parsers.antigravity import (
-    AntigravityEventAdapter as AntigravityEventAdapter,
-)
-from otel_hooks.parsers.copilot import (
-    CopilotEventAdapter as CopilotEventAdapter,
-)
-from otel_hooks.parsers.opencode import (
-    OpenCodeEventAdapter as OpenCodeEventAdapter,
-)
-from otel_hooks.parsers import (
-    _DEFAULT_EVENT_ADAPTER as _DEFAULT_EVENT_ADAPTER,
-    _PROVIDER_EVENT_ADAPTERS as _PROVIDER_EVENT_ADAPTERS,
-    _get_parser,
-)
-from otel_hooks.serialization import (
-    _JsonFormatter as _JsonFormatter,
-    _span_to_dict as _span_to_dict,
-)
+
+from otel_hooks.parsers.base import ProviderEventAdapter
+
+
+from otel_hooks.parsers import _get_parser
+from otel_hooks.serialization import _JsonFormatter as _JsonFormatter
 from enrichment_connectors import (
     merge_memory_summaries,
     normalize_memory_summary,
 )
 
 from ..model_identity import ModelIdentityResolver
+from ..payloads import lower_or_none as _lower_or_none
 from ..identity import ClientIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
-from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
+from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink
 from .preparation import CallbackPreparer
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
 from .context import (HookInvocation, RuntimeContext, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
 from ..config import enforced_export_environment
 
-_MDM_DOMAIN = "dev.o11y.opentelemetry-hook"  # macOS managed preferences domain
-_MDM_REGISTRY_PATH = r"SOFTWARE\Policies\OpenTelemetryHook"  # Windows registry path
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _MANAGED_HOOK_SOURCE_ENV = "IDE_OTEL_HOOK_SOURCE"
 _SESSION_START_EVENTS = {"SessionStart"}
 _SESSION_END_EVENTS = {"SessionEnd"}
-
-class SpanExportResult:
-    SUCCESS = 0
-    FAILURE = 1
 
 
 class _TraceContextFilter(logging.Filter):
@@ -155,10 +86,6 @@ class _TraceContextFilter(logging.Filter):
         if not getattr(record, "trace_id", None) or not getattr(record, "span_id", None):
             _runtime._attach_trace_context(record)
         return True
-
-
-
-
 
 
 class RuntimeApplication:
@@ -179,7 +106,6 @@ class RuntimeApplication:
         self._telemetry = None
         self._telemetry_settings = None
         self._telemetry_paths = None
-        self._event_loggers = {}
         self._ORJSON = importlib.import_module('orjson') if importlib.util.find_spec('orjson') is not None else None
         self._LOGGER = logging.Logger('otel_hook')
         def local():
@@ -215,19 +141,6 @@ class RuntimeApplication:
     def trace(self, value):
         self.telemetry.trace = value
 
-    @property
-    def _OTEL_MODULES_LOADED(self):
-        return self.telemetry.loaded
-    @_OTEL_MODULES_LOADED.setter
-    def _OTEL_MODULES_LOADED(self, value):
-        self.telemetry.loaded = value
-
-    @property
-    def _REAL_TRACE(self):
-        return getattr(self.telemetry.sdk, 'trace', None)
-    @_REAL_TRACE.setter
-    def _REAL_TRACE(self, value):
-        self.telemetry.sdk.trace = value
 
     @property
     def _TRACING_INITIALIZED(self):
@@ -243,55 +156,14 @@ class RuntimeApplication:
     def _LOGS_INITIALIZED(self, value):
         self.telemetry.logs_initialized = value
 
-    @property
-    def _EXPORT_FAILURES(self):
-        return self.telemetry.failures
-    @_EXPORT_FAILURES.setter
-    def _EXPORT_FAILURES(self, value):
-        self.telemetry.failures = value
-
-    @property
-    def _FILE_EXPORTER_PATHS(self):
-        return self.telemetry.file_exporter_paths
-    @_FILE_EXPORTER_PATHS.setter
-    def _FILE_EXPORTER_PATHS(self, value):
-        self.telemetry.file_exporter_paths = value
-
-    @property
-    def _STANDALONE_FILE_IDENTITY(self):
-        return self.telemetry.standalone_identity
-
-    @property
-    def _CONSOLE_EXPORTER_REGISTERED(self):
-        return self.telemetry.console_exporter_registered
-    @_CONSOLE_EXPORTER_REGISTERED.setter
-    def _CONSOLE_EXPORTER_REGISTERED(self, value):
-        self.telemetry.console_exporter_registered = value
-
-    @property
-    def _OTEL_LOG_HANDLER(self):
-        return self.telemetry.log_handler
-    @_OTEL_LOG_HANDLER.setter
-    def _OTEL_LOG_HANDLER(self, value):
-        self.telemetry.log_handler = value
-
-    @property
-    def _logger_provider(self):
-        return self.telemetry.logger_provider
-    @_logger_provider.setter
-    def _logger_provider(self, value):
-        self.telemetry.logger_provider = value
 
     def getenv(self, name, default=None):
         return self.environment.get(name, default)
 
     def __getattr__(self, name):
-        # Stateless compatibility exports are readable on an injected runtime;
-        # configuration and SDK state are never copied from a facade module.
-        if name in {'NonRecordingSpan', 'Link', 'SpanContext', 'SpanKind', 'Status', 'StatusCode', 'TraceFlags', 'TraceState', 'use_span', 'SpanExportResult'}:
-            return getattr(self.telemetry.sdk, name, SpanExportResult if name == 'SpanExportResult' else None)
-        if not name.startswith('__') and name in globals():
-            return globals()[name]
+        # Defer SDK context types until telemetry is initialized.
+        if name in {'Link', 'SpanContext', 'Status', 'StatusCode', 'TraceFlags', 'TraceState'}:
+            return getattr(self.telemetry.sdk, name, None)
         raise AttributeError(name)
 
     @property
@@ -370,10 +242,6 @@ class RuntimeApplication:
 
     def _TraceContextFilter(self):
         return _TraceContextFilter(self)
-    def _DiagnosticExporter(self, *args, **kwargs):
-        return self.telemetry.decorate_exporter(*args, **kwargs)
-    def _FileSpanExporter(self, *args, **kwargs):
-        return FileSpanExporter(self.telemetry, *args, **kwargs)
 
     @property
     def _HOOK_DIR(self):
@@ -576,13 +444,13 @@ class RuntimeApplication:
         self.store.cleanup()
 
 
-    def _flush_stale_sessions(self, tracer) -> None:
+    def _flush_stale_sessions(self) -> None:
         for path, context in self.store.stale_sessions():
             try:
                 key = context.get('session_id') or path.stem
                 if self._local_spans_enabled():
                     self._enable_file_exporter(self._local_span_path(key), expected_session_key=key)
-                if self._finalize_session(tracer, key, context, context.get('ide', 'unknown')):
+                if self._finalize_session(key, context, context.get('ide', 'unknown')):
                     self._LOGGER.info('Flushed stale session %s', key)
             except Exception:
                 continue
@@ -653,20 +521,6 @@ class RuntimeApplication:
         except Exception:
             pass
         logger.log(level, message, *args)
-
-
-    def _attach_otel_sdk_logging(self, handler: logging.Handler, level: int) -> None:
-        """SDK providers own their handlers; application loggers remain isolated."""
-
-
-    @contextlib.contextmanager
-    def _span_context(self, span):
-        _runtime = self
-        if _runtime.use_span is None:
-            yield
-            return
-        with _runtime.use_span(span, end_on_exit=False):
-            yield
 
 
     def _load_mdm_config(self) -> dict:
@@ -869,14 +723,6 @@ class RuntimeApplication:
         self.telemetry.enable_file(path, expected_session_key, standalone_only=standalone_only)
 
 
-    def _flush_signal(self, provider, signal: str, timeout_millis: int) -> bool:
-        return self.telemetry._flush_signal(provider, signal, timeout_millis, self.context.budget)
-
-
-    def _force_flush_provider(self, timeout_millis: int = 500, *, authoritative_signal: Optional[str] = None) -> bool:
-        return self.telemetry.flush(timeout_millis, authoritative_signal=authoritative_signal, budget=self.context.budget)
-
-
     def _init_tracing(self,
         ide: str = "cursor",
         client_name: Optional[str] = None,
@@ -971,46 +817,6 @@ class RuntimeApplication:
                     or (type(data.get('error_length')) in (int, float) and data['error_length'] > 0)
                     or status in {'error', 'failed', 'failure'}
                     or (type(data.get('exit_code')) is int and data['exit_code'] != 0))
-
-
-    def _get_otel_logger(self, name: str) -> logging.Logger:
-        """Return a runtime-owned logger without registering shared handlers."""
-        logger = self._event_loggers.setdefault(name, logging.Logger('otel_hook.' + name))
-        if self.telemetry.log_handler is not None and self.telemetry.log_handler not in logger.handlers:
-            logger.addHandler(self.telemetry.log_handler)
-            logger.setLevel(logging.DEBUG)
-        return logger
-
-
-    def _inject_trace_context(self, attrs: dict) -> tuple:
-        """Inject trace_id and span_id from the current active span into attrs.
-
-        This ensures trace context appears as explicit log attributes in the OTLP
-        export — not just as OTel log record metadata — so backends like Coralogix
-        surface them as searchable, first-class fields.
-
-        Returns (trace_id, span_id) strings for embedding in log message bodies.
-        """
-        _runtime = self
-        tid, sid = "0", "0"
-        if _runtime.trace is None:
-            return tid, sid
-        try:
-            span = _runtime.trace.get_current_span()
-            if span is not None:
-                ctx = span.get_span_context()
-                if ctx is not None and ctx.is_valid:
-                    tid = f"{ctx.trace_id:032x}"
-                    sid = f"{ctx.span_id:016x}"
-                    attrs["trace_id"] = tid
-                    attrs["span_id"] = sid
-        except Exception:
-            pass
-        return tid, sid
-
-
-    def _emit_event_log(self, event_name: str, data: dict) -> None:
-        self.telemetry.emit_log(event_name, data)
 
 
     def _detect_ide_from_process_tree(self) -> Optional[str]:
@@ -1378,7 +1184,7 @@ class RuntimeApplication:
             _runtime._apply_cursor_subagent_binding(result['session_id'], _runtime._load_session_context(result['session_id']))
 
 
-    def _finalize_cursor_subagents(self, tracer, session_key, session_ctx, *, flush):
+    def _finalize_cursor_subagents(self, session_key, session_ctx):
         """Close only children whose exact native launch result proves completion."""
         _runtime = self
         if (session_ctx or {}).get('ide') != 'cursor':
@@ -1413,7 +1219,7 @@ class RuntimeApplication:
 
             current, _ = _runtime._update_session_context(child_key, close)
             if current and _runtime._execution_owner(current) == _runtime._execution_owner(child):
-                if not _runtime._finalize_session(tracer, child_key, current, 'cursor', flush=flush):
+                if not _runtime._finalize_session(child_key, current, 'cursor'):
                     return False
 
                 def delivered(latest):
@@ -1686,7 +1492,7 @@ class RuntimeApplication:
                                              facts.trace_flags, _TraceState(facts.tracestate or ''))
         return view
 
-    def _emit_streaming_event(self, tracer, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
+    def _emit_streaming_event(self, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
         """Persist scope and callback identities before retryable SDK export."""
         _runtime = self
         data.setdefault('_hook_observed_time_ns', _runtime.clock.time_ns())
@@ -1867,68 +1673,6 @@ class RuntimeApplication:
         return ctx
 
 
-    def _make_trace_context(self,
-        trace_id_hex: str,
-        span_id_hex: str,
-        trace_flags_hex: str = "01",
-        tracestate_header: Optional[str] = None,
-    ):
-        """Create an OTel context from hex trace/span IDs for cross-process linking."""
-        _runtime = self
-        if _runtime.SpanContext is None:
-            return None
-        try:
-            tid = int(trace_id_hex, 16)
-            sid = int(span_id_hex, 16)
-        except (ValueError, TypeError):
-            return None
-        if not tid or not sid:
-            return None
-        trace_flags = _runtime.TraceFlags(_runtime.TraceFlags.SAMPLED)
-        try:
-            trace_flags = _runtime.TraceFlags(int(trace_flags_hex, 16) & 0xFF)
-        except (ValueError, TypeError):
-            pass
-        trace_state = _runtime.TraceState()
-        if tracestate_header and hasattr(_runtime.TraceState, "from_header"):
-            try:
-                parsed_state = _runtime.TraceState.from_header([tracestate_header])
-                if parsed_state is not None:
-                    trace_state = parsed_state
-            except Exception:
-                pass
-        ctx = _runtime.SpanContext(
-            trace_id=tid, span_id=sid, is_remote=True,
-            trace_flags=trace_flags, trace_state=trace_state,
-        )
-        return _runtime.trace.set_span_in_context(_runtime.NonRecordingSpan(ctx))
-
-
-    def _session_trace_context(self, session_ctx: Optional[dict]):
-        _runtime = self
-        if not session_ctx:
-            return None
-        return _runtime._make_trace_context(
-            session_ctx.get("trace_id", "0"),
-            session_ctx.get("session_span_id") or session_ctx.get("upstream_parent_span_id") or session_ctx.get("phantom_parent_id", "0"),
-            session_ctx.get("trace_flags", "01"),
-            session_ctx.get("tracestate"),
-        )
-
-
-    def _event_parent_trace_context(self, data: dict, session_ctx: Optional[dict]):
-        _runtime = self
-        upstream_ctx = _runtime._resolve_upstream_trace_context(data)
-        if upstream_ctx is not None:
-            return _runtime._make_trace_context(
-                upstream_ctx["trace_id"],
-                upstream_ctx["parent_span_id"],
-                upstream_ctx.get("trace_flags", "01"),
-                upstream_ctx.get("tracestate"),
-            )
-        return _runtime._session_trace_context(session_ctx)
-
-
     def _native_span_links(self, data: dict) -> list:
         """Create a link to a validated native span without inventing identifiers."""
         _runtime = self
@@ -2066,15 +1810,7 @@ class RuntimeApplication:
         return attrs
 
 
-    def _populate_span(self, span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, span_role: str = 'callback') -> None:
-        """Enrich the active span, emit its correlated hook log, then set status."""
-        _runtime = self
-        enrichment.populate_span(span, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model, capture_policy=_runtime._CAPTURE_POLICY, attach_os_attributes=_runtime._ATTACH_OS_ATTRIBUTES_PER_SPAN, span_role=span_role, preview_limit=self.context.settings.text_preview_max_chars, configured_model=self.models.configured_model, identity_resolver=self.identity)
-        _runtime._emit_event_log(event_name, data)
-        _runtime._apply_operation_status(span, event_name, data)
-
-
-    def _flush_generation_unlocked(self, tracer, gen_key: str, session_ctx: Optional[dict], ide: str, flush: bool = True) -> bool:
+    def _flush_generation_unlocked(self, gen_key: str, session_ctx: Optional[dict], ide: str) -> bool:
         """Plan a generation snapshot and retire only trace-accepted journal records."""
         batch = self._snapshot_generation(gen_key, session_ctx)
         consumed = {self._batch_record_key(entry) for entry in batch}
@@ -2160,12 +1896,12 @@ class RuntimeApplication:
         return success
 
 
-    def _flush_generation(self, tracer, gen_key: str, session_ctx: Optional[dict], ide: str, flush: bool = True) -> bool:
+    def _flush_generation(self, gen_key: str, session_ctx: Optional[dict], ide: str) -> bool:
         with self.store.generation_lock(gen_key):
-            return self._flush_generation_unlocked(tracer, gen_key, session_ctx, ide, flush=flush)
+            return self._flush_generation_unlocked(gen_key, session_ctx, ide)
 
 
-    def _flush_session(self, tracer, session_key: str, session_ctx: dict, ide: str, flush: bool = True, *, session_events=None) -> bool:
+    def _flush_session(self, session_key: str, session_ctx: dict, ide: str, *, session_events=None) -> bool:
         """Emit one committed root and its observations through an export receipt."""
         _runtime = self
         start_ns = session_ctx.get('start_time_ns') or self.clock.time_ns()
@@ -2235,7 +1971,7 @@ class RuntimeApplication:
         return receipt.traces_accepted
 
 
-    def _drain_closed_session_observations(self, tracer, ide):
+    def _drain_closed_session_observations(self, ide):
         """Retry immutable callback records and acknowledge their delivery receipts."""
         with self.store.observation_export_lock():
             batch = self.store.observation_snapshots(ide)
@@ -2340,10 +2076,10 @@ class RuntimeApplication:
         return snapshot.filename, {'context': snapshot.context, 'events': list(snapshot.events)}
 
 
-    def _drain_prior_session_exports(self, tracer, session_key, session_ctx, ide, flush):
+    def _drain_prior_session_exports(self, session_key, session_ctx, ide):
         for filename in list(session_ctx.get('pending_session_exports', [])):
             snapshot = self.store.load_root_snapshot(session_key, filename)
-            if not self._flush_session(tracer, session_key, snapshot.context, ide, flush=flush,
+            if not self._flush_session(session_key, snapshot.context, ide,
                                        session_events=list(snapshot.events)):
                 return False
             if not self.store.ack_root(snapshot):
@@ -2353,12 +2089,10 @@ class RuntimeApplication:
 
 
     def _finalize_session(self,
-        tracer,
         session_key: str,
         session_ctx: Optional[dict],
         ide: str,
         *,
-        flush: bool = True,
         end_data: Optional[dict] = None,
     ) -> bool:
         """Flush every session-owned batch, emit one root, then clean all state."""
@@ -2394,7 +2128,7 @@ class RuntimeApplication:
             session_ctx, _result = _runtime._update_session_context(session_key, lambda latest: latest.__setitem__(
                 'generation_count', max(latest.get('generation_count', 0), len(pending))))
             for gen_key in pending:
-                if not _runtime._flush_generation(tracer, gen_key, session_ctx, ide, flush=flush):
+                if not _runtime._flush_generation(gen_key, session_ctx, ide):
                     return False
                 _runtime._complete_generation_state(session_key, gen_key, memory=session_ctx.get('memory'))
             # A batch handoff can install scopes and drain late terminals. Close
@@ -2402,23 +2136,23 @@ class RuntimeApplication:
             session_ctx = _runtime._load_session_context(session_key) or session_ctx
             if _runtime._execution_signature(session_ctx) != expected_execution:
                 return False
-            if not _runtime._finalize_cursor_subagents(tracer, session_key, session_ctx, flush=flush):
+            if not _runtime._finalize_cursor_subagents(session_key, session_ctx):
                 return False
             if any(session_ctx.get(key) for key in ('stream_scopes', 'stream_outbox', 'stream_generations')):
                 # Maintenance closes missing scope callbacks, without fabricating a
                 # callback log or changing the original observed timestamps.
-                if not _runtime._emit_streaming_event(tracer, session_key, 'SessionEnd', {
+                if not _runtime._emit_streaming_event(session_key, 'SessionEnd', {
                     'session_id': session_key, '_hook_observed_time_ns': session_ctx['end_time_ns'],
                     '_scope_closure_only': True, '_hook_timeout': session_ctx['end_reason'] == 'timeout',
                 }, ide, None, expected_execution=expected_execution):
                     return False
-            if not _runtime._drain_prior_session_exports(tracer, session_key, session_ctx, ide, flush):
+            if not _runtime._drain_prior_session_exports(session_key, session_ctx, ide):
                 return False
             frozen = _runtime._root_export_snapshot(session_key, session_ctx, expected_execution)
             if frozen is None:
                 return False
             filename, snapshot = frozen
-            if not _runtime._flush_session(tracer, session_key, snapshot['context'], ide, flush=flush,
+            if not _runtime._flush_session(session_key, snapshot['context'], ide,
                                   session_events=snapshot['events']):
                 return False
             return _runtime._ack_session_root(session_key, filename, expected_execution)
@@ -2591,11 +2325,10 @@ class RuntimeApplication:
             _runtime._emit_stdout_response(event_name, ide, data)
             return 0
 
-        tracer = _runtime.trace.get_tracer("ide-hooks", _runtime._hook_distro_attributes().get("telemetry.distro.version"))
         # Codex only allows up to three seconds for these callbacks. Spend that
         # budget on the current session, leaving stale maintenance to other hooks.
         if not (ide == "codex" and event_name in {"SessionEnd", "Interrupt"}):
-            _runtime._flush_stale_sessions(tracer)
+            _runtime._flush_stale_sessions()
 
         if _runtime._local_spans_enabled():
             _runtime._enable_file_exporter(
@@ -2605,7 +2338,7 @@ class RuntimeApplication:
             )
 
         try:
-            _runtime._drain_closed_session_observations(tracer, ide)
+            _runtime._drain_closed_session_observations(ide)
             if sk is None:
                 _runtime._emit_stdout_response(event_name, ide, data)
                 return 0
@@ -2618,7 +2351,7 @@ class RuntimeApplication:
                 if async_decision:
                     if async_decision.duplicate:
                         data['_replay_only'] = True
-                    _runtime._emit_streaming_event(tracer, sk, event_name, data, ide, async_decision.generation_key)
+                    _runtime._emit_streaming_event(sk, event_name, data, ide, async_decision.generation_key)
                     _runtime._emit_stdout_response(event_name, ide, data)
                     return 0
 
@@ -2634,7 +2367,7 @@ class RuntimeApplication:
                     decision = batch_end_decision
                     gen_key = decision.generation_key if decision else None
                     session_ctx = _runtime._load_session_context(sk)
-                    if gen_key and _runtime._flush_generation(tracer, gen_key, session_ctx, ide):
+                    if gen_key and _runtime._flush_generation(gen_key, session_ctx, ide):
                         memory = session_ctx.get("memory") if session_ctx else None
                         _runtime._complete_generation_state(sk, gen_key, memory=memory)
                     _runtime._emit_stdout_response(event_name, ide, data)
@@ -2643,7 +2376,7 @@ class RuntimeApplication:
                 # SessionEnd: emit session root span, clean up
                 if event_name in _SESSION_END_EVENTS:
                     if sk:
-                        _runtime._finalize_session(tracer, sk, end_owner, ide, end_data=data)
+                        _runtime._finalize_session(sk, end_owner, ide, end_data=data)
                     _runtime._emit_stdout_response(event_name, ide, data)
                     return 0
 
@@ -2667,7 +2400,7 @@ class RuntimeApplication:
                 streaming_decision = _runtime._prepare_streaming_session_event(sk, event_name, data, ide,
                                                                       expected_context=observation_owner)
                 if streaming_decision.data.get('_hook_closed_observation'):
-                    _runtime._drain_closed_session_observations(tracer, ide)
+                    _runtime._drain_closed_session_observations(ide)
                     _runtime._emit_stdout_response(event_name, ide, data)
                     return 0
                 if streaming_decision.duplicate:
@@ -2686,15 +2419,15 @@ class RuntimeApplication:
 
             if sk and event_name in _SESSION_END_EVENTS:
                 if not _runtime._journal_session_end(sk, event_name, data, session_ctx=end_owner, ide=ide):
-                    _runtime._drain_closed_session_observations(tracer, ide)
+                    _runtime._drain_closed_session_observations(ide)
                     _runtime._emit_stdout_response(event_name, ide, data)
                     return 0
-                _runtime._finalize_session(tracer, sk, end_owner, ide, end_data=data)
+                _runtime._finalize_session(sk, end_owner, ide, end_data=data)
                 _runtime._emit_stdout_response(event_name, ide, data)
                 return 0
 
             if sk:
-                if not _runtime._emit_streaming_event(tracer, sk, event_name, data, ide,
+                if not _runtime._emit_streaming_event(sk, event_name, data, ide,
                                              streaming_decision.generation_key if streaming_decision else None):
                     _runtime._emit_stdout_response(event_name, ide, data)
                     return 0
@@ -2707,8 +2440,6 @@ class RuntimeApplication:
             ):
                 _runtime._complete_generation_state(sk, streaming_decision.generation_key)
 
-            # Flush in streaming mode to ensure spans are exported
-            _runtime._force_flush_provider()
 
         except Exception as exc:
             if _runtime.trace is not None and _runtime.Status is not None:

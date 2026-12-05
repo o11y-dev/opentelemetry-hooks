@@ -141,16 +141,15 @@ def test_conversation_content_uses_explicit_policy(monkeypatch, mode):
 def test_hook_logs_require_enabled_logging_and_a_captured_body(monkeypatch):
     logger = mock.MagicMock()
     use_log_handler(otel_hook, None)
-    monkeypatch.setattr(otel_hook, "_inject_trace_context", lambda attrs: ("1", "2"))
     monkeypatch.setattr(otel_hook, "_LOGS_INITIALIZED", False)
     body = {"session_id": "session-1", "error": "synthetic failure"}
     data = {"_hook_log_body": body}
-    otel_hook._emit_event_log("ErrorOccurred", data)
+    otel_hook.telemetry.emit_log("ErrorOccurred", data)
     logger.handle.assert_not_called()
     use_log_handler(otel_hook, logger)
-    otel_hook._emit_event_log("ErrorOccurred", {})
+    otel_hook.telemetry.emit_log("ErrorOccurred", {})
     logger.handle.assert_not_called()
-    otel_hook._emit_event_log("ErrorOccurred", data)
+    otel_hook.telemetry.emit_log("ErrorOccurred", data)
     logger.handle.assert_called_once()
     assert logger.handle.call_args.args[0].msg == body
     assert logger.handle.call_args.args[0].levelno == 40
@@ -377,7 +376,7 @@ def test_real_failure_sets_otel_error_but_interrupt_stays_unset():
 def test_trace_authoritative_flush_does_not_fail_for_log_only_failure(monkeypatch):
     # Each real callback is a fresh process. Do not inherit exporter failures or
     # short-hook deadlines from earlier CLI tests in this pytest process.
-    monkeypatch.setattr(otel_hook, "_EXPORT_FAILURES", set())
+    monkeypatch.setattr(otel_hook.telemetry, "failures", set())
     monkeypatch.setattr(otel_hook, "_EXPORT_DEADLINE", None)
     trace_provider = mock.MagicMock()
     trace_provider.force_flush.return_value = True
@@ -390,12 +389,12 @@ def test_trace_authoritative_flush_does_not_fail_for_log_only_failure(monkeypatc
         mock.MagicMock(get_tracer_provider=lambda: trace_provider),
     )
     monkeypatch.setattr(otel_hook.telemetry, "tracer_provider", trace_provider)
-    monkeypatch.setattr(otel_hook, "_logger_provider", log_provider)
+    monkeypatch.setattr(otel_hook.telemetry, "logger_provider", log_provider)
 
-    assert not otel_hook._force_flush_provider()
-    assert otel_hook._force_flush_provider(authoritative_signal="traces")
-    otel_hook._EXPORT_FAILURES.add("traces")
-    assert not otel_hook._force_flush_provider(authoritative_signal="traces")
+    assert not otel_hook.telemetry.flush()
+    assert otel_hook.telemetry.flush(authoritative_signal="traces")
+    otel_hook.telemetry.failures.add("traces")
+    assert not otel_hook.telemetry.flush(authoritative_signal="traces")
 
 
 def test_workspace_identity_is_not_invented_from_hook_process_cwd(monkeypatch):

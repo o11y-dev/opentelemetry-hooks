@@ -1,7 +1,7 @@
 """Meaningful tests for otel_hook.py — focused on core logic, not too many."""
+from otel_hooks.runtime.emission import _FileSpanExporter
 from tests.runtime_support import set_trace_delivery, use_emitter, use_trace_provider, use_tracer
 
-import contextlib
 import hashlib
 import json
 import os
@@ -1257,10 +1257,8 @@ def isolated_hook_state(monkeypatch, tmp_path):
     monkeypatch.setattr(otel_hook, "_LOCK_DIR", str(state_dir / "locks"))
     monkeypatch.setattr(otel_hook, "_CLEANUP_MARKER", str(state_dir / "last_cleanup"))
     monkeypatch.setattr(workspace, "_resolve_repository_context", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(otel_hook, "_session_trace_context", lambda _ctx: None)
-    monkeypatch.setattr(otel_hook, "_span_context", lambda _span: contextlib.nullcontext())
     monkeypatch.setattr(otel_hook, "_log_with_span", lambda *_args, **_kwargs: None)
-    set_trace_delivery(monkeypatch, otel_hook, lambda *_args, **_kwargs: True)
+    set_trace_delivery(otel_hook, lambda *_args, **_kwargs: True)
     monkeypatch.setenv("IDE_OTEL_BATCH_ON_STOP", "true")
     return state_dir
 
@@ -1310,12 +1308,11 @@ class TestMCPIdentityNormalization:
         }
 
 
-
 class TestCrossAgentBatchLifecycle:
     def _finalize(self, session_id, ide):
         tracer = _RecordingTracer()
         ctx = otel_hook._load_session_context(session_id)
-        assert otel_hook._finalize_session(tracer, session_id, ctx, ide)
+        assert otel_hook._finalize_session(session_id, ctx, ide)
         return tracer
 
     def test_generation_cleanup_uses_trace_authoritative_flush(
@@ -1335,11 +1332,10 @@ class TestCrossAgentBatchLifecycle:
             calls.append(kwargs)
             return kwargs.get("authoritative_signal") == "traces"
 
-        set_trace_delivery(monkeypatch, otel_hook, force_flush)
-        tracer = _RecordingTracer()
+        set_trace_delivery(otel_hook, force_flush)
+        _RecordingTracer()
         ctx = otel_hook._load_session_context(session_id)
         assert otel_hook._flush_generation(
-            tracer,
             decision.generation_key,
             ctx,
             "cursor",
@@ -1422,7 +1418,7 @@ class TestCrossAgentBatchLifecycle:
         assert not list((isolated_hook_state / "batches").glob("*.jsonl"))
 
         # Repeated SessionEnd/finalization is a no-op and cannot emit another root.
-        assert otel_hook._finalize_session(tracer, session_id, None, "cursor")
+        assert otel_hook._finalize_session(session_id, None, "cursor")
         assert [span.name for span in tracer.spans].count("o11y.client.session") == 1
 
     def test_stop_then_session_end_flushes_generation_once(self, isolated_hook_state):
@@ -1454,10 +1450,10 @@ class TestCrossAgentBatchLifecycle:
 
         tracer = _RecordingTracer()
         ctx = otel_hook._load_session_context(session_id)
-        assert otel_hook._flush_generation(tracer, stop.generation_key, ctx, "cursor")
+        assert otel_hook._flush_generation(stop.generation_key, ctx, "cursor")
         otel_hook._complete_generation_state(session_id, stop.generation_key, memory=ctx.get("memory"))
         assert otel_hook._load_session_context(session_id) is not None
-        assert otel_hook._finalize_session(tracer, session_id, ctx, "cursor")
+        assert otel_hook._finalize_session(session_id, ctx, "cursor")
         names = [span.name for span in tracer.spans]
         assert names.count("invoke_agent") == 1
         assert names.count("o11y.client.session") == 1
@@ -1513,8 +1509,7 @@ class TestCrossAgentBatchLifecycle:
         monkeypatch.setattr(otel_hook, "_cleanup_state", lambda: None)
         monkeypatch.setattr(otel_hook, "_init_tracing", lambda *_args, **_kwargs: True)
         monkeypatch.setattr(otel_hook, "_local_spans_enabled", lambda: False)
-        monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda _tracer: None)
-        monkeypatch.setattr(otel_hook, "_event_parent_trace_context", lambda *_args: None)
+        monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda: None)
         monkeypatch.setattr(otel_hook, "_emit_stdout_response", lambda *_args, **_kwargs: None)
 
         from opentelemetry.sdk.trace import TracerProvider
@@ -1666,7 +1661,7 @@ class TestCrossAgentBatchLifecycle:
             )
             assert stop.generation_key == prompt.generation_key == pre.generation_key
             ctx = otel_hook._load_session_context(session_id)
-            assert otel_hook._flush_generation(tracer, stop.generation_key, ctx, "codex")
+            assert otel_hook._flush_generation(stop.generation_key, ctx, "codex")
             otel_hook._complete_generation_state(session_id, stop.generation_key, memory=ctx.get("memory"))
             assert otel_hook._load_session_context(session_id) is not None
 
@@ -1681,11 +1676,11 @@ class TestCrossAgentBatchLifecycle:
         old = time.time() - 10
         os.utime(session_path, (old, old))
         monkeypatch.setenv("IDE_OTEL_STATE_TTL_SECONDS", "1")
-        otel_hook._flush_stale_sessions(tracer)
+        otel_hook._flush_stale_sessions()
         assert [span.name for span in tracer.spans].count("invoke_agent") == 2
         assert [span.name for span in tracer.spans].count("o11y.client.session") == 1
         assert otel_hook._load_session_context(session_id) is None
-        otel_hook._flush_stale_sessions(tracer)
+        otel_hook._flush_stale_sessions()
         assert [span.name for span in tracer.spans].count("o11y.client.session") == 1
 
     def test_codex_ambiguous_permission_does_not_invent_id(self, isolated_hook_state):
@@ -1751,11 +1746,11 @@ class TestCrossAgentBatchLifecycle:
                 "claude",
             )
             ctx = otel_hook._load_session_context(session_id)
-            assert otel_hook._flush_generation(tracer, stop.generation_key, ctx, "claude")
+            assert otel_hook._flush_generation(stop.generation_key, ctx, "claude")
             otel_hook._complete_generation_state(session_id, stop.generation_key, memory=ctx.get("memory"))
 
         ctx = otel_hook._load_session_context(session_id)
-        assert otel_hook._finalize_session(tracer, session_id, ctx, "claude")
+        assert otel_hook._finalize_session(session_id, ctx, "claude")
         assert [span.name for span in tracer.spans].count("invoke_agent") == 1
         assert [span.name for span in tracer.spans].count("o11y.client.session") == 1
         failure = next(span for span in tracer.spans if span.name.endswith("PostToolUseFailure"))
@@ -1797,7 +1792,7 @@ class TestLocalTracePersistence:
     def test_file_span_exporter_writes_jsonl(self, tmp_path):
         assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
-        exporter = otel_hook._FileSpanExporter(out_file)
+        exporter = _FileSpanExporter(otel_hook.telemetry, out_file)
         span = self._make_mock_span()
         with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
             exporter.export([span])
@@ -1812,7 +1807,7 @@ class TestLocalTracePersistence:
     def test_file_span_exporter_appends_multiple_spans(self, tmp_path):
         assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
-        exporter = otel_hook._FileSpanExporter(out_file)
+        exporter = _FileSpanExporter(otel_hook.telemetry, out_file)
         with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
             exporter.export([self._make_mock_span("span-1")])
             exporter.export([self._make_mock_span("span-2")])
@@ -1825,7 +1820,7 @@ class TestLocalTracePersistence:
     def test_file_span_exporter_routes_only_matching_session(self, tmp_path):
         assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
-        exporter = otel_hook._FileSpanExporter(
+        exporter = _FileSpanExporter(otel_hook.telemetry,
             out_file,
             expected_session_key="session-1",
         )
@@ -1841,12 +1836,12 @@ class TestLocalTracePersistence:
 
     def test_file_span_exporter_shutdown_is_noop(self, tmp_path):
         assert otel_hook._load_otel_modules()
-        exporter = otel_hook._FileSpanExporter(str(tmp_path / "spans.jsonl"))
+        exporter = _FileSpanExporter(otel_hook.telemetry, str(tmp_path / "spans.jsonl"))
         exporter.shutdown()  # must not raise
 
     def test_file_span_exporter_force_flush_returns_true(self, tmp_path):
         assert otel_hook._load_otel_modules()
-        exporter = otel_hook._FileSpanExporter(str(tmp_path / "spans.jsonl"))
+        exporter = _FileSpanExporter(otel_hook.telemetry, str(tmp_path / "spans.jsonl"))
         assert exporter.force_flush() is True
 
     def test_uses_batch_fallback_when_local_flag_unset(self, monkeypatch):
@@ -1985,40 +1980,31 @@ class TestUpstreamTraceContext:
 
 
 class TestTraceContextSelection:
-    def test_session_trace_context_prefers_upstream_parent(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(
-            otel_hook,
-            "_make_trace_context",
-            lambda tid, sid, flags="01", tracestate=None: calls.append((tid, sid, flags, tracestate)) or "ctx",
-        )
-        session_ctx = {
-            "trace_id": "8" * 32,
-            "upstream_parent_span_id": "9" * 16,
-            "phantom_parent_id": "a" * 16,
-            "trace_flags": "00",
-            "tracestate": "vendor=value",
-        }
-        assert otel_hook._session_trace_context(session_ctx) == "ctx"
-        assert calls == [("8" * 32, "9" * 16, "00", "vendor=value")]
+    def test_session_snapshot_preserves_upstream_parent(self, monkeypatch):
+        from otel_hooks.runtime.emission import DeliveryReceipt
+        snapshots = []
 
-    def test_event_context_overrides_session_fallback(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(
-            otel_hook,
-            "_make_trace_context",
-            lambda tid, sid, flags="01", tracestate=None: calls.append((tid, sid, flags, tracestate)) or "ctx",
-        )
-        session_ctx = {
-            "trace_id": "b" * 32,
-            "upstream_parent_span_id": "c" * 16,
-            "phantom_parent_id": "d" * 16,
-        }
-        assert otel_hook._event_parent_trace_context(
-            {"trace_id": "e" * 32, "span_id": "f" * 16, "trace_flags": "00"},
-            session_ctx,
-        ) == "ctx"
-        assert calls == [("e" * 32, "f" * 16, "00", None)]
+        def capture(snapshot, budget):
+            snapshots.append(snapshot)
+            return DeliveryReceipt(tuple(record.span_id for record in snapshot.records), True, True)
+
+        monkeypatch.setattr(otel_hook.telemetry, 'emit', capture)
+        session_ctx = {'trace_id': '8' * 32, 'session_span_id': '7' * 16,
+                       'upstream_parent_span_id': '9' * 16, 'phantom_parent_id': 'a' * 16,
+                       'trace_flags': '00', 'tracestate': 'vendor=value'}
+        assert otel_hook._flush_session('s', session_ctx, 'claude', session_events=[])
+        record, = snapshots[0].records
+        assert (record.trace_id, record.parent_span_id, record.trace_flags, record.tracestate) == (
+            '8' * 32, '9' * 16, 0, 'vendor=value')
+
+    def test_native_upstream_context_wins_when_session_identity_is_created(self):
+        data = {'session_id': 's', 'trace_id': 'e' * 32, 'span_id': 'f' * 16,
+                'trace_flags': '00', 'tracestate': 'vendor=value'}
+        session = otel_hook._new_session_context(data, 'claude')
+        assert session['trace_id'] == 'e' * 32
+        assert session['upstream_parent_span_id'] == 'f' * 16
+        assert session['trace_flags'] == '00'
+        assert session['tracestate'] == 'vendor=value'
 
 
 # ── Generation advance ────────────────────────────────────────────────────
@@ -2105,12 +2091,8 @@ class TestFlushAggregateIdentity:
         }
         monkeypatch.setattr(otel_hook.store, "load_batch", lambda key: batch)
         monkeypatch.setattr(otel_hook, "_clear_batch_events", lambda key: None)
-        monkeypatch.setattr(otel_hook, "_session_trace_context", lambda ctx: None)
-        monkeypatch.setattr(otel_hook.trace, "set_span_in_context", lambda span: None)
-        monkeypatch.setattr(otel_hook, "_span_context", lambda span: contextlib.nullcontext(span))
-        monkeypatch.setattr(otel_hook, "_populate_span", lambda *args, **kwargs: None)
 
-        otel_hook._flush_generation(tracer, "sess-1_gen_1", session_ctx, "codex", flush=False)
+        otel_hook._flush_generation("sess-1_gen_1", session_ctx, "codex")
 
         attrs = tracer.spans[0].attrs
         assert attrs["o11y.client.name"] == "codex"
@@ -2149,10 +2131,8 @@ class TestFlushAggregateIdentity:
             "agent_engine_confirmed": True,
         }
         monkeypatch.setattr(otel_hook.store, "load_batch", lambda key: session_batch)
-        monkeypatch.setattr(otel_hook, "_session_trace_context", lambda ctx: None)
-        monkeypatch.setattr(otel_hook, "_span_context", lambda span: contextlib.nullcontext(span))
 
-        otel_hook._flush_session(tracer, "sess-1", session_ctx, "codex", flush=False)
+        otel_hook._flush_session("sess-1", session_ctx, "codex")
 
         attrs = tracer.spans[0].attrs
         assert attrs["o11y.client.name"] == "codex"
@@ -2184,8 +2164,7 @@ class TestFlushStaleSessions:
         tracer = _RecordingTracer()
 
         with override(otel_hook, "_SESSION_DIR", str(session_dir)):
-            with mock.patch.object(otel_hook, "_force_flush_provider"):
-                otel_hook._flush_stale_sessions(tracer)
+            otel_hook._flush_stale_sessions()
 
         # Session span should have been emitted
         assert [span.name for span in tracer.spans] == ["o11y.client.session"]
@@ -2208,7 +2187,7 @@ class TestFlushStaleSessions:
 
         tracer = mock.MagicMock()
         with override(otel_hook, "_SESSION_DIR", str(session_dir)):
-            otel_hook._flush_stale_sessions(tracer)
+            otel_hook._flush_stale_sessions()
 
         tracer.start_span.assert_not_called()
         assert sess_file.exists()
@@ -2217,7 +2196,7 @@ class TestFlushStaleSessions:
         """Should not crash when session directory does not exist."""
         tracer = mock.MagicMock()
         with override(otel_hook, "_SESSION_DIR", "/nonexistent/path"):
-            otel_hook._flush_stale_sessions(tracer)
+            otel_hook._flush_stale_sessions()
         tracer.start_span.assert_not_called()
 
     def test_skips_empty_json(self, tmp_path):
@@ -2231,7 +2210,7 @@ class TestFlushStaleSessions:
 
         tracer = mock.MagicMock()
         with override(otel_hook, "_SESSION_DIR", str(session_dir)):
-            otel_hook._flush_stale_sessions(tracer)
+            otel_hook._flush_stale_sessions()
 
         tracer.start_span.assert_not_called()
         assert not sess_file.exists()
@@ -2248,7 +2227,7 @@ class TestFlushStaleSessions:
         tracer = mock.MagicMock()
         with override(otel_hook, "_SESSION_DIR", str(session_dir)):
             with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_STATE_TTL_SECONDS": "0"}):
-                otel_hook._flush_stale_sessions(tracer)
+                otel_hook._flush_stale_sessions()
 
         tracer.start_span.assert_not_called()
         assert sess_file.exists()
@@ -2265,7 +2244,7 @@ class TestFlushStaleSessions:
 
         finalized = []
 
-        def finalize(_tracer, session_key, _ctx, _ide):
+        def finalize(session_key, _ctx, _ide):
             finalized.append(session_key)
             os.remove(session_dir / f"{session_key}.json")
             return True
@@ -2274,7 +2253,7 @@ class TestFlushStaleSessions:
         monkeypatch.setattr(otel_hook, "_finalize_session", finalize)
         monkeypatch.setattr(otel_hook, "_SESSION_DIR", str(session_dir))
 
-        otel_hook._flush_stale_sessions(mock.MagicMock())
+        otel_hook._flush_stale_sessions()
 
         assert finalized == ["stale-0"]
         assert sorted(path.name for path in session_dir.iterdir()) == [
@@ -2284,8 +2263,6 @@ class TestFlushStaleSessions:
 
 
 # ── Flatten helper ────────────────────────────────────────────────────────
-
-
 
 
 # ── Main function integration ─────────────────────────────────────────────
@@ -2400,10 +2377,10 @@ class TestMainFlow:
         monkeypatch.setattr(otel_hook, "_cleanup_state", lambda: None)
         monkeypatch.setattr(otel_hook, "_load_config", lambda: {})
         monkeypatch.setattr(otel_hook, "_init_tracing", lambda ide, **kwargs: True)
-        monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda tracer: None)
+        monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda: None)
         monkeypatch.setattr(otel_hook, "_queue_standalone_observation", lambda *args: None)
         monkeypatch.setattr(otel_hook, "_drain_closed_session_observations", lambda *args: None)
-        set_trace_delivery(monkeypatch, otel_hook, lambda **kw: None)
+        set_trace_delivery(otel_hook, lambda **kw: None)
         mock_span_cm = mock.MagicMock()
         mock_span_cm.__enter__ = mock.MagicMock(return_value=mock_span_cm)
         mock_span_cm.__exit__ = mock.MagicMock(return_value=False)
@@ -2496,8 +2473,6 @@ class TestAtomicWrite:
 
 
 # ── Duration formatting ──────────────────────────────────────────────────
-
-
 
 
 # ── File-only TracerProvider mode ────────────────────────────────────────
@@ -2852,7 +2827,6 @@ class TestToolPayloadAttributes:
         assert span.attrs["o11y.client.tool.response.sha256"] == "abc123"
 
 
-
 class TestEventEnrichmentAttributes:
     def test_user_identity_capture_is_opt_in(self, monkeypatch):
         monkeypatch.delenv("IDE_OTEL_CAPTURE_USER_IDENTITY", raising=False)
@@ -2943,7 +2917,7 @@ class TestEnableFileExporterIdempotency:
 
     def test_first_call_registers_and_subsequent_calls_skip(self, monkeypatch, tmp_path):
         path = str(tmp_path / "spans.jsonl")
-        monkeypatch.setattr(otel_hook, "_FILE_EXPORTER_PATHS", set())
+        monkeypatch.setattr(otel_hook.telemetry, "file_exporter_paths", set())
 
         try:
             from opentelemetry.sdk.trace import TracerProvider
@@ -2958,12 +2932,12 @@ class TestEnableFileExporterIdempotency:
         otel_hook._enable_file_exporter(path)
 
         assert mock_provider.add_span_processor.call_count == 1
-        assert path in otel_hook._FILE_EXPORTER_PATHS
+        assert path in otel_hook.telemetry.file_exporter_paths
 
     def test_different_paths_each_get_one_exporter(self, monkeypatch, tmp_path):
         path_a = str(tmp_path / "a.jsonl")
         path_b = str(tmp_path / "b.jsonl")
-        monkeypatch.setattr(otel_hook, "_FILE_EXPORTER_PATHS", set())
+        monkeypatch.setattr(otel_hook.telemetry, "file_exporter_paths", set())
 
         try:
             from opentelemetry.sdk.trace import TracerProvider
@@ -2979,15 +2953,15 @@ class TestEnableFileExporterIdempotency:
         otel_hook._enable_file_exporter(path_b)
 
         assert mock_provider.add_span_processor.call_count == 2
-        assert path_a in otel_hook._FILE_EXPORTER_PATHS
-        assert path_b in otel_hook._FILE_EXPORTER_PATHS
+        assert path_a in otel_hook.telemetry.file_exporter_paths
+        assert path_b in otel_hook.telemetry.file_exporter_paths
 
 
 class TestEnableConsoleExporterIdempotency:
     """_enable_console_exporter must attach the processor only once."""
 
     def test_first_call_registers_and_subsequent_calls_skip(self, monkeypatch):
-        monkeypatch.setattr(otel_hook, "_CONSOLE_EXPORTER_REGISTERED", False)
+        monkeypatch.setattr(otel_hook.telemetry, "console_exporter_registered", False)
 
         try:
             from opentelemetry.sdk.trace import TracerProvider
@@ -3002,7 +2976,7 @@ class TestEnableConsoleExporterIdempotency:
         otel_hook._enable_console_exporter()
 
         assert mock_provider.add_span_processor.call_count == 1
-        assert otel_hook._CONSOLE_EXPORTER_REGISTERED is True
+        assert otel_hook.telemetry.console_exporter_registered is True
 
 
 class TestModelAttributionFallback:

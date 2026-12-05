@@ -54,14 +54,14 @@ def test_partial_batch_receipt_retries_only_unaccepted_records(tmp_path, monkeyp
             traces_accepted=len(selected) == len(snapshot.records), logs_accepted=True, initialized=True)
 
     monkeypatch.setattr(app.telemetry, 'emit', deliver)
-    assert not app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert not app._flush_generation_unlocked('generation', context, 'claude')
     assert snapshots
     assert app._load_batch_events('generation')
     first = {record.span_id: (record.trace_id, record.start_time_ns, record.end_time_ns)
              for record in snapshots[0].records}
     first_delivered = set(delivered)
     assert app.store.load_export_identity('generation')['accepted_span_ids'] == sorted(first_delivered)
-    assert app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert app._flush_generation_unlocked('generation', context, 'claude')
     assert first_delivered.isdisjoint(record.span_id for record in snapshots[1].records)
     assert all(first[record.span_id] == (record.trace_id, record.start_time_ns, record.end_time_ns)
                for record in snapshots[1].records)
@@ -82,8 +82,8 @@ def test_flush_false_does_not_retire_a_rejected_batch(tmp_path, monkeypatch):
             traces_accepted=False, logs_accepted=True, initialized=True)
 
     monkeypatch.setattr(app.telemetry, 'emit', rejected)
-    assert not app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context,
-                                              'claude', flush=False)
+    assert not app._flush_generation_unlocked('generation', context,
+                                              'claude')
     assert attempts and app._load_batch_events('generation')
     app.telemetry.shutdown()
 
@@ -101,7 +101,7 @@ def test_nested_batch_terminal_keeps_the_delegation_link(tmp_path):
         if event != 'Stop':
             data.update(agent_id='child', parent_agent_id='session')
         app._append_batch_event('generation', event, data)
-    assert app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert app._flush_generation_unlocked('generation', context, 'claude')
     spans = exporter.get_finished_spans()
     child = next(span for span in spans if span.attributes.get('o11y.span.role') == 'subagent')
     terminal = next(span for span in spans if span.attributes.get('o11y.client.hook.event') == 'SubagentStop')
@@ -125,10 +125,10 @@ def test_callback_appended_during_export_survives_without_replaying_accepted_ids
         return receipt
 
     monkeypatch.setattr(app.telemetry, 'emit', append_during_export)
-    assert not app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert not app._flush_generation_unlocked('generation', context, 'claude')
     assert any(entry['data']['_hook_event_id'] == 'late' for entry in app._load_batch_events('generation'))
     accepted = {record.span_id for record in snapshots[0].records}
-    assert app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert app._flush_generation_unlocked('generation', context, 'claude')
     assert accepted.isdisjoint(record.span_id for record in snapshots[1].records)
     assert len(snapshots[1].records) == 1
     assert not app._load_batch_events('generation')
@@ -158,7 +158,7 @@ def test_unfinished_child_handoff_is_durable_before_delivery(tmp_path, monkeypat
         return emit(snapshot, budget)
 
     monkeypatch.setattr(app.telemetry, 'emit', inspect_before_export)
-    assert app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert app._flush_generation_unlocked('generation', context, 'claude')
     generation = next(span for span in exporter.get_finished_spans()
                       if span.attributes.get('o11y.span.role') == 'generation')
     durable = app._load_session_context('session')
@@ -183,7 +183,7 @@ def test_sampled_out_child_retains_actual_context_without_retry(tmp_path):
         if event != 'Stop':
             data.update(agent_id='child', parent_agent_id='session')
         app._append_batch_event('generation', event, data)
-    assert app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert app._flush_generation_unlocked('generation', context, 'claude')
     assert not app._load_batch_events('generation')
     assert not exporter.get_finished_spans()
     invocation = app._load_session_context('session')['agent_invocations'][0]

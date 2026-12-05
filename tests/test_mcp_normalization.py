@@ -1,4 +1,5 @@
 """MCP identity stays canonical across parsing, correlation, and emission."""
+from tests.runtime_support import emit_callback
 from tests.runtime_support import use_log_handler
 from copy import deepcopy
 from unittest.mock import Mock
@@ -14,7 +15,7 @@ from otel_hooks.payloads import hash_text
 
 @pytest.fixture
 def mcp_runtime(monkeypatch):
-    monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy(mode="full"))
+    monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy(mode="full", logs_enabled=True))
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
     monkeypatch.setattr(enrichment, "_collect_event_enrichment_attributes", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(enrichment, "_detect_client_version", lambda *_args, **_kwargs: None)
@@ -42,10 +43,9 @@ def test_parsed_identity_reaches_span_without_reinterpreting_raw_fields(
     data["_hook_log_body"] = payload
     monkeypatch.setattr(lifecycle, "_normalize_mcp_event_data", Mock(side_effect=AssertionError("already parsed")))
 
-    span = Mock()
-    hook._populate_span(span, parsed.event_name, data, provider)
+    span = emit_callback(hook, parsed.event_name, data, provider)
 
-    attrs = dict(call.args for call in span.set_attribute.call_args_list)
+    attrs = dict(span.attributes)
     assert attrs["o11y.client.mcp_server"] == server
     assert attrs["o11y.client.mcp_tool"] == tool
     if provider == "cursor":
@@ -73,9 +73,8 @@ def test_cursor_correlation_preserves_duration_identity_and_raw_logs(mcp_runtime
     emitted = []
 
     def emit(event_name, data):
-        span = Mock()
-        hook._populate_span(span, event_name, data, "cursor")
-        emitted.append(dict(call.args for call in span.set_attribute.call_args_list))
+        span = emit_callback(hook, event_name, data, "cursor")
+        emitted.append(dict(span.attributes))
 
     for index, (event_name, payload) in enumerate(raw_events):
         parsed = hook._event_adapter_for("cursor").parse(event_name, payload)

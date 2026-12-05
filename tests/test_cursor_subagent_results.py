@@ -316,12 +316,12 @@ def test_child_failed_export_retries_with_the_same_parent_identity_and_time(runt
         attempts += 1
         return attempts == 1
 
-    set_trace_delivery(monkeypatch, hook, fail_child)
+    set_trace_delivery(hook, fail_child)
     send('root', 'sessionEnd', 50)
     originals = [span for span in exporter.get_finished_spans()
                  if span.attributes.get('o11y.client.session_id') == 'child']
     assert originals and hook._load_session_context('child') is not None
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     send('root', 'sessionEnd', 60)
     for original in originals:
         copies = [span for span in exporter.get_finished_spans() if span.context == original.context]

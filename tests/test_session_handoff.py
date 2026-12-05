@@ -35,8 +35,8 @@ def test_accepted_old_root_preserves_new_execution(tmp_path, monkeypatch, provid
         monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
-        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+        monkeypatch.setattr(hook, '_flush_stale_sessions', lambda: None)
+        set_trace_delivery(hook, lambda **kwargs: True)
         exporter = InMemorySpanExporter()
         sdk = TracerProvider(id_generator=PersistedIdGenerator())
         sdk.add_span_processor(SimpleSpanProcessor(exporter))
@@ -57,7 +57,7 @@ def test_accepted_old_root_preserves_new_execution(tmp_path, monkeypatch, provid
         real_flush = hook._flush_session
         observed = {}
 
-        def paused_flush(tracer, session_key, context, ide, **kwargs):
+        def paused_flush(session_key, context, ide, **kwargs):
             # The root snapshot has been frozen; deliver a complete new native
             # execution before the paused old export can be acknowledged.
             if not observed:
@@ -66,7 +66,7 @@ def test_accepted_old_root_preserves_new_execution(tmp_path, monkeypatch, provid
                 send('UserPromptSubmit', 60)
                 send('PreToolUse', 70, tool_use_id='new-tool', tool_name='printf')
                 observed['new'] = hook._load_session_context(session_key)
-            return real_flush(tracer, session_key, context, ide, **kwargs)
+            return real_flush(session_key, context, ide, **kwargs)
 
         monkeypatch.setattr(hook, '_flush_session', paused_flush)
         send('SessionEnd', 40)
@@ -115,7 +115,7 @@ def test_prior_export_ack_preserves_a_newly_queued_root(tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(hook, '_flush_session', paused_flush)
-    assert hook._drain_prior_session_exports(None, 'native-session', context, 'claude', True)
+    assert hook._drain_prior_session_exports('native-session', context, 'claude')
     current = hook._load_session_context('native-session')
     assert current['session_span_id'] == 'successor'
     assert current['pending_session_exports'] == [successor]
@@ -131,7 +131,7 @@ def test_root_timing_distinguishes_observed_end_from_idle_maintenance(tmp_path, 
             monkeypatch.setattr(hook, name, str(tmp_path / name))
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+        set_trace_delivery(hook, lambda **kwargs: True)
         monkeypatch.setattr(hook, '_local_spans_enabled', lambda: False)
         monkeypatch.setattr(hook, '_state_ttl_seconds', lambda: 1)
         monkeypatch.setattr(time, 'time_ns', lambda: 100)
@@ -139,16 +139,15 @@ def test_root_timing_distinguishes_observed_end_from_idle_maintenance(tmp_path, 
         sdk = TracerProvider(id_generator=PersistedIdGenerator())
         sdk.add_span_processor(SimpleSpanProcessor(exporter))
         use_trace_provider(hook, sdk)
-        tracer = sdk.get_tracer('session-root-timing')
         start = {'session_id': 's', '_hook_event_time_ns': 10, '_hook_observed_time_ns': 10, '_hook_event_id': 'start'}
         hook._observe_session_start('s', start, 'antigravity')
         if observed_end:
             end = {'session_id': 's', '_hook_event_time_ns': 70, '_hook_observed_time_ns': 70, '_hook_event_id': 'end'}
             hook._journal_session_end('s', 'SessionEnd', end)
-            assert hook._finalize_session(tracer, 's', hook._load_session_context('s'), 'antigravity', end_data=end)
+            assert hook._finalize_session('s', hook._load_session_context('s'), 'antigravity', end_data=end)
         else:
             os.utime(hook._session_path('s'), (0, 0))
-            hook._flush_stale_sessions(tracer)
+            hook._flush_stale_sessions()
         assert hook._load_session_context('s') is None
         spans = exporter.get_finished_spans()
         roots = [s for s in spans if s.attributes.get('o11y.span.role') == 'session']

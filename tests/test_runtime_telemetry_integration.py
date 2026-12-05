@@ -36,7 +36,7 @@ def test_file_delivery_uses_service_owned_exporter_state(tmp_path):
     current._enable_file_exporter(path, expected_session_key='owner')
     with current.trace.get_tracer('test').start_as_current_span('callback') as span:
         span.set_attribute('o11y.client.session_id', 'owner')
-    assert current._force_flush_provider(authoritative_signal='traces')
+    assert current.telemetry.flush(authoritative_signal='traces')
     assert path in current.telemetry.file_exporter_paths
     assert len([json.loads(line) for line in open(path)]) == 1
     current.telemetry.shutdown()
@@ -87,7 +87,7 @@ def test_streaming_delivery_retries_the_same_committed_snapshot(tmp_path, monkey
     monkeypatch.setattr(service, 'emit', deliver)
     monkeypatch.setattr(current, '_configure_logging', lambda: None)
     monkeypatch.setattr(current, '_cleanup_state', lambda: None)
-    monkeypatch.setattr(current, '_flush_stale_sessions', lambda tracer: None)
+    monkeypatch.setattr(current, '_flush_stale_sessions', lambda: None)
     monkeypatch.setattr(current, '_resolve_repository_context', lambda *a, **kw: {})
     for event, timestamp in [('SessionStart', 10), ('UserPromptSubmit', 20), ('Stop', 30)]:
         accept[0] = event != 'Stop'
@@ -102,7 +102,7 @@ def test_streaming_delivery_retries_the_same_committed_snapshot(tmp_path, monkey
     identities = {(record.trace_id, record.span_id, record.start_time_ns, record.end_time_ns)
                   for record in snapshots[-1].records}
     accept[0] = True
-    assert current._emit_streaming_event(service.trace.get_tracer('test'), 'retry', 'Stop',
+    assert current._emit_streaming_event('retry', 'Stop',
                                         {'_replay_only': True}, 'claude', None)
     assert not current._load_session_context('retry')['stream_outbox']
     assert {(record.trace_id, record.span_id, record.start_time_ns, record.end_time_ns)
@@ -125,3 +125,38 @@ def test_scope_only_record_has_no_log_or_callback_only_os_attributes(tmp_path):
     assert 'os.type' not in scope.attributes
     assert callback.event_name == 'PreToolUse'
     assert 'os.type' in callback.attributes
+
+
+def test_streaming_callback_drains_each_signal_once(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from otel_hooks.timing import PersistedIdGenerator
+
+    current = application(tmp_path, IDE_OTEL_BATCH_ON_STOP='false')
+    service = current.telemetry
+    assert service.load()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))
+    service.trace.set_tracer_provider(provider)
+    drains = []
+    flush = service._flush_signal
+
+    def drain(provider, signal, timeout_millis, budget):
+        drains.append(signal)
+        return flush(provider, signal, timeout_millis, budget)
+
+    monkeypatch.setattr(service, '_flush_signal', drain)
+    monkeypatch.setattr(current, '_apply_config_env', lambda config: None)
+    monkeypatch.setattr(current, '_init_tracing', lambda *args, **kwargs: True)
+    monkeypatch.setattr(current, '_configure_logging', lambda: None)
+    monkeypatch.setattr(current, '_cleanup_state', lambda: None)
+    monkeypatch.setattr(current, '_flush_stale_sessions', lambda: None)
+    monkeypatch.setattr(current, '_load_input', lambda: {
+        'hook_event_name': 'Notification', 'session_id': 'single-drain', 'timestamp_ns': 10,
+    })
+    try:
+        assert current.run(HookInvocation(source='claude')) == 0
+        assert drains == ['traces', 'logs']
+    finally:
+        service.shutdown()

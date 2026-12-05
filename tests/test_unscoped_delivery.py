@@ -12,7 +12,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 from tests.runtime_support import app as hook
-from otel_hooks.runtime.application import RuntimeApplication
 from otel_hooks import cli
 from otel_hooks.timing import PersistedIdGenerator
 from tests import test_release_review as sdk_contracts
@@ -20,10 +19,6 @@ from tests.test_closed_session_delivery import event_logs as event_logs
 
 
 runtime = sdk_contracts.runtime
-def _REAL_FORCE_FLUSH(*args, **kwargs):
-    return RuntimeApplication._force_flush_provider(hook, *args, **kwargs)
-
-
 def observe(monkeypatch, event='workspaceOpen', timestamp=42, *, provider='cursor', **fields):
     monkeypatch.setattr(hook, '_detect_ide', lambda data: provider)
     monkeypatch.setattr(hook, '_load_input', lambda: {
@@ -97,13 +92,13 @@ def test_initialization_failure_keeps_callback_for_a_later_scoped_hook(runtime, 
 def test_failed_trace_retry_keeps_identity_model_and_observation_times(runtime, monkeypatch, batch, known):
     tracer, exporter, send, _ = runtime
     monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     observe(monkeypatch, **({'model_id': 'synthetic-model-a'} if known else {}))
     original, = callbacks(exporter)
     path, = pending()
     record = json.loads(path.read_text())
     assert record['attempts'] == 1
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     monkeypatch.setenv('CLAUDE_MODEL', 'synthetic-model-b')
     send('SessionEnd', 100, model='synthetic-model-b')
     copies = [span for span in callbacks(exporter) if span.context == original.context]
@@ -112,7 +107,7 @@ def test_failed_trace_retry_keeps_identity_model_and_observation_times(runtime, 
                (original.parent, original.start_time, original.end_time, dict(original.attributes)) for span in copies)
     assert original.attributes.get('gen_ai.request.model') == ('synthetic-model-a' if known else None)
     assert not pending()
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    hook._drain_closed_session_observations('cursor')
     assert len([span for span in callbacks(exporter) if span.context == original.context]) == 2
 
 
@@ -139,7 +134,7 @@ def test_masked_typed_logs_and_payload_facts_survive_standalone_retry(runtime, e
     tracer, exporter, _, directory = runtime
     monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', replace(hook._CAPTURE_POLICY, exclude=('prompt',)))
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     observe(monkeypatch, prompt='excluded synthetic prompt', message='API_KEY=synthetic-secret',
             model_id='synthetic-model-a', details={'count': 7, 'enabled': True})
     path, = pending()
@@ -150,8 +145,8 @@ def test_masked_typed_logs_and_payload_facts_survive_standalone_retry(runtime, e
     assert record['data']['_hook_model_identity']['model'] == 'synthetic-model-a'
     assert record['data']['_hook_model_exported'] is True
     original, = callbacks(exporter)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    hook._drain_closed_session_observations('cursor')
     copies = callbacks(exporter)
     assert len(copies) == 2 and copies[0].context == copies[1].context
     logs = [item.log_record for item in event_logs.get_finished_logs()]
@@ -167,11 +162,10 @@ def test_masked_typed_logs_and_payload_facts_survive_standalone_retry(runtime, e
 
 def test_trace_ack_does_not_replay_when_only_optional_logs_fail(runtime, event_logs, monkeypatch):
     tracer, exporter, _, _ = runtime
-    set_trace_delivery(monkeypatch, hook, _REAL_FORCE_FLUSH)
     set_signal_delivery(hook, traces=True, logs=False)
     observe(monkeypatch)
     assert not pending()
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    hook._drain_closed_session_observations('cursor')
     assert len(callbacks(exporter)) == 1
 
 
@@ -188,10 +182,10 @@ def test_repeated_identical_callbacks_have_distinct_observation_ids(runtime, mon
 def test_standalone_exhaustion_uses_existing_policy_quarantine(runtime, monkeypatch):
     tracer, exporter, _, _ = runtime
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', replace(hook._CAPTURE_POLICY, max_export_attempts=2))
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     observe(monkeypatch)
     original, = callbacks(exporter)
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    hook._drain_closed_session_observations('cursor')
     assert not pending()
     quarantine, = Path(hook._BATCH_DIR).glob('*.quarantine.json')
     record = json.loads(quarantine.read_text())
@@ -199,7 +193,7 @@ def test_standalone_exhaustion_uses_existing_policy_quarantine(runtime, monkeypa
     assert record['policy_id'] == hook._CAPTURE_POLICY.fingerprint
     assert record['record']['attempts'] == 2
     assert record['record']['span_id'] == f'{original.context.span_id:016x}'
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    hook._drain_closed_session_observations('cursor')
     assert len(callbacks(exporter)) == 2
 
 
@@ -217,26 +211,26 @@ def test_acknowledgment_does_not_remove_a_concurrent_standalone_append(runtime, 
         })
         return True
 
-    set_trace_delivery(monkeypatch, hook, append_during_flush)
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    set_trace_delivery(hook, append_during_flush)
+    hook._drain_closed_session_observations('cursor')
     retained, = pending()
     assert retained != first and not first.exists()
     assert len(callbacks(exporter)) == 1
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    hook._drain_closed_session_observations('cursor')
     assert not pending() and len(callbacks(exporter)) == 2
 
 
 def test_pending_callback_is_isolated_from_a_different_capture_policy(runtime, monkeypatch):
     tracer, exporter, _, directory = runtime
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     observe(monkeypatch)
     first, = pending()
     original = first.read_bytes()
     for name, folder in (('_SESSION_DIR', 'sessions'), ('_BATCH_DIR', 'batches'), ('_LOCK_DIR', 'locks')):
         monkeypatch.setattr(hook, name, str(directory / 'another-policy' / folder))
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    hook._drain_closed_session_observations('cursor')
     assert first.read_bytes() == original and len(callbacks(exporter)) == 1
 
 
@@ -252,11 +246,11 @@ def test_standalone_local_file_is_isolated_when_a_scoped_callback_retries_it(
     tracer = provider.get_tracer('standalone-local-file')
     use_tracer(hook, tracer)
     monkeypatch.setattr(hook.trace, 'get_tracer_provider', lambda: provider)
-    monkeypatch.setattr(hook, '_FILE_EXPORTER_PATHS', set())
+    monkeypatch.setattr(hook.telemetry, 'file_exporter_paths', set())
     monkeypatch.setattr(hook, '_local_spans_enabled', lambda: True)
     if upstream:
         monkeypatch.setenv('TRACEPARENT', '00-' + '1' * 32 + '-' + '2' * 16 + '-01')
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     try:
         if native_session:
             # Explicit native evidence survives even when no lifecycle owner
@@ -265,10 +259,10 @@ def test_standalone_local_file_is_isolated_when_a_scoped_callback_retries_it(
         else:
             observe(monkeypatch)
         original, = callbacks(exporter)
-        assert hook._STANDALONE_FILE_IDENTITY.get() is None
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+        assert hook.telemetry.standalone_identity.get() is None
+        set_trace_delivery(hook, lambda **kwargs: True)
         send('SessionEnd', 100)
-        assert hook._STANDALONE_FILE_IDENTITY.get() is None
+        assert hook.telemetry.standalone_identity.get() is None
         standalone_rows = [json.loads(line) for line in Path(hook._local_span_path(None)).read_text().splitlines()]
         assert len(standalone_rows) == 2
         assert all(row['span_id'] == f'{original.context.span_id:016x}'
@@ -296,7 +290,7 @@ def test_standalone_record_kind_and_parent_are_validated(runtime, monkeypatch, m
     path, = pending()
     record = {**json.loads(path.read_text()), **mutation}
     path.write_text(json.dumps(record))
-    hook._drain_closed_session_observations(tracer, 'cursor')
+    hook._drain_closed_session_observations('cursor')
     assert not path.exists() and Path(str(path) + '.invalid').exists()
     assert not exporter.get_finished_spans()
 

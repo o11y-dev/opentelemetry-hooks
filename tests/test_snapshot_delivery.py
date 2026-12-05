@@ -18,7 +18,7 @@ def delivery(tmp_path, monkeypatch):
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))
     app.trace.set_tracer_provider(provider)
-    monkeypatch.setattr(app, '_force_flush_provider', lambda **kwargs: True)
+    monkeypatch.setattr(app.telemetry, 'flush', lambda **kwargs: True)
     monkeypatch.setattr(app.telemetry, 'emit', lambda snapshot, budget=None:
                         DeliveryReceipt(tuple(record.span_id for record in snapshot.records), False, True))
     yield app, provider.get_tracer('snapshot-delivery')
@@ -29,7 +29,7 @@ def test_session_flush_does_not_acknowledge_rejected_snapshot(delivery):
     app, tracer = delivery
     context = {'session_id': 's', 'session_span_id': '1' * 16, 'trace_id': '2' * 32,
                'start_time_ns': 10, 'end_time_ns': 20, 'ide': 'claude'}
-    assert not app._flush_session(tracer, 's', context, 'claude')
+    assert not app._flush_session('s', context, 'claude')
 
 
 @pytest.mark.parametrize('standalone', [True, False])
@@ -44,7 +44,7 @@ def test_observation_failure_retains_the_exact_journal_and_identity(delivery, st
         context['session_span_id'] = '1' * 16
         record['session_id'] = 's'
     observation = app.store.queue_observation(record)
-    app._drain_closed_session_observations(tracer, 'claude')
+    app._drain_closed_session_observations('claude')
     batch = app.store.observation_snapshots('claude')
     assert observation.path.exists()
     assert batch.observations[0].record['span_id'] == record['span_id']
@@ -57,7 +57,7 @@ def test_successful_snapshot_does_not_depend_on_legacy_flush_seam(delivery, monk
     original = app.telemetry.emit
     monkeypatch.setattr(app.telemetry, 'emit', lambda snapshot, budget=None:
                         replace(original(snapshot, budget), traces_accepted=True))
-    monkeypatch.setattr(app, '_force_flush_provider', lambda **kwargs: False)
+    monkeypatch.setattr(app.telemetry, 'flush', lambda **kwargs: False)
     context = {'session_id': 's', 'session_span_id': '1' * 16, 'trace_id': '2' * 32,
                'start_time_ns': 10, 'end_time_ns': 20, 'ide': 'claude'}
-    assert app._flush_session(tracer, 's', context, 'claude')
+    assert app._flush_session('s', context, 'claude')

@@ -111,18 +111,46 @@ def use_emitter(application, emitter):
 def use_log_handler(application, handler, provider=None):
     """Keep a fixture-owned log collector available across settings changes."""
     transport = _transport(application)
+    if handler is not None and provider is None:
+        from types import SimpleNamespace
+        provider = SimpleNamespace(force_flush=lambda **kwargs: True)
     transport.logs, transport.handler = provider, handler
     if transport.service is not None:
         transport.service.logger_provider = provider
         transport.service.log_handler = handler
 
 
-def set_trace_delivery(monkeypatch, application, callback):
-    """Control acknowledgment after either a snapshot or a batch SDK flush."""
+def set_trace_delivery(application, callback):
+    """Control acknowledgment of the immutable snapshot delivery receipt."""
     _transport(application).trace_delivery = callback
-    monkeypatch.setattr(application, '_force_flush_provider', callback)
 
 
 def set_signal_delivery(application, **results):
     """Specify independent SDK signal outcomes for acknowledgment contracts."""
     _transport(application).signal_results.update(results)
+
+
+def emit_callback(application, event, data, provider, *, role='callback', session_ctx=None, batch_model=None):
+    """Exercise active record preparation and real SDK emission with local collectors."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from otel_hooks.runtime.emission import ExportSnapshot
+    from otel_hooks.timing import PersistedIdGenerator
+
+    service = application.telemetry
+    assert service.load()
+    if service.tracer_provider is None:
+        use_trace_provider(application, TracerProvider(id_generator=PersistedIdGenerator()))
+        service = application.telemetry
+    exporter = InMemorySpanExporter()
+    service.tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    record, _ = application._prepare_span_record(
+        name='callback', trace_id=application.new_uuid().hex, span_id=application.new_uuid().hex[:16],
+        start_time_ns=1, end_time_ns=2, event_name=event, data=data, ide=provider,
+        role=role, session_ctx=session_ctx, batch_model=batch_model,
+    )
+    receipt = service.emit(ExportSnapshot((record,)))
+    assert receipt.traces_accepted
+    span, = exporter.get_finished_spans()
+    return span

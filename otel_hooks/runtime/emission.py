@@ -23,6 +23,7 @@ from urllib.parse import unquote, urlparse
 
 from ..serialization import CallbackLogTimeMixin, _span_to_dict, get_logging_handler
 from ..timing import PersistedIdGenerator, export_identity
+from .records import hook_log_attributes
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -213,9 +214,6 @@ class TraceApi:
 
     def get_current_span(self):
         return self.runtime.sdk.trace.get_current_span() if self.runtime.loaded else None
-
-    def set_span_in_context(self, span):
-        return self.runtime.sdk.trace.set_span_in_context(span) if self.runtime.loaded else None
 
 
 class _DiagnosticExporter:
@@ -743,19 +741,7 @@ class TelemetryRuntime:
         attrs = {'o11y.client.hook.event': event_name, 'o11y.client.telemetry_source': 'hook',
                  'o11y.client.hook_schema_version': '3', 'o11y.capture.mode': self.policy.mode,
                  'o11y.capture.policy_id': self.policy.fingerprint}
-        for source, target in (('_hook_event_id', 'hook.event_id'), ('session_id', 'session_id'),
-                               ('conversation_id', 'conversation_id'), ('turn_id', 'turn_id'), ('generation_id', 'generation_id'),
-                               ('tool_use_id', 'tool_use_id'), ('tool_call_id', 'tool_call_id'), ('agent_id', 'agent_id')):
-            if data.get(source) is not None:
-                attrs['o11y.client.' + target] = data[source]
-        if data.get('_hook_provider_adapter'):
-            attrs['o11y.client.hook.provider_adapter'] = data['_hook_provider_adapter']
-        invocation = data.get('tool_use_id') or data.get('tool_call_id') or data.get('call_id')
-        if invocation is not None:
-            attrs['gen_ai.tool.call.id'] = invocation
-        for source, target in (('_hook_event_time_ns', 'o11y.time.event_ns'), ('_hook_observed_time_ns', 'o11y.time.observed_ns')):
-            if type(data.get(source)) is int:
-                attrs[target] = data[source]
+        attrs.update(hook_log_attributes(event_name, data))
         attrs.update(data.get('_emission_log_attributes') or {})
         current = span or self.trace.get_current_span()
         context = current.get_span_context() if current is not None else None

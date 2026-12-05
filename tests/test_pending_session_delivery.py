@@ -14,8 +14,8 @@ from tests import test_release_review as sdk_contracts
 
 
 runtime = sdk_contracts.runtime
-def _MAINTAIN_SESSIONS(tracer):
-    return RuntimeApplication._flush_stale_sessions(hook, tracer)
+def _MAINTAIN_SESSIONS():
+    return RuntimeApplication._flush_stale_sessions(hook)
 
 
 def _FINALIZE_SESSION(*args, **kwargs):
@@ -53,7 +53,7 @@ def test_recovery_without_a_second_start_retains_both_tool_operations(
         monkeypatch.setattr(hook, '_load_input', lambda: data)
         assert hook.main() == 0
 
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     observe('workspaceOpen', 5, scoped=False)
     observe('sessionStart', 10)
     model_a = {'model_id': 'synthetic-model-a'} if known_model else {}
@@ -67,7 +67,7 @@ def test_recovery_without_a_second_start_retains_both_tool_operations(
     attempted = {span_key(span): identity(span) for span in exporter.get_finished_spans()}
     assert attempted
     exporter.clear()
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
 
     # The next invocation exposes workspace/tool callbacks without a new
     # session-start or prompt boundary. Maintenance must first retire the end
@@ -109,7 +109,7 @@ def test_recent_unended_session_is_not_closed_by_retry_maintenance(runtime, monk
     if requested_end:
         hook._update_session_context('s', lambda context: context.update(root_end_requested=True))
     original = hook._load_session_context('s')
-    _MAINTAIN_SESSIONS(tracer)
+    _MAINTAIN_SESSIONS()
     assert hook._load_session_context('s') == original
     assert not exporter.get_finished_spans()
 
@@ -139,9 +139,9 @@ def test_recent_inspection_and_finalize_attempts_obey_separate_bounds(runtime, m
         return real_load(stream, *args, **kwargs)
 
     monkeypatch.setattr(json, 'load', record_load)
-    monkeypatch.setattr(hook, '_finalize_session', lambda tracer, key, context, ide:
+    monkeypatch.setattr(hook, '_finalize_session', lambda key, context, ide:
                         attempts.append((key, context.get('finalizing'))) or False)
-    _MAINTAIN_SESSIONS(tracer)
+    _MAINTAIN_SESSIONS()
     assert len(loads) == (16 if limit else 0)
     assert len(attempts) == limit
     assert all(finalizing is True and key != stale_key for key, finalizing in attempts)
@@ -164,13 +164,13 @@ def test_maintenance_candidate_cannot_finalize_a_concurrent_successor(runtime, m
             hook._atomic_write_json(hook._session_path(key), fresh)
         return real_update(key, mutate)
 
-    def record_finalize(tracer, key, context, ide):
-        finalized.append(_FINALIZE_SESSION(tracer, key, context, ide))
+    def record_finalize(key, context, ide):
+        finalized.append(_FINALIZE_SESSION(key, context, ide))
         return finalized[-1]
 
     monkeypatch.setattr(hook, '_update_session_context', replace_owner_before_update)
     monkeypatch.setattr(hook, '_finalize_session', record_finalize)
-    _MAINTAIN_SESSIONS(tracer)
+    _MAINTAIN_SESSIONS()
     latest = hook._load_session_context('s')
     assert finalized == [False]
     assert latest['session_span_id'] != old['session_span_id']

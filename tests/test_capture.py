@@ -1,4 +1,5 @@
 """Capture contract: preserve provider evidence without bypassing privacy policy."""
+from tests.runtime_support import emit_callback
 from tests.runtime_support import use_log_handler
 import json
 import os
@@ -140,7 +141,7 @@ def test_primary_log_body_and_trace_correlation_without_legacy_fanout(monkeypatc
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
     use_log_handler(hook, logger)
     body = {"toolInput": {"command": "echo hello"}, "unknown": [None, True, 42]}
-    hook._emit_event_log("PreToolUse", {"_hook_attributes": {}, "_hook_log_body": body, "session_id": "s"})
+    hook.telemetry.emit_log("PreToolUse", {"_hook_attributes": {}, "_hook_log_body": body, "session_id": "s"})
     record = logger.handle.call_args.args[0]
     assert record.msg == body
     assert record.__dict__["o11y.client.session_id"] == "s"
@@ -161,12 +162,19 @@ def test_conversation_enrichment_reuses_persisted_facts(isolated_runtime, monkey
     )
     data = json.loads(json.dumps(parsed.to_lifecycle_data()))
     record = parsed.conversation[0]
-    span = Mock()
+    from otel_hooks.runtime.records import SpanAttributeCollector
+    writes = []
+    set_attribute = SpanAttributeCollector.set_attribute
+
+    def collect(collector, name, value):
+        writes.append((name, value))
+        set_attribute(collector, name, value)
+
+    monkeypatch.setattr(SpanAttributeCollector, 'set_attribute', collect)
     with patch("otel_hooks.parsers.models._hash_text", side_effect=AssertionError("conversation was rehashed")), \
             patch.object(enrichment, "_hash_text", side_effect=AssertionError("conversation was rehashed")):
-        hook._populate_span(span, event, data, "claude")
-    writes = [call.args for call in span.set_attribute.call_args_list]
-    attrs = dict(writes)
+        span = emit_callback(hook, event, data, "claude")
+    attrs = dict(span.attributes)
     prefix = f"o11y.client.{kind}"
     assert writes.count((f"{prefix}.length", record.length)) == 1
     assert writes.count((f"{prefix}.sha256", record.sha256)) == 1
@@ -185,9 +193,8 @@ def test_conversation_enrichment_reuses_persisted_facts(isolated_runtime, monkey
 ])
 def test_conversation_enrichment_derives_missing_facts(isolated_runtime, monkeypatch, data):
     monkeypatch.setattr(hook, "_CAPTURE_POLICY", policy("full"))
-    span = Mock()
-    hook._populate_span(span, "UserPromptSubmit", data, "claude")
-    attrs = dict(call.args for call in span.set_attribute.call_args_list)
+    span = emit_callback(hook, "UserPromptSubmit", data, "claude")
+    attrs = dict(span.attributes)
     assert attrs["o11y.client.prompt.length"] == 5
     assert attrs["o11y.client.prompt.sha256"] == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     assert attrs["o11y.client.prompt.text"] == "hello"
@@ -241,7 +248,7 @@ def test_sdk_exports_raw_json_body_with_active_span_context(monkeypatch):
     provider = TracerProvider()
     body = {"camelCase": {"numbers": [1, 2], "null": None, "boolean": True}}
     with provider.get_tracer("test").start_as_current_span("hook") as span:
-        hook._emit_event_log("Stop", {"_hook_attributes": {}, "_hook_log_body": body})
+        hook.telemetry.emit_log("Stop", {"_hook_attributes": {}, "_hook_log_body": body})
         span_id = trace.get_current_span().get_span_context().span_id
     record = exporter.get_finished_logs()[0].log_record
     assert record.body == body
@@ -402,8 +409,7 @@ def test_large_payload_cannot_evict_canonical_correlation(isolated_runtime):
         "tool_input": {f"field_{i}": i for i in range(250)},
     }
     data["_hook_attributes"] = hook._CAPTURE_POLICY.attributes(data)
-    with provider.get_tracer("test").start_as_current_span("hook") as span:
-        hook._populate_span(span, "PreToolUse", data, "codex")
+    span = emit_callback(hook, "PreToolUse", data, "codex")
     assert span.attributes["o11y.client.hook.event_id"] == "event"
     assert span.attributes["o11y.client.session_id"] == "s"
     assert span.attributes["o11y.client.generation_id"] == "g"
@@ -436,11 +442,11 @@ def test_shell_mcp_and_conversation_evidence_stays_on_spans(
     data["_hook_attributes"] = hook._CAPTURE_POLICY.attributes(captured)
     if logs_enabled:
         data["_hook_log_body"] = captured
-    logger, span = Mock(), Mock()
+    logger = Mock()
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", logs_enabled)
     use_log_handler(hook, logger if logs_enabled else None)
-    hook._populate_span(span, event, data, provider)
-    attrs = {call.args[0]: call.args[1] for call in span.set_attribute.call_args_list}
+    span = emit_callback(hook, event, data, provider)
+    attrs = dict(span.attributes)
     assert expected.items() <= attrs.items()
     assert payload not in attrs.values()
     assert logger.handle.call_count == int(logs_enabled)
@@ -668,10 +674,9 @@ def test_span_workspace_and_native_enrichment_is_computed_once(isolated_runtime,
     native = Mock(return_value={"o11y.client.native.source": "fixture"})
     monkeypatch.setattr(enrichment, "_workspace_observability_attributes", workspace)
     monkeypatch.setattr(enrichment, "_native_telemetry_attributes", native)
-    span = Mock()
-    hook._populate_span(span, "SessionStart", {}, "claude")
+    span = emit_callback(hook, "SessionStart", {}, "claude")
     workspace.assert_called_once()
     native.assert_called_once()
-    attrs = {call.args[0]: call.args[1] for call in span.set_attribute.call_args_list}
+    attrs = dict(span.attributes)
     assert attrs["o11y.client.workspace_path"] == "/fixture"
     assert attrs["o11y.client.native.source"] == "fixture"

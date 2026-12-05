@@ -1,4 +1,5 @@
 """Semantic-convention acceptance checks against SDK spans and decoded OTLP."""
+from tests.runtime_support import emit_callback
 from tests.runtime_support import use_tracer
 from tests.runtime_support import use_log_handler
 from tests.runtime_support import set_trace_delivery, use_trace_provider
@@ -33,7 +34,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', False)
     monkeypatch.setenv('IDE_OTEL_MASK_PROMPTS', 'false')
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
     exporter = InMemorySpanExporter()
     provider = TracerProvider(id_generator=PersistedIdGenerator())
@@ -85,8 +86,7 @@ def test_usage_provider_uses_effective_model_fallback(runtime, monkeypatch, sour
         monkeypatch.setenv(source, 'claude-sonnet-4')
     if source == 'explicit':
         data['provider_name'] = 'openai'
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'Stop', data, 'claude', session_ctx=session, batch_model=batch_model)
+    emit_callback(hook, 'Stop', data, 'claude', session_ctx=session, batch_model=batch_model)
     encoded = encode_spans(exporter.get_finished_spans())
     decoded = type(encoded).FromString(encoded.SerializeToString())
     attrs = {a.key: a.value for a in decoded.resource_spans[0].scope_spans[0].spans[0].attributes}
@@ -117,7 +117,7 @@ def test_streaming_sampling_and_enrichment_share_session_model(runtime, monkeypa
     observed = Sampler()
     monkeypatch.setattr(tracer, 'sampler', observed)
     monkeypatch.setattr(hook.telemetry.tracer_provider, 'sampler', observed)
-    assert hook._emit_streaming_event(tracer, 's', 'UserPromptSubmit', {
+    assert hook._emit_streaming_event('s', 'UserPromptSubmit', {
         'session_id': 's', '_hook_event_time_ns': 10, '_hook_observed_time_ns': 10}, 'claude', 'g')
     assert sampled[0]['gen_ai.provider.name'] == 'anthropic'
     assert sampled[0]['gen_ai.request.model'] == 'claude-sonnet-4'
@@ -135,7 +135,7 @@ def test_async_child_keeps_original_scope_after_root_stop_through_runtime(runtim
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
     use_tracer(hook, tracer)
-    monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
+    monkeypatch.setattr(hook, '_flush_stale_sessions', lambda: None)
     events = [('UserPromptSubmit', 10, {}), ('SubagentStart', 20, {'agent_id': 'child'}),
               ('Stop', 30, {}), ('PreToolUse', 40, {'agent_id': 'child', 'tool_name': 'read', 'tool_use_id': 'call'}),
               ('PostToolUse', 50, {'agent_id': 'child', 'tool_name': 'read', 'tool_use_id': 'call'}),
@@ -171,11 +171,11 @@ def test_nested_agent_start_uses_parent_agent_scope(runtime, streaming):
     for event, timestamp, fields in events:
         data = {'session_id': 's', '_hook_event_time_ns': timestamp, '_hook_observed_time_ns': timestamp, **fields}
         if streaming:
-            assert hook._emit_streaming_event(tracer, 's', event, data, 'claude', 'g')
+            assert hook._emit_streaming_event('s', event, data, 'claude', 'g')
         else:
             hook._append_batch_event('g', event, data)
     if not streaming:
-        assert hook._flush_generation(tracer, 'g', context, 'claude')
+        assert hook._flush_generation('g', context, 'claude')
     scopes = {span.attributes['o11y.client.agent_id']: span for span in exporter.get_finished_spans()
               if span.attributes.get('o11y.span.role') == 'subagent'}
     assert scopes['inner'].parent.span_id == scopes['outer'].context.span_id
@@ -188,17 +188,17 @@ def test_batch_deferred_scope_retry_uses_stable_id_and_session_end_closes_missin
                                      ('Stop', 30, {})]:
         hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
                                              '_hook_observed_time_ns': timestamp, **fields})
-    assert hook._flush_generation(tracer, 'g', context, 'claude')
+    assert hook._flush_generation('g', context, 'claude')
     assert not [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     saved = hook._load_session_context('s')['stream_scopes'][0]['span_id']
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
-    assert not hook._finalize_session(tracer, 's', context, 'claude')
+    set_trace_delivery(hook, lambda **kwargs: False)
+    assert not hook._finalize_session('s', context, 'claude')
     first = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     assert len(first) == 1
     assert first[0].context.span_id == int(saved, 16)
     assert first[0].attributes['o11y.timing.basis'] == 'timeout'
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    assert hook._finalize_session(tracer, 's', context, 'claude')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    assert hook._finalize_session('s', context, 'claude')
     retried = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     assert len(retried) == 2
     assert retried[1].context.span_id == first[0].context.span_id
@@ -231,15 +231,15 @@ def test_failed_generation_retry_does_not_duplicate_deferred_child(runtime, monk
                                      ('Stop', 30, {})]:
         hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
                                              '_hook_observed_time_ns': timestamp, **fields})
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
-    assert not hook._flush_generation(tracer, 'g', context, 'claude')
+    set_trace_delivery(hook, lambda **kwargs: False)
+    assert not hook._flush_generation('g', context, 'claude')
     pending = hook._load_session_context('s')['stream_scopes']
     assert len(pending) == 1
     saved = pending[0]['span_id']
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    assert hook._flush_generation(tracer, 'g', hook._load_session_context('s'), 'claude')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    assert hook._flush_generation('g', hook._load_session_context('s'), 'claude')
     assert len(hook._load_session_context('s')['stream_scopes']) == 1
-    assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {
+    assert hook._emit_streaming_event('s', 'SubagentStop', {
         'session_id': 's', 'agent_id': 'child', '_hook_event_time_ns': 70, '_hook_observed_time_ns': 70}, 'claude', 'g')
     children = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     assert len(children) == 1
@@ -249,7 +249,7 @@ def test_failed_generation_retry_does_not_duplicate_deferred_child(runtime, monk
 def test_explicit_session_end_uses_observed_time_and_session_end_reason(runtime, monkeypatch):
     tracer, exporter = runtime
     context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
-    hook._emit_streaming_event(tracer, 's', 'SubagentStart', {
+    hook._emit_streaming_event('s', 'SubagentStart', {
         'session_id': 's', 'agent_id': 'child', '_hook_event_time_ns': 20, '_hook_observed_time_ns': 20}, 'claude', 'g')
     monkeypatch.setattr(hook, '_load_config', lambda: {})
     monkeypatch.setattr(hook, '_apply_config_env', lambda settings: None)
@@ -257,7 +257,7 @@ def test_explicit_session_end_uses_observed_time_and_session_end_reason(runtime,
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
     use_tracer(hook, tracer)
-    monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
+    monkeypatch.setattr(hook, '_flush_stale_sessions', lambda: None)
     monkeypatch.setattr(hook, '_load_input', lambda: {
         'hook_event_name': 'SessionEnd', 'session_id': 's', 'timestamp_ns': 60})
     assert hook.main() == 0
@@ -273,7 +273,7 @@ def test_async_terminal_is_persisted_before_sdk_initialization(runtime, monkeypa
     for event, timestamp, fields in [('SubagentStart', 20, {'agent_id': 'child'}), ('Stop', 30, {})]:
         hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
                                              '_hook_observed_time_ns': timestamp, **fields})
-    assert hook._flush_generation(tracer, 'g', context, 'claude')
+    assert hook._flush_generation('g', context, 'claude')
     monkeypatch.setattr(hook, '_load_config', lambda: {})
     monkeypatch.setattr(hook, '_apply_config_env', lambda settings: None)
     monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
@@ -305,11 +305,11 @@ def test_incomplete_terminal_result_is_not_emitted_as_a_complete_tool_result(run
         data = bound_runtime_payload(payload, policy)
         data.update(_hook_event_time_ns=10 + index * 10, _hook_observed_time_ns=10 + index * 10)
         if streaming:
-            assert hook._emit_streaming_event(tracer, 's', event, data, 'claude', 'g')
+            assert hook._emit_streaming_event('s', event, data, 'claude', 'g')
         else:
             hook._append_batch_event('g', event, data)
     if not streaming:
-        assert hook._flush_generation(tracer, 'g', context, 'claude')
+        assert hook._flush_generation('g', context, 'claude')
     scopes = [span for span in exporter.get_finished_spans() if span.attributes.get('o11y.span.role') == 'tool']
     assert len(scopes) == 1
     assert 'gen_ai.tool.call.result' not in scopes[0].attributes
@@ -337,8 +337,7 @@ def test_default_capture_preserves_openai_usage_details_in_otlp(runtime, monkeyp
     permitted = policy.filter(payload)
     assert 'prompt' not in permitted
     data = CursorEventAdapter(capture_policy=policy).parse('stop', permitted).to_lifecycle_data()
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'Stop', data, 'cursor')
+    emit_callback(hook, 'Stop', data, 'cursor')
     encoded = encode_spans(exporter.get_finished_spans())
     decoded = type(encoded).FromString(encoded.SerializeToString())
     attrs = {a.key: a.value for a in decoded.resource_spans[0].scope_spans[0].spans[0].attributes}
@@ -384,8 +383,7 @@ def test_usage_details_reject_non_integer_token_counts(value):
 ])
 def test_callback_tool_identity_does_not_claim_an_execution_scope(runtime, event, fields, legacy):
     tracer, _ = runtime
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, event, CapturePolicy().filter(fields), 'cursor')
+    span = emit_callback(hook, event, CapturePolicy().filter(fields), 'cursor')
     assert span.attributes['gen_ai.tool.name'] == span.attributes[legacy]
     assert span.attributes['gen_ai.tool.type'] == fields['tool_type']
     assert 'gen_ai.operation.name' not in span.attributes
@@ -393,8 +391,7 @@ def test_callback_tool_identity_does_not_claim_an_execution_scope(runtime, event
 
 def test_context_occupancy_is_not_billed_usage_and_top_k_is_integer(runtime):
     tracer, _ = runtime
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'PreCompact', {'context_tokens': 1000, 'top_k': 40}, 'cursor')
+    span = emit_callback(hook, 'PreCompact', {'context_tokens': 1000, 'top_k': 40}, 'cursor')
     assert span.attributes['o11y.client.context_tokens'] == 1000
     assert not any(key.startswith('gen_ai.usage.') for key in span.attributes)
     assert type(span.attributes['gen_ai.request.top_k']) is int
@@ -450,12 +447,12 @@ def test_emitted_operations_follow_pinned_registry_and_terminal_status(runtime, 
         data = ClaudeEventAdapter(capture_policy=policy).parse(event, permitted).to_lifecycle_data()
         data.update(_hook_event_time_ns=100 + index * 10, _hook_observed_time_ns=100 + index * 10)
         if streaming:
-            assert hook._emit_streaming_event(tracer, 's', event, data, 'claude', 'g')
+            assert hook._emit_streaming_event('s', event, data, 'claude', 'g')
         else:
             hook._append_batch_event('g', event, data)
     if not streaming:
-        assert hook._flush_generation(tracer, 'g', context, 'claude')
-    hook._flush_session(tracer, 's', context, 'claude')
+        assert hook._flush_generation('g', context, 'claude')
+    hook._flush_session('s', context, 'claude')
     spans = exporter.get_finished_spans()
     assert spans
     expected_types = {'string': lambda v: isinstance(v, str), 'int': lambda v: type(v) is int,
@@ -501,8 +498,7 @@ def test_emitted_operations_follow_pinned_registry_and_terminal_status(runtime, 
 def test_standard_content_and_mapping_namespace_are_strict(runtime, monkeypatch):
     tracer, _ = runtime
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full'))
-    with tracer.start_as_current_span('callback') as span:
-        hook._populate_span(span, 'PostToolUse', {'tool_name': 'Read', 'tool_output': '42',
+    span = emit_callback(hook, 'PostToolUse', {'tool_name': 'Read', 'tool_output': '42',
                             'tool_input': '{"file_path":"/fixture/file"}',
                             'tool_definitions': [{'type': 'function', 'function': {'name': 'Read', 'parameters': {'type': 'object'}}}],
                             'system_instructions': 'Use tools', 'temperature': True,
@@ -539,12 +535,12 @@ def test_buffered_retry_preserves_export_ids_times_and_session_parent(runtime, m
                              ('PostToolUse', 200, {'tool_use_id': 'call'}), ('Stop', 300, {})]:
         hook._append_batch_event('s-g', event, {'session_id': 's', '_hook_event_time_ns': ts,
                                               '_hook_observed_time_ns': ts + 10, **extra})
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
-    assert not hook._flush_generation(tracer, 's-g', context, 'claude')
+    set_trace_delivery(hook, lambda **kwargs: False)
+    assert not hook._flush_generation('s-g', context, 'claude')
     first = exporter.get_finished_spans()
     exporter.clear()
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    assert hook._flush_generation(tracer, 's-g', context, 'claude')
+    set_trace_delivery(hook, lambda **kwargs: True)
+    assert hook._flush_generation('s-g', context, 'claude')
     second = exporter.get_finished_spans()
     assert [(s.context.span_id, s.start_time, s.end_time) for s in first] == [
         (s.context.span_id, s.start_time, s.end_time) for s in second]
@@ -554,7 +550,7 @@ def test_buffered_retry_preserves_export_ids_times_and_session_parent(runtime, m
     assert post.parent.span_id == pre.context.span_id
     assert pre.start_time == 100 and pre.end_time == 200
     assert stop.start_time == stop.end_time == generation.end_time == 300
-    hook._flush_session(tracer, 's', context, 'claude')
+    hook._flush_session('s', context, 'claude')
     root = exporter.get_finished_spans()[-1]
     assert root.parent is None
     assert root.context.span_id == generation.parent.span_id
@@ -575,7 +571,7 @@ def test_streaming_parallel_async_scopes_and_retry(runtime, monkeypatch):
               ('PostToolUse', 60, {'agent_id': 'child', 'tool_use_id': 'call'}),
               ('SubagentStop', 70, {'agent_id': 'child'})]
     for event, ts, extra in events:
-        assert hook._emit_streaming_event(tracer, 's', event, {'session_id': 's', '_hook_event_time_ns': ts,
+        assert hook._emit_streaming_event('s', event, {'session_id': 's', '_hook_event_time_ns': ts,
                                           '_hook_observed_time_ns': ts, **extra}, 'claude', 'g')
     spans = exporter.get_finished_spans()
     by_role = {s.attributes['o11y.span.role']: s for s in spans}
@@ -583,14 +579,14 @@ def test_streaming_parallel_async_scopes_and_retry(runtime, monkeypatch):
     assert by_role['subagent'].end_time == 70
     assert by_role['generation'].end_time == 40
     assert by_role['tool'].parent.span_id == by_role['subagent'].context.span_id
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
-    assert not hook._emit_streaming_event(tracer, 's', 'Notification', {'session_id': 's',
+    set_trace_delivery(hook, lambda **kwargs: False)
+    assert not hook._emit_streaming_event('s', 'Notification', {'session_id': 's',
                                          '_hook_observed_time_ns': 80}, 'claude', None)
     queued = hook._load_session_context('s')['stream_outbox']
     assert queued
     saved = queued[0]['span_id']
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
-    hook._emit_streaming_event(tracer, 's', 'Notification', {'session_id': 's',
+    set_trace_delivery(hook, lambda **kwargs: True)
+    hook._emit_streaming_event('s', 'Notification', {'session_id': 's',
                                '_hook_observed_time_ns': 90}, 'claude', None)
     assert sum(f'{s.context.span_id:016x}' == saved for s in exporter.get_finished_spans()) == 2
     assert hook._load_session_context('s')['stream_outbox'] == []
@@ -610,10 +606,10 @@ def test_decoded_otlp_log_body_type_timestamp_status_and_native_context(runtime,
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     logger = logging.Logger('callback-test')
     logger.addHandler(Handler(logger_provider=provider))
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(logs_enabled=True))
     use_log_handler(hook, logger, provider)
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    with tracer.start_as_current_span('failure') as span:
-        hook._populate_span(span, 'PostToolUseFailure', {'_hook_log_body': {'unicode': 'é', 'zero': 0, 'null': None},
+    span = emit_callback(hook, 'PostToolUseFailure', {'_hook_log_body': {'unicode': 'é', 'zero': 0, 'null': None},
                            '_hook_event_time_ns': 1_000_000_000, '_hook_event_id': 'callback',
                            'tool_use_id': 'call', 'session_id': 's'}, 'claude')
     record = exporter.get_finished_logs()[0].log_record
@@ -647,8 +643,7 @@ def test_unicode_original_facts_and_bounded_preview(runtime, monkeypatch):
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     original = 'é' * 100
     data = ClaudeEventAdapter(capture_policy=policy).parse('UserPromptSubmit', {'prompt': original}).to_lifecycle_data()
-    with tracer.start_as_current_span('hook') as span:
-        hook._populate_span(span, 'UserPromptSubmit', data, 'claude')
+    span = emit_callback(hook, 'UserPromptSubmit', data, 'claude')
     assert span.attributes['o11y.client.prompt.bytes'] == 200
     assert span.attributes['o11y.client.prompt.length'] == 100
     assert len(span.attributes['o11y.client.prompt.text']) == 10
@@ -707,7 +702,7 @@ def test_log_bridge_preserves_original_nanosecond_times(runtime, monkeypatch):
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     use_log_handler(hook, logger, provider)
-    hook._emit_event_log('Stop', {'_hook_log_body': {}, '_hook_event_time_ns': 1_771_234_567_891_234_567,
+    hook.telemetry.emit_log('Stop', {'_hook_log_body': {}, '_hook_event_time_ns': 1_771_234_567_891_234_567,
                                 '_hook_observed_time_ns': 1_771_234_568_000_000_001})
     record = exporter.get_finished_logs()[0].log_record
     assert record.timestamp == 1_771_234_567_891_234_567
@@ -830,7 +825,7 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
     exporter = InMemoryLogRecordExporter()
     providers = []
     monkeypatch.setattr(api_logs, 'set_logger_provider', providers.append)
-    monkeypatch.setattr(hook, '_OTEL_LOG_HANDLER', None)
+    monkeypatch.setattr(hook.telemetry, 'log_handler', None)
     monkeypatch.setattr(hook, '_EXPORT_DEADLINE', None)
     monkeypatch.setattr(hook, '_DELIVERY_HEALTH_PATH', str(tmp_path / 'delivery.json'))
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf')
@@ -839,16 +834,16 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
                         hook.telemetry.decorate_exporter(exporter, signal))
     assert hook._init_sdk_logger_provider({}, True) is True
     assert providers == []  # Initializing an application must not set the SDK global provider.
-    owned_provider = hook._logger_provider
+    owned_provider = hook.telemetry.logger_provider
     logger = logging.Logger('real-bridge', level=logging.INFO)
-    logger.addHandler(hook._OTEL_LOG_HANDLER)
+    logger.addHandler(hook.telemetry.log_handler)
     use_log_handler(hook, logger, owned_provider)
     body = {'zero': 0, 'nullable': None, 'flag': False, 'nested': {'items': [1, 'é', True]}}
     event_time, observed_time = 1_771_234_567_891_234_567, 1_771_234_568_000_000_001
     tracer, _ = runtime
     try:
         with tracer.start_as_current_span('real-hook') as span:
-            hook._emit_event_log('Stop', {'_hook_log_body': body, '_hook_event_time_ns': event_time,
+            hook.telemetry.emit_log('Stop', {'_hook_log_body': body, '_hook_event_time_ns': event_time,
                                         '_hook_observed_time_ns': observed_time})
         record, = exporter.get_finished_logs()
         expected_version = importlib.metadata.version('opentelemetry-hooks')
@@ -885,8 +880,7 @@ def test_small_preview_limit_never_shortens_identity_or_fingerprint(runtime, mon
     bounded = bound_runtime_payload(data, policy)
     assert bounded['_hook_event_id'] == 'callback-long'
     assert bounded['session_id'] == 'session-long'
-    with tracer.start_as_current_span('hook') as span:
-        hook._populate_span(span, 'PreToolUse', bounded, 'claude')
+    span = emit_callback(hook, 'PreToolUse', bounded, 'claude')
     assert span.attributes['o11y.client.hook.event_id'] == 'callback-long'
     assert span.attributes['gen_ai.tool.call.id'] == 'invocation-long'
     assert len(span.attributes['o11y.client.tool_input.sha256']) == 64
@@ -897,10 +891,10 @@ def test_retry_budget_quarantines_records_with_original_identity(runtime, monkey
     context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(max_export_attempts=2))
     hook._append_batch_event('g', 'Stop', {'session_id': 's', '_hook_observed_time_ns': 100})
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
-    assert not hook._flush_generation(tracer, 'g', context, 'claude')
+    set_trace_delivery(hook, lambda **kwargs: False)
+    assert not hook._flush_generation('g', context, 'claude')
     first_ids = [s.context.span_id for s in exporter.get_finished_spans()]
-    assert not hook._flush_generation(tracer, 'g', context, 'claude')
+    assert not hook._flush_generation('g', context, 'claude')
     from pathlib import Path
     quarantined, = Path(hook._BATCH_DIR).glob('*.quarantine.json')
     archive = json.loads(quarantined.read_text())
@@ -913,9 +907,9 @@ def test_retry_budget_quarantines_records_with_original_identity(runtime, monkey
 def test_streaming_timeout_closes_scopes_without_invented_callback_logs(runtime):
     tracer, exporter = runtime
     hook._create_session_context('s', {'session_id': 's'}, 'claude')
-    hook._emit_streaming_event(tracer, 's', 'PreToolUse', {'session_id': 's', 'tool_use_id': 'call',
+    hook._emit_streaming_event('s', 'PreToolUse', {'session_id': 's', 'tool_use_id': 'call',
                               '_hook_observed_time_ns': 100}, 'claude', 'g')
-    assert hook._finalize_session(tracer, 's', None, 'claude')
+    assert hook._finalize_session('s', None, 'claude')
     spans = exporter.get_finished_spans()
     tool = next(s for s in spans if s.name == 'o11y.client.tool')
     assert tool.attributes['o11y.timing.basis'] == 'timeout'
@@ -945,8 +939,7 @@ def test_original_unicode_payload_facts_survive_metadata_only_capture(runtime, m
     filtered = ClaudeEventAdapter().parse('PreToolUse', CapturePolicy().filter(original)).to_lifecycle_data()
     filtered['_payload_facts'] = observed['_payload_facts']
     assert 'tool_input' not in filtered
-    with tracer.start_as_current_span('metadata') as span:
-        hook._populate_span(span, 'PreToolUse', filtered, 'claude')
+    span = emit_callback(hook, 'PreToolUse', filtered, 'claude')
     assert span.attributes['o11y.client.tool_input.bytes'] == len('{"command":"é"}'.encode())
     assert 'o11y.client.tool.input' not in span.attributes
     assert len(span.attributes['o11y.client.tool.input.sha256']) == 64
@@ -967,8 +960,7 @@ def test_identical_mcp_payloads_use_observation_identity_not_content():
 def test_structured_message_attribute_is_omitted_instead_of_cut_into_invalid_json(runtime, monkeypatch):
     tracer, _ = runtime
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', max_string_length=40))
-    with tracer.start_as_current_span('hook') as span:
-        hook._populate_span(span, 'UserPromptSubmit', {'prompt': 'x' * 1000}, 'claude')
+    span = emit_callback(hook, 'UserPromptSubmit', {'prompt': 'x' * 1000}, 'claude')
     assert 'gen_ai.input.messages' not in span.attributes
     assert len(span.attributes['o11y.client.prompt.text']) == 40
 

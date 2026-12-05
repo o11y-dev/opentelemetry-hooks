@@ -63,7 +63,7 @@ def test_configuration_is_local_to_each_application(tmp_path, monkeypatch):
 def test_constructor_does_not_create_runtime_files(tmp_path):
     current = application(tmp_path, 'unused')
     assert not (tmp_path / 'unused').exists()
-    assert not current._OTEL_MODULES_LOADED
+    assert not current.telemetry.loaded
 
 
 def test_trace_provider_is_application_owned(tmp_path):
@@ -108,9 +108,8 @@ def test_injected_runtime_exports_a_session_with_instance_provider(tmp_path, mon
     current.trace.set_tracer_provider(provider)
     monkeypatch.setattr(current, '_configure_logging', lambda: None)
     monkeypatch.setattr(current, '_cleanup_state', lambda: None)
-    monkeypatch.setattr(current, '_flush_stale_sessions', lambda tracer: None)
+    monkeypatch.setattr(current, '_flush_stale_sessions', lambda: None)
     monkeypatch.setattr(current, '_init_tracing', lambda *args, **kw: True)
-    monkeypatch.setattr(current, '_force_flush_provider', lambda **kw: True)
     monkeypatch.setattr(current, '_resolve_repository_context', lambda *a, **kw: {})
     for index, event in enumerate(('SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd')):
         monkeypatch.setattr(current, '_load_input', lambda event=event, index=index: {

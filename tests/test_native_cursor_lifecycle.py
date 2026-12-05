@@ -41,10 +41,10 @@ def test_equal_native_session_and_generation_ids_preserve_delivery(
             output='fixture', duration=0.01)
     failed_start = len(exporter.get_finished_spans())
     if not batch_on_stop:
-        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+        set_trace_delivery(hook, lambda **kwargs: False)
     observe('postToolUse', 60, tool_name='Shell', tool_use_id='native-call',
             tool_input={'command': 'printf fixture'}, tool_output='fixture', duration=0.01)
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
+    set_trace_delivery(hook, lambda **kwargs: False)
     observe('stop', 70)
 
     generations = sdk_contracts.by_role(exporter, 'generation')
@@ -61,7 +61,7 @@ def test_equal_native_session_and_generation_ids_preserve_delivery(
     }
     retry_start = len(exporter.get_finished_spans())
 
-    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
+    set_trace_delivery(hook, lambda **kwargs: True)
     observe('sessionEnd', 80, reason='completed', final_status='success')
     retried = {
         span.context.span_id: (span.context.trace_id, span.parent, span.start_time, span.end_time, span.name)
