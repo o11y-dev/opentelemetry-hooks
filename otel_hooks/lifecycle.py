@@ -330,7 +330,7 @@ def _store_mcp_result(invocation: dict, data: dict, *, capture_content: bool) ->
         invocation["mcp_result_sha256"] = facts.get('sha256') or _hash_text(text)
         invocation["result_json"] = result
         if facts:
-            invocation.setdefault('_payload_facts', {})['result_json'] = facts
+            invocation['_payload_facts'] = {**invocation.get('_payload_facts', {}), 'result_json': facts}
         if '_canonical_incomplete_payloads' in data:
             invocation['_canonical_incomplete_payloads'] = (['result_json'] if source in data['_canonical_incomplete_payloads'] else [])
         elif data.get('_canonical_dropped_fields'):

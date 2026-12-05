@@ -74,3 +74,35 @@ def test_batch_handoff_routes_terminal_to_scope_and_keeps_original_journal():
     assert result.decision.data['_batch_async_scope']
     assert [i.kind for i in result.intents] == ['stream']
     assert state['agent_invocations'][0]['state'] == 'open'
+
+
+def test_mcp_result_facts_do_not_mutate_a_discarded_snapshot():
+    state = {'current_generation': 'g', 'tool_invocations': [{
+        'tool_use_id': 'call', 'provider': 'cursor', 'generation_key': 'g', 'state': 'open',
+        'is_mcp': True, 'mcp_server': 'server', 'mcp_tool': 'read', 'tool_key': 'read',
+        '_payload_facts': {'tool_input': {'length': 3}},
+    }]}
+    before = deepcopy(state)
+    result = prepare_event(
+        state, 'AfterMCPExecution', {'mcp_server': 'server', 'mcp_tool': 'read',
+                                   'result_json': {'ok': True},
+                                   '_payload_facts': {'result_json': {'length': 12, 'sha256': 'observed'}}},
+        session_key='s', provider='cursor', routing_policy=RoutingPolicy.STREAM,
+        now_ns=100, ttl_seconds=86400, capture_content=False,
+        allocated_ids=AllocatedIds(invocation='fixed-id'),
+    )
+    assert result.decision.correlated
+    assert state == before
+    assert result.patch.changes['tool_invocations'][0]['_payload_facts']['result_json']['sha256'] == 'observed'
+
+
+@pytest.mark.parametrize('finalizing', [True, False])
+def test_malformed_old_seen_records_do_not_prevent_journaling_or_pruning(finalizing):
+    state = {'finalizing': finalizing, 'seen_events': [None], 'current_generation': 'g'}
+    before = deepcopy(state)
+    result = transition(state, 'ErrorOccurred', {'_hook_event_id': 'error', '_hook_event_id_source': 'provider'})
+    assert state == before
+    assert [intent.kind for intent in result.intents] == ['journal']
+    result.patch.apply(state)
+    if not finalizing:
+        assert all(isinstance(item, dict) for item in state['seen_events'])

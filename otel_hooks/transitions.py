@@ -94,7 +94,7 @@ def _owned_state(snapshot):
     state = dict(snapshot)
     for name in ('seen_events', 'tool_invocations', 'agent_invocations'):
         if isinstance(state.get(name), list):
-            state[name] = [dict(item) for item in state[name]]
+            state[name] = [dict(item) if isinstance(item, dict) else item for item in state[name]]
     if isinstance(state.get('pending_generations'), list):
         state['pending_generations'] = list(state['pending_generations'])
     return state
