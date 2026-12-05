@@ -1,5 +1,5 @@
 """Sessionless callbacks retain their own identity until trace acknowledgment."""
-from tests.runtime_support import use_tracer, set_signal_delivery
+from tests.runtime_support import use_tracer, set_signal_delivery, set_paths
 from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
 import os
@@ -227,8 +227,10 @@ def test_pending_callback_is_isolated_from_a_different_capture_policy(runtime, m
     observe(monkeypatch)
     first, = pending()
     original = first.read_bytes()
-    for name, folder in (('_SESSION_DIR', 'sessions'), ('_BATCH_DIR', 'batches'), ('_LOCK_DIR', 'locks')):
-        monkeypatch.setattr(hook, name, str(directory / 'another-policy' / folder))
+    set_paths(monkeypatch, hook, **{
+        name: str(directory / 'another-policy' / folder)
+        for name, folder in (('session_dir', 'sessions'), ('batch_dir', 'batches'), ('lock_dir', 'locks'))
+    })
     set_trace_delivery(hook, lambda **kwargs: True)
     hook._drain_closed_session_observations('cursor')
     assert first.read_bytes() == original and len(callbacks(exporter)) == 1

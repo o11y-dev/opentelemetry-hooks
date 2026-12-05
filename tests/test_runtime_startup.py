@@ -12,7 +12,7 @@ assert 'otel_hooks.runtime.batching' not in sys.modules
 app = RuntimeApplication(environment={'IDE_OTEL_HOOK_HOME': sys.argv[1], 'IDE_OTEL_BATCH_ON_STOP': 'false'})
 app._snapshot_generation = lambda *args: []
 app._ack_batch_snapshot = lambda *args, **kwargs: True
-assert app._flush_generation_unlocked(None, 'empty', {}, 'claude')
+assert app._flush_generation_unlocked('empty', {}, 'claude')
 assert 'otel_hooks.runtime.batching' not in sys.modules
 """
     environment = {key: value for key, value in os.environ.items()
