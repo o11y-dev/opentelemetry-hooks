@@ -1684,7 +1684,7 @@ class RuntimeApplication:
         view.set_attributes(self._initial_span_attributes(role, event_name, data, batch_model, session_ctx=session_ctx))
         view.set_attributes(before_attributes or {})
         enrichment.populate_span(view, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model,
-            capture_policy=self._CAPTURE_POLICY, attach_os_attributes=self._ATTACH_OS_ATTRIBUTES_PER_SPAN,
+            capture_policy=self._CAPTURE_POLICY, attach_os_attributes=self._ATTACH_OS_ATTRIBUTES_PER_SPAN and not scope_only,
             span_role=role, preview_limit=self.context.settings.text_preview_max_chars,
             configured_model=self.models.configured_model)
         self._apply_operation_status(view, event_name, data)

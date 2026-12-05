@@ -110,3 +110,18 @@ def test_streaming_delivery_retries_the_same_committed_snapshot(tmp_path, monkey
     assert any(span.attributes.get('gen_ai.request.model') == 'synthetic-model'
                for span in exporter.get_finished_spans())
     service.shutdown()
+
+
+def test_scope_only_record_has_no_log_or_callback_only_os_attributes(tmp_path):
+    current = application(tmp_path, IDE_HOOK_ATTACH_OS_PER_SPAN='1')
+    assert current.telemetry.load()
+    data = {'session_id': 'scope', '_hook_event_time_ns': 10, '_hook_observed_time_ns': 10,
+            '_hook_log_body': {'typed': [True, 3]}}
+    common = dict(name='scope', trace_id='1' * 32, span_id='2' * 16, start_time_ns=10,
+                  end_time_ns=20, event_name='PreToolUse', data=data, ide='claude', role='tool')
+    scope, _ = current._prepare_span_record(**common, scope_only=True)
+    callback, _ = current._prepare_span_record(**common)
+    assert scope.event_name is None
+    assert 'os.type' not in scope.attributes
+    assert callback.event_name == 'PreToolUse'
+    assert 'os.type' in callback.attributes
