@@ -125,6 +125,7 @@ from enrichment_connectors import (
     normalize_memory_summary,
 )
 
+from ..model_identity import ModelIdentityResolver
 from .context import (HookInvocation, RuntimeContext, RuntimeSnapshot, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
 from ..config import enforced_export_environment
@@ -296,6 +297,15 @@ class RuntimeApplication:
         if not name.startswith('__') and name in globals():
             return globals()[name]
         raise AttributeError(name)
+
+    @property
+    def models(self):
+        configured = self.getenv('CLAUDE_MODEL') or self.getenv('ANTHROPIC_MODEL')
+        key = (id(self._CAPTURE_POLICY), configured)
+        if getattr(self, '_models_key', None) != key:
+            self._models = ModelIdentityResolver(self._CAPTURE_POLICY, configured_model=configured, clock=self.clock)
+            self._models_key = key
+        return self._models
 
     def new_uuid(self):
         return self.context.id_source()
@@ -1613,7 +1623,7 @@ class RuntimeApplication:
                            trace_flags=upstream.get('trace_flags', '01'))
             if upstream.get('tracestate'):
                 context['tracestate'] = upstream['tracestate']
-        frozen = enrichment.freeze_model_identity(data, capture_policy=_runtime._CAPTURE_POLICY)
+        frozen = _runtime.models.freeze(data)
         frozen['_hook_model_exported'] = True
         record = {'kind': 'standalone', 'context': context, 'ide': ide,
                   'event': event, 'data': frozen, 'span_id': new_span_id(),
@@ -1673,7 +1683,7 @@ class RuntimeApplication:
             if upstream_ctx.get("tracestate"):
                 ctx["tracestate"] = upstream_ctx["tracestate"]
             ctx["context_origin"] = "upstream"
-        enrichment.remember_model_observation(ctx, data, capture_policy=_runtime._CAPTURE_POLICY)
+        _runtime.models.remember(ctx, data)
         if isinstance(data.get('conversation_id'), str) and data['conversation_id']:
             ctx['conversation_id'] = data['conversation_id']
 
@@ -2452,7 +2462,7 @@ class RuntimeApplication:
                        else plan_streaming(latest, event_name, data, generation_key))
             for record in records:
                 if not record['data'].get('_hook_model_exported'):
-                    record['data'] = enrichment.freeze_model_identity(record['data'], latest, capture_policy=_runtime._CAPTURE_POLICY)
+                    record['data'] = _runtime.models.freeze(record['data'], latest)
                     record['data']['_hook_model_exported'] = True
             return records
 
@@ -2836,7 +2846,7 @@ class RuntimeApplication:
         """Make known semantic identity available when the SDK samples a span."""
         _runtime = self
         attrs = operation_attributes(role, event, data)
-        model, provider, _basis = enrichment.effective_model_provider(data, session_ctx, model, capture_policy=_runtime._CAPTURE_POLICY)
+        model, provider, _basis = _runtime.models.resolve(data, session_ctx, model)
         if provider:
             attrs['gen_ai.provider.name'] = provider
         if isinstance(model, str) and model:
@@ -2853,7 +2863,8 @@ class RuntimeApplication:
         enrichment.populate_span(
             span, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model,
             capture_policy=_runtime._CAPTURE_POLICY, attach_os_attributes=_runtime._ATTACH_OS_ATTRIBUTES_PER_SPAN,
-            span_role=span_role,
+            span_role=span_role, preview_limit=self.context.settings.text_preview_max_chars,
+            configured_model=self.models.configured_model,
         )
         _runtime._emit_event_log(event_name, data)
         _runtime._apply_operation_status(span, event_name, data)
@@ -2913,8 +2924,7 @@ class RuntimeApplication:
         # identity at first export, then persist it with the stable export IDs.
         generation_data = {key: value for key, value in first_event_data.items()
                            if key != '_hook_model_identity' or batch[0].get('event') not in _GENERATION_START_EVENTS}
-        generation_identity = identity.setdefault('model_identity', enrichment.freeze_model_identity(
-            generation_data, session_ctx, batch_model, capture_policy=_runtime._CAPTURE_POLICY)['_hook_model_identity'])
+        generation_identity = identity.setdefault('model_identity', _runtime.models.freeze(generation_data, session_ctx, batch_model)['_hook_model_identity'])
         generation_data['_hook_model_identity'] = generation_identity
         generation_data['_hook_model_exported'] = True
         model_identities = identity.setdefault('model_identities', {})
@@ -2932,8 +2942,7 @@ class RuntimeApplication:
             if (entry['span_id'] in deferred_ids or session_ctx and not terminal
                     and (evt_data.get('agent_id') or evt_data.get('subagent_id')) and role in {'tool', 'subagent'}):
                 continue  # Unemitted scopes may still receive direct terminal facts.
-            snapshot = model_identities.setdefault(entry['span_id'], enrichment.freeze_model_identity(
-                scope_data, session_ctx, batch_model, capture_policy=_runtime._CAPTURE_POLICY)['_hook_model_identity'])
+            snapshot = model_identities.setdefault(entry['span_id'], _runtime.models.freeze(scope_data, session_ctx, batch_model)['_hook_model_identity'])
             entry['export_data'] = {**scope_data, '_hook_model_identity': snapshot, '_hook_model_exported': True}
             end, basis, missing = intervals[idx]
             if session_ctx and session_ctx.get('finalizing') and role in {'tool', 'subagent'} and not terminal:
@@ -3349,8 +3358,8 @@ class RuntimeApplication:
             timestamp = data.get('_hook_event_time_ns') or data.get('_hook_observed_time_ns')
             if timestamp:
                 latest['start_time_ns'] = min(latest.get('start_time_ns') or timestamp, timestamp)
-            enrichment.prune_model_observations(latest, data.get('_hook_observed_time_ns') or _runtime.clock.time_ns(), _runtime._state_ttl_seconds())
-            data.update(enrichment.freeze_model_identity(data, latest, capture_policy=_runtime._CAPTURE_POLICY))
+            _runtime.models.prune(latest, data.get('_hook_observed_time_ns') or _runtime.clock.time_ns(), _runtime._state_ttl_seconds())
+            data.update(_runtime.models.freeze(data, latest))
             _runtime._append_batch_event(f'{session_key}_session', 'SessionStart', data)
             latest['observation_revision'] = latest.get('observation_revision', 0) + 1
             return True
@@ -3640,22 +3649,22 @@ class RuntimeApplication:
                 latest['observation_revision'] = latest.get('observation_revision', 0) + 1
                 if ide == 'cursor':
                     latest['last_event_time_ns'] = max(latest.get('last_event_time_ns', 0), data['_hook_event_time_ns'])
-                enrichment.prune_model_observations(latest, observed_time_ns, _runtime._state_ttl_seconds())
+                _runtime.models.prune(latest, observed_time_ns, _runtime._state_ttl_seconds())
                 if agent_engine and agent_engine != ide:
                     latest["agent_engine"] = agent_engine
                     latest["agent_engine_confirmed"] = True
                 if isinstance(model, str) and model:
-                    enrichment.remember_model_observation(latest, data, capture_policy=_runtime._CAPTURE_POLICY)
+                    _runtime.models.remember(latest, data)
                 # Resolve before releasing this observation's ownership lock: a
                 # later callback must not supply identity to an earlier operation.
                 if event_name not in _GENERATION_START_EVENTS:
-                    data.update(enrichment.freeze_model_identity(data, latest, capture_policy=_runtime._CAPTURE_POLICY))
+                    data.update(_runtime.models.freeze(data, latest))
 
             updated, _ = _runtime._update_session_context(sk, update_observations)
             if updated and (not observation_owner or _runtime._execution_owner(updated) == _runtime._execution_owner(observation_owner)):
                 session_ctx = updated
         elif event_name not in _GENERATION_START_EVENTS:
-            data = enrichment.freeze_model_identity(data, session_ctx, capture_policy=_runtime._CAPTURE_POLICY)
+            data = _runtime.models.freeze(data, session_ctx)
         if not closed_observation:
             session_ctx = _runtime._maybe_bind_session_to_upstream_context(sk, session_ctx, data)
             session_ctx = _runtime._maybe_enrich_session_context(sk, session_ctx, data)
