@@ -1,8 +1,8 @@
 """Capture-permitted canonical observations without persistence or SDK work."""
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import json
-from typing import Callable, Protocol
+from typing import Callable, NamedTuple, Protocol
 
 from ..capture import CapturePolicy, bound_runtime_payload
 from ..parsers.base import BaseParser
@@ -13,15 +13,13 @@ class IdentityResolver(Protocol):
                               ide: str | None = None) -> str | None: ...
 
 
-@dataclass(frozen=True, slots=True)
-class PreparedCallback:
+class PreparedCallback(NamedTuple):
     """One caller-owned runtime record with its canonical callback name."""
     event_name: str
     data: dict
 
 
-@dataclass(frozen=True, slots=True)
-class CallbackPreparer:
+class CallbackPreparer(NamedTuple):
     """Combine selected content with transient original-observation facts.
 
     The caller supplies filtered, normalized selected data and the capture-

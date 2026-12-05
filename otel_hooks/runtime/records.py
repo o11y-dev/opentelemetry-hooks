@@ -1,19 +1,17 @@
 """SDK-independent preparation of committed span attributes and log metadata."""
 from collections import OrderedDict
-from dataclasses import dataclass
+from typing import NamedTuple
 from types import SimpleNamespace
 
 
-@dataclass(frozen=True, slots=True)
-class _TraceState:
+class _TraceState(NamedTuple):
     value: str = ''
 
     def to_header(self):
         return self.value
 
 
-@dataclass(frozen=True, slots=True)
-class CommittedIdentity:
+class CommittedIdentity(NamedTuple):
     trace_id: int
     span_id: int
     trace_flags: int = 1

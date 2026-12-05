@@ -1,8 +1,7 @@
 """Deterministic callback transitions, independent of persistence and emission."""
-from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import Mapping
+from typing import Mapping, NamedTuple
 
 from .lifecycle import BufferedEventDecision, ToolInvocationCorrelator, correlate_native_subagent_launch
 from .parsers.common import _generation_key_from_data
@@ -16,29 +15,25 @@ class RoutingPolicy(Enum):
     STREAM = 'stream'
 
 
-@dataclass(frozen=True, slots=True)
-class AllocatedIds:
+class AllocatedIds(NamedTuple):
     invocation: str
 
 
-@dataclass(frozen=True, slots=True)
-class SessionPatch:
+class SessionPatch(NamedTuple):
     changes: Mapping
 
     def apply(self, state):
         state.update(self.changes)
 
 
-@dataclass(frozen=True, slots=True)
-class DeliveryIntent:
+class DeliveryIntent(NamedTuple):
     kind: str
     generation_key: str
     event: str
     data: dict
 
 
-@dataclass(frozen=True, slots=True)
-class LifecycleTransition:
+class LifecycleTransition(NamedTuple):
     decision: BufferedEventDecision
     patch: SessionPatch
     intents: tuple[DeliveryIntent, ...]
