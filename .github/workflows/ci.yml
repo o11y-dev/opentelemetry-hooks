@@ -106,9 +106,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $python -m pip install --no-index --find-links "$bundle/wheels" --require-hashes -r "$bundle/requirements.lock"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $tests = Join-Path $env:RUNNER_TEMP "hook-wheel-tests"
+          $testRoot = Join-Path $env:RUNNER_TEMP "hook-wheel-tests"
+          $tests = Join-Path $testRoot "tests"
           New-Item -ItemType Directory -Force $tests | Out-Null
           $testFiles = @(
+            "tests/__init__.py",
+            "tests/conftest.py",
+            "tests/runtime_support.py",
             "tests/test_parsers.py",
             "tests/test_platform_support.py",
             "tests/test_contracts.py",
@@ -128,7 +132,7 @@ jobs:
           Copy-Item $testFiles $tests
           Copy-Item tests/fixtures $tests -Recurse
           $env:PATH = "$venv/Scripts;$env:PATH"
-          Set-Location $tests
+          Set-Location $testRoot
           & $python -m pytest -q --import-mode=importlib .
           exit $LASTEXITCODE
 

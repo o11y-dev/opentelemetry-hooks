@@ -3,11 +3,12 @@ from pathlib import Path
 from contextlib import contextmanager
 from dataclasses import replace
 
+import otel_hook as entrypoint
 from otel_hooks.runtime.application import RuntimeApplication
 from otel_hooks.runtime.emission import TelemetryRuntime
 
 
-SOURCE_FILE = str(Path(__file__).resolve().parents[1] / 'otel_hook.py')
+SOURCE_FILE = str(Path(entrypoint.__file__).resolve())
 # Collection-time placeholder; the fixture supplies an owned instance per test.
 app = RuntimeApplication(source_file=SOURCE_FILE, environment={})
 
