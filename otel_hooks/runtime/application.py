@@ -128,7 +128,7 @@ from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
-from .context import (HookInvocation, RuntimeContext, RuntimeSnapshot, default_source_file, preview_limit)
+from .context import (HookInvocation, RuntimeContext, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
 from ..config import enforced_export_environment
 
@@ -468,20 +468,12 @@ class RuntimeApplication:
         return os.path.join(self._HOOK_DIR, 'otel_config.json')
 
     def diagnostics(self, invocation=None):
+        from .diagnostics import build_snapshot
         self.context = replace(self.context, invocation=invocation or HookInvocation())
         self._apply_config_env(self._load_config())
-        try:
-            version = importlib.metadata.version('opentelemetry-hooks')
-        except importlib.metadata.PackageNotFoundError:
-            version = 'unknown'
-        endpoint = self._sanitized_exporter_endpoint(self.getenv('OTEL_EXPORTER_OTLP_ENDPOINT'))
-        counts = {}
-        for name, path in [('sessions', self._SESSION_DIR), ('batches', self._BATCH_DIR)]:
-            counts[name] = len(os.listdir(path)) if os.path.isdir(path) else 0
-        return RuntimeSnapshot({'version': version, 'executable': sys.executable},
-            {'capture_mode': self._CAPTURE_POLICY.mode, 'logs_enabled': self._CAPTURE_POLICY.logs_enabled,
-             'mask': self._CAPTURE_POLICY.mask}, {'endpoint': endpoint, 'protocol': self.getenv('OTEL_EXPORTER_OTLP_PROTOCOL')},
-            counts, self._POLICY_SOURCES, self.context.invocation.source)
+        return build_snapshot(self.context.settings, self.context.paths,
+                              detected_agent=self._detect_ide({}), now=self.clock.time(),
+                              delivery_health=self._load_delivery_health())
 
     def _load_otel_modules(self) -> bool:
         return self.telemetry.load()
@@ -2340,135 +2332,105 @@ class RuntimeApplication:
 
 
     def _flush_session(self, tracer, session_key: str, session_ctx: dict, ide: str, flush: bool = True, *, session_events=None) -> bool:
-        """Emit the root session span covering the full session duration."""
+        """Emit one committed root and its observations through an export receipt."""
         _runtime = self
-        start_ns = session_ctx.get("start_time_ns") or _runtime.clock.time_ns()
-        end_ns = session_ctx.get("end_time_ns") or _runtime.clock.time_ns()
-        session_batch = sorted(
-            _runtime._load_batch_events(f"{session_key}_session") if session_events is None else session_events,
-            key=lambda e: e.get("timestamp_ns") or 0,
-        )
-        first_event_data = session_batch[0].get("data") if session_batch else {}
+        start_ns = session_ctx.get('start_time_ns') or self.clock.time_ns()
+        end_ns = session_ctx.get('end_time_ns') or self.clock.time_ns()
+        batch = sorted(self._load_batch_events(f'{session_key}_session') if session_events is None else session_events,
+                       key=lambda item: item.get('timestamp_ns') or 0)
+        first_event_data = (batch[0].get('data') or {}) if batch else {}
         child = session_ctx.get('cursor_subagent') if ide == 'cursor' else None
         role = 'subagent' if child else 'session'
-
-        parent_ctx = _runtime._session_trace_context(session_ctx)
-
-        span_kind = _runtime.SpanKind.INTERNAL if _runtime.SpanKind is not None else None
-        # Children already reference this persisted session ID. The session itself
-        # is parented only to a validated upstream context, never to itself.
-        parent_ctx = (_runtime._make_trace_context(session_ctx['trace_id'], session_ctx['upstream_parent_span_id'],
-                                        session_ctx.get('trace_flags', '01'), session_ctx.get('tracestate'))
-                      if session_ctx.get('upstream_parent_span_id') else None)
-        with export_identity(session_ctx['trace_id'], session_ctx.get('session_span_id') or new_span_id()):
-            session_span = tracer.start_span(
-                'invoke_agent' if child else "o11y.client.session", kind=span_kind,
-                context=parent_ctx, start_time=start_ns,
-                attributes=_runtime._initial_span_attributes(role, '', first_event_data, session_ctx=session_ctx) if child else None,
-                links=([_runtime.Link(_runtime.SpanContext(trace_id=int(child['parent_trace_id'], 16),
-                                         span_id=int(child['parent_span_id'], 16), is_remote=False,
-                                         trace_flags=_runtime.TraceFlags(int(child.get('parent_trace_flags', '01'), 16)),
-                                         trace_state=_runtime.TraceState.from_header([child['parent_tracestate']])
-                                         if child.get('parent_tracestate') else _runtime.TraceState()),
-                             attributes={'o11y.client.link.type': 'delegation'})]
-                       if child and session_ctx.get('cursor_subagent_link_only') else []),
+        trace_id = session_ctx['trace_id']
+        span_id = session_ctx.get('session_span_id') or new_span_id()
+        flags = int(session_ctx.get('trace_flags', '01'), 16)
+        limit = getattr(getattr(self.telemetry.tracer_provider, '_span_limits', None), 'max_span_attributes', 128)
+        session_span = SpanAttributeCollector(trace_id, span_id, trace_flags=flags,
+                                             tracestate=session_ctx.get('tracestate'), attribute_limit=limit)
+        if child:
+            session_span.set_attributes(self._initial_span_attributes(role, '', first_event_data, session_ctx=session_ctx))
+        records = []
+        for entry in batch:
+            data, event = entry.get('data') or {}, entry['event']
+            timestamp = entry.get('timestamp_ns') or end_ns
+            record, _view = self._prepare_span_record(
+                name=f'o11y.client.hook.{event}', trace_id=trace_id,
+                span_id=entry.get('span_id') or new_span_id(), start_time_ns=timestamp, end_time_ns=timestamp,
+                parent_span_id=span_id, trace_flags=flags, tracestate=session_ctx.get('tracestate'),
+                event_name=event, data=data, ide=ide, session_ctx=session_ctx,
             )
-        with _runtime._span_context(session_span):
-            for entry in session_batch:
-                data = entry.get("data") or {}
-                event = entry["event"]
-                timestamp = entry.get("timestamp_ns") or end_ns
-                with export_identity(session_ctx['trace_id'], entry.get('span_id') or new_span_id()):
-                    hook_span = tracer.start_span(
-                        f"o11y.client.hook.{event}", kind=span_kind,
-                        context=_runtime.trace.set_span_in_context(session_span), start_time=timestamp,
-                        links=_runtime._event_span_links(data, session_ctx),
-                    )
-                with _runtime._span_context(hook_span):
-                    _runtime._populate_span(hook_span, event, data, ide, session_ctx=session_ctx)
-                hook_span.end(end_time=timestamp)
-            session_span.set_attribute("o11y.span.role", role)
-            session_span.set_attribute("o11y.client.session_id", session_key)
-            _set_if_present(session_span, "o11y.client.agent_id", session_ctx.get("root_agent_id"))
-            if child:
-                if session_ctx.get('root_agent_id_source') != 'provider':
-                    session_span.set_attribute('o11y.client.agent_id', child['child_session_id'])
-                session_span.set_attribute('o11y.client.parent_session_id', child['parent_session_id'])
-                session_span.set_attribute('o11y.client.parent_agent_id_source', 'native_tool_result')
-            session_span.set_attribute("gen_ai.conversation.id", session_ctx.get("conversation_id") or session_ctx.get("session_id") or session_key)
-            _set_if_present(
-                session_span,
-                "o11y.client.agent_id_source",
-                session_ctx.get("root_agent_id_source"),
-            )
-            _set_client_identity_attributes(session_span, ide, data=first_event_data, session_ctx=session_ctx)
-            session_span.set_attribute("o11y.client.generation_count", session_ctx.get("generation_count", 0))
-            session_span.set_attribute("o11y.client.session.duration_ms", (end_ns - start_ns) // 1_000_000)
-            reason = session_ctx.get('end_reason')
-            basis = ('maintenance_timeout' if reason == 'timeout' else 'matching_callback' if reason == 'session_end'
-                     else 'native_tool_result' if reason == 'native_tool_result' else 'observation')
-            session_span.set_attribute('o11y.timing.basis', basis)
-            session_span.set_attribute('o11y.timing.inferred', reason != 'session_end')
-            if reason in {'timeout', 'native_tool_result'}:
-                session_span.set_attribute('o11y.timing.missing_end', True)
-            _apply_enrichment_attributes(session_span, first_event_data, session_ctx=session_ctx)
-            _apply_memory_summary_attrs(session_span, "o11y.client.memory", session_ctx.get("memory", {}))
-            _runtime._log_with_span(_runtime._LOGGER, logging.INFO, session_span, "Session span: session=%s", session_key)
-            session_span.end(end_time=end_ns)
-
-        success = not flush or _runtime._force_flush_provider(authoritative_signal="traces")
-        trace_id = session_ctx.get("trace_id", "unknown")
-        _runtime._LOGGER.info("Flushed session %s (trace_id=%s)", session_key, trace_id)
-        return success
+            records.append(record)
+        session_span.set_attribute("o11y.span.role", role)
+        session_span.set_attribute("o11y.client.session_id", session_key)
+        _set_if_present(session_span, "o11y.client.agent_id", session_ctx.get("root_agent_id"))
+        if child:
+            if session_ctx.get('root_agent_id_source') != 'provider':
+                session_span.set_attribute('o11y.client.agent_id', child['child_session_id'])
+            session_span.set_attribute('o11y.client.parent_session_id', child['parent_session_id'])
+            session_span.set_attribute('o11y.client.parent_agent_id_source', 'native_tool_result')
+        session_span.set_attribute("gen_ai.conversation.id", session_ctx.get("conversation_id") or session_ctx.get("session_id") or session_key)
+        _set_if_present(
+            session_span,
+            "o11y.client.agent_id_source",
+            session_ctx.get("root_agent_id_source"),
+        )
+        _set_client_identity_attributes(session_span, ide, data=first_event_data, session_ctx=session_ctx)
+        session_span.set_attribute("o11y.client.generation_count", session_ctx.get("generation_count", 0))
+        session_span.set_attribute("o11y.client.session.duration_ms", (end_ns - start_ns) // 1_000_000)
+        reason = session_ctx.get('end_reason')
+        basis = ('maintenance_timeout' if reason == 'timeout' else 'matching_callback' if reason == 'session_end'
+                 else 'native_tool_result' if reason == 'native_tool_result' else 'observation')
+        session_span.set_attribute('o11y.timing.basis', basis)
+        session_span.set_attribute('o11y.timing.inferred', reason != 'session_end')
+        if reason in {'timeout', 'native_tool_result'}:
+            session_span.set_attribute('o11y.timing.missing_end', True)
+        _apply_enrichment_attributes(session_span, first_event_data, session_ctx=session_ctx)
+        _apply_memory_summary_attrs(session_span, "o11y.client.memory", session_ctx.get("memory", {}))
+        links = ()
+        if child and session_ctx.get('cursor_subagent_link_only'):
+            links = (SpanLink(child['parent_trace_id'], child['parent_span_id'],
+                              {'o11y.client.link.type': 'delegation'},
+                              int(child.get('parent_trace_flags', '01'), 16), child.get('parent_tracestate')),)
+        records.append(SpanRecord(
+            'invoke_agent' if child else 'o11y.client.session', trace_id, span_id, start_ns, end_ns,
+            parent_span_id=session_ctx.get('upstream_parent_span_id'), attributes=session_span.attributes,
+            links=links, trace_flags=flags, tracestate=session_ctx.get('tracestate'),
+        ))
+        receipt = self.telemetry.emit(ExportSnapshot(tuple(records)), self.context.budget)
+        self._LOGGER.info('Flushed session %s (trace_id=%s)', session_key, trace_id)
+        return receipt.traces_accepted
 
 
     def _drain_closed_session_observations(self, tracer, ide):
-        """Emit owned observation snapshots and acknowledge accepted records only."""
-        _runtime = self
+        """Retry immutable callback records and acknowledge their delivery receipts."""
         with self.store.observation_export_lock():
             batch = self.store.observation_snapshots(ide)
             if batch.invalid_paths:
                 self._LOGGER.error('Invalid late callback record retained separately')
-            for snapshot in batch.observations:
-                record = snapshot.record
-                context, data = record['context'], record['data']
-                standalone = record.get('kind') == 'standalone'
-                if _runtime._local_spans_enabled():
-                    _runtime._enable_file_exporter(_runtime._local_span_path(record.get('session_id')),
-                                          expected_session_key=record.get('session_id'), standalone_only=standalone)
-                if standalone:
-                    from opentelemetry.context import Context
-                    parent = (_runtime._make_trace_context(context['trace_id'], context['upstream_parent_span_id'],
-                                                  context.get('trace_flags', '01'), context.get('tracestate'))
-                              if context.get('upstream_parent_span_id') else Context())
+            for observation in batch.observations:
+                item = observation.record
+                context, data = item['context'], item['data']
+                standalone = item.get('kind') == 'standalone'
+                if self._local_spans_enabled():
+                    self._enable_file_exporter(self._local_span_path(item.get('session_id')),
+                                               expected_session_key=item.get('session_id'), standalone_only=standalone)
+                parent = context.get('upstream_parent_span_id') if standalone else context.get('session_span_id')
+                record, _view = self._prepare_span_record(
+                    name='o11y.client.hook.' + item['event'], trace_id=context['trace_id'], span_id=item['span_id'],
+                    start_time_ns=item['timestamp_ns'], end_time_ns=item['timestamp_ns'], parent_span_id=parent,
+                    trace_flags=context.get('trace_flags', '01'), tracestate=context.get('tracestate'),
+                    event_name=item['event'], data=data, ide=item['ide'], session_ctx=None if standalone else context,
+                    after_attributes={'o11y.timing.basis': 'observation', 'o11y.timing.inferred': True} if standalone else None,
+                    standalone_file=self._local_span_path(None) if standalone else None,
+                )
+                receipt = self.telemetry.emit(ExportSnapshot((record,)), self.context.budget)
+                if receipt.traces_accepted:
+                    self.store.ack_observation(observation)
                 else:
-                    parent = _runtime._session_trace_context(context)
-                with contextlib.ExitStack() as identities:
-                    if standalone:
-                        token = _runtime._STANDALONE_FILE_IDENTITY.set((
-                            _runtime._local_span_path(None), int(context['trace_id'], 16), int(record['span_id'], 16),
-                        ))
-                        identities.callback(_runtime._STANDALONE_FILE_IDENTITY.reset, token)
-                    with export_identity(context['trace_id'], record['span_id']):
-                        span = tracer.start_span('o11y.client.hook.' + record['event'],
-                                                 context=parent,
-                                                 start_time=record['timestamp_ns'], kind=_runtime.SpanKind.INTERNAL,
-                                                 attributes=_runtime._initial_span_attributes('callback', record['event'], data,
-                                                                                     session_ctx=None if standalone else context),
-                                                 links=_runtime._event_span_links(data, None if standalone else context))
-                    with _runtime._span_context(span):
-                        _runtime._populate_span(span, record['event'], data, record['ide'], session_ctx=None if standalone else context)
-                    if standalone:
-                        span.set_attribute('o11y.timing.basis', 'observation')
-                        span.set_attribute('o11y.timing.inferred', True)
-                    span.end(end_time=record['timestamp_ns'])
-                    success = _runtime._force_flush_provider(authoritative_signal='traces')
-                if success:
-                    self.store.ack_observation(snapshot)
-                else:
-                    if self.store.fail_observation(snapshot, max_attempts=self._CAPTURE_POLICY.max_export_attempts,
-                                                   policy_id=self._CAPTURE_POLICY.fingerprint):
-                        self._LOGGER.error('Late callback export attempts exhausted; policy-filtered record quarantined')
+                    if record.span_id in receipt.attempted_span_ids:
+                        if self.store.fail_observation(observation, max_attempts=self._CAPTURE_POLICY.max_export_attempts,
+                                                       policy_id=self._CAPTURE_POLICY.fingerprint):
+                            self._LOGGER.error('Late callback export attempts exhausted; policy-filtered record quarantined')
                     return
 
 
