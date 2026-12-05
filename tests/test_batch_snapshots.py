@@ -166,3 +166,26 @@ def test_unfinished_child_handoff_is_durable_before_delivery(tmp_path, monkeypat
     assert child['parent_span_id'] == f'{generation.context.span_id:016x}'
     assert all(span.attributes.get('o11y.span.role') != 'subagent' for span in exporter.get_finished_spans())
     app.telemetry.shutdown()
+
+
+def test_sampled_out_child_retains_actual_context_without_retry(tmp_path):
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+
+    app, context, exporter = runtime(tmp_path)
+    app.telemetry.tracer_provider.sampler = ALWAYS_OFF
+    app.store.clear_batch('generation')
+    context['agent_invocations'] = [{'agent_id': 'child', 'parent_agent_id': 'session', 'state': 'open'}]
+    app._write_session_context('session', context)
+    for timestamp, event in [(10, 'SubagentStart'), (20, 'SubagentStop'), (30, 'Stop')]:
+        data = {'session_id': 'session', 'generation_id': 'generation', '_hook_event_id': str(timestamp),
+                '_hook_provider_adapter': 'claude', '_canonical_event_name': event,
+                '_hook_event_time_ns': timestamp, '_hook_observed_time_ns': timestamp}
+        if event != 'Stop':
+            data.update(agent_id='child', parent_agent_id='session')
+        app._append_batch_event('generation', event, data)
+    assert app._flush_generation_unlocked(app.trace.get_tracer('test'), 'generation', context, 'claude')
+    assert not app._load_batch_events('generation')
+    assert not exporter.get_finished_spans()
+    invocation = app._load_session_context('session')['agent_invocations'][0]
+    assert invocation['start_trace_flags'] == '00'
+    app.telemetry.shutdown()
