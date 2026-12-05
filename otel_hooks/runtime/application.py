@@ -19,14 +19,14 @@ from typing import Optional
 from otel_hooks import bootstrap, enrichment
 from otel_hooks.session_ownership import NativeSessionOwners
 from otel_hooks.cursor_subagents import CursorSubagentBindings
-from otel_hooks.streaming import plan as plan_streaming, active_agent_scope, batch_delivery_scope, defer_batch_scopes
+from otel_hooks.streaming import plan as plan_streaming, defer_batch_scopes
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
 from otel_hooks.timing import (
     PersistedIdGenerator, export_identity, new_span_id, batch_timing, branch as event_branch,
     boundaries as boundaries, matching_terminal as matching_terminal,
 )
 from otel_hooks.lifecycle import (
-    BufferedEventDecision, ToolInvocationCorrelator, enrich_buffered_event, correlate_native_subagent_launch,
+    BufferedEventDecision, enrich_buffered_event,
 )
 from otel_hooks.workspace import _collect_repository_attributes, _resolve_repository_context
 from otel_hooks.identity import (
@@ -126,6 +126,8 @@ from enrichment_connectors import (
 )
 
 from ..model_identity import ModelIdentityResolver
+from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
+from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
 from .context import (HookInvocation, RuntimeContext, RuntimeSnapshot, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
 from ..config import enforced_export_environment
@@ -297,6 +299,46 @@ class RuntimeApplication:
         if not name.startswith('__') and name in globals():
             return globals()[name]
         raise AttributeError(name)
+
+    @property
+    def store(self):
+        options = StoreSettings(self._state_ttl_seconds(), self._state_cleanup_interval_seconds(),
+                                self._state_lock_timeout_seconds(), self._stale_flush_session_limit())
+        key = (self.context.paths, options, id(self.clock))
+        if getattr(self, '_store_key', None) != key:
+            self._store = FileSessionStore(self.context.paths, options, clock=self.clock)
+            self._store_key = key
+        return self._store
+
+    def _transition_callback(self, session_key, event_name, data, ide, routing, expected_context):
+        now = self.clock.time_ns()
+        ids = AllocatedIds(invocation=str(self.new_uuid()))
+
+        def mutate(state):
+            result = prepare_event(
+                state, event_name, data, session_key=session_key, provider=ide, routing_policy=routing,
+                now_ns=now, ttl_seconds=self._state_ttl_seconds(),
+                capture_content=self._CAPTURE_POLICY.content_enabled, allocated_ids=ids,
+            )
+            result.patch.apply(state)
+            for intent in result.intents:
+                if intent.kind == 'journal':
+                    self.store.append_batch(intent.generation_key, intent.event, intent.data)
+                elif intent.kind == 'handoff':
+                    state['batch_handoffs'][intent.generation_key].setdefault('pending', []).append(
+                        {'event': intent.event, 'data': intent.data})
+                elif intent.kind == 'stream':
+                    plan_streaming(state, intent.event, intent.data, intent.generation_key)
+            return result.decision
+
+        _context, decision = self._update_callback_context(
+            session_key, event_name, data, ide, expected_context, mutate)
+        if decision is None and routing is RoutingPolicy.BATCH:
+            context = self._create_session_context(session_key, data, ide)
+            _context, decision = self._update_session_context(session_key, mutate)
+            if decision is None:
+                return BufferedEventDecision(self._resolve_generation_key(data, context), data)
+        return decision or BufferedEventDecision(None, data)
 
     @property
     def models(self):
@@ -557,177 +599,28 @@ class RuntimeApplication:
 
     @contextlib.contextmanager
     def _acquire_lock(self, lock_path: str):
-        _runtime = self
-        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-        timeout = _runtime._state_lock_timeout_seconds()
-        start = _runtime.clock.time()
-        fd = None
-        while True:
-            try:
-                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                break
-            except FileExistsError:
-                try:
-                    age = _runtime.clock.time() - os.path.getmtime(lock_path)
-                    if age > max(5.0, timeout * 5):
-                        os.remove(lock_path)
-                except OSError:
-                    pass
-                if _runtime.clock.time() - start > timeout:
-                    raise TimeoutError(f"timed out acquiring state lock: {lock_path}")
-                _runtime.clock.sleep(0.01)
-        try:
+        with self.store.acquire_lock(lock_path):
             yield
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                try:
-                    os.remove(lock_path)
-                except OSError:
-                    pass
 
 
     def _atomic_write_json(self, path: str, payload: dict) -> None:
-        _runtime = self
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp_path = f"{path}.{os.getpid()}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, path)
+        self.store.atomic_write_json(path, payload)
 
 
     def _cleanup_state(self) -> None:
-        _runtime = self
-        ttl = _runtime._state_ttl_seconds()
-        if ttl <= 0:
-            return
-        interval = _runtime._state_cleanup_interval_seconds()
-        now = _runtime.clock.time()
-        try:
-            if os.path.exists(_runtime._CLEANUP_MARKER):
-                age = now - os.path.getmtime(_runtime._CLEANUP_MARKER)
-                if age < interval:
-                    return
-            os.makedirs(_runtime._STATE_DIR, exist_ok=True)
-            with open(_runtime._CLEANUP_MARKER, "w", encoding="utf-8") as fh:
-                fh.write(str(now))
-        except OSError:
-            return
-
-        cutoff = now - ttl
-        closed_dir = os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'closed')
-        if os.path.isdir(closed_dir):
-            for name in os.listdir(closed_dir):
-                path = os.path.join(closed_dir, name)
-                try:
-                    if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                        with open(path, encoding='utf-8') as stream:
-                            closed = json.load(stream)
-                        if isinstance(closed, dict) and isinstance(closed.get('session_id'), str):
-                            with _runtime._acquire_lock(_runtime._session_lock_path(closed['session_id'])):
-                                if os.path.getmtime(path) < cutoff:
-                                    os.remove(path)
-                except (OSError, ValueError, TypeError):
-                    continue
-        # Session files must survive until _flush_stale_sessions can emit their
-        # pending generations and root span.  Only remove old orphan batches here.
-        if os.path.isdir(_runtime._BATCH_DIR):
-            for name in os.listdir(_runtime._BATCH_DIR):
-                path = os.path.join(_runtime._BATCH_DIR, name)
-                try:
-                    if not os.path.isfile(path) or os.path.getmtime(path) >= cutoff:
-                        continue
-                    if name.endswith(('.quarantine.json', '.session-export.json')):
-                        continue
-                    if name.endswith('.identity.json') and os.path.exists(path.removesuffix('.identity.json')):
-                        continue
-                    key = name.removesuffix(".jsonl")
-                    events = _runtime._load_batch_events(key)
-                    owner = next(
-                        (_session_key(entry.get("data") or {}) for entry in events if _session_key(entry.get("data") or {})),
-                        None,
-                    )
-                    if not owner or not os.path.exists(_runtime._session_path(owner)):
-                        os.remove(path)
-                except OSError:
-                    continue
+        self.store.cleanup()
 
 
     def _flush_stale_sessions(self, tracer) -> None:
-        """Retry ended sessions and close stale sessions with bounded maintenance.
-
-        When an IDE crashes or fails to send ``SessionEnd``, the session context
-        file lingers on disk.  This function finds sessions older than the
-        configured TTL and emits the missing root span before removing them, so
-        that the trace tree remains complete.
-        """
-        _runtime = self
-        ttl = _runtime._state_ttl_seconds()
-        if ttl <= 0:
-            return
-        if not os.path.isdir(_runtime._SESSION_DIR):
-            return
-
-        session_limit = _runtime._stale_flush_session_limit()
-        if session_limit <= 0:
-            return
-
-        cutoff = _runtime.clock.time() - ttl
-        flushed_any = False
-        paths = []
-        recent = []
-        for name in os.listdir(_runtime._SESSION_DIR):
-            path = os.path.join(_runtime._SESSION_DIR, name)
+        for path, context in self.store.stale_sessions():
             try:
-                mtime = os.path.getmtime(path)
-                if not os.path.isfile(path):
-                    continue
-                (paths if mtime < cutoff else recent).append((mtime, path))
-            except OSError:
-                continue
-
-        # An explicit end may have failed before its immutable root export was
-        # reached. Inspect only a bounded recent window for those ready retries.
-        ready = []
-        for mtime, path in sorted(recent, reverse=True)[:16]:
-            try:
-                with open(path, encoding='utf-8') as stream:
-                    context = json.load(stream)
-                if isinstance(context, dict) and context.get('finalizing') is True:
-                    ready.append((mtime, path, context))
-            except (OSError, ValueError):
-                continue
-        candidates = sorted(ready) + [(mtime, path, None) for mtime, path in sorted(paths)]
-        for _mtime, path, ctx in candidates[:session_limit]:
-            try:
-                if ctx is None:
-                    with open(path, "r", encoding="utf-8") as fh:
-                        ctx = json.load(fh)
-                if not ctx:
-                    os.remove(path)
-                    continue
-                session_key = ctx.get('session_id')
-                if not isinstance(session_key, str) or not session_key:
-                    session_key = os.path.basename(path).removesuffix('.json')
-                if os.path.abspath(_runtime._session_path(session_key)) != os.path.abspath(path):
-                    continue
-                ide = ctx.get("ide", "unknown")
-                if _runtime._local_spans_enabled():
-                    _runtime._enable_file_exporter(
-                        _runtime._local_span_path(session_key),
-                        expected_session_key=session_key,
-                    )
-                if _runtime._finalize_session(tracer, session_key, ctx, ide):
-                    flushed_any = True
-                    _runtime._LOGGER.info("Flushed stale session %s", session_key)
+                key = context.get('session_id') or path.stem
+                if self._local_spans_enabled():
+                    self._enable_file_exporter(self._local_span_path(key), expected_session_key=key)
+                if self._finalize_session(tracer, key, context, context.get('ide', 'unknown')):
+                    self._LOGGER.info('Flushed stale session %s', key)
             except Exception:
                 continue
-        if flushed_any:
-            _runtime._LOGGER.info("Finished stale-session finalization")
 
 
     def _resolve_log_level(self) -> int:
@@ -1550,67 +1443,27 @@ class RuntimeApplication:
 
 
     def _session_path(self, session_key: str) -> str:
-        _runtime = self
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_key)
-        return os.path.join(_runtime._SESSION_DIR, f"{safe_key}.json")
+        return str(self.store.session_path(session_key))
 
 
     def _closed_session_path(self, session_key, ide):
-        # Policy isolation follows the active session directory; native IDs are
-        # hashed so unusual provider identifiers cannot become filesystem paths.
-        _runtime = self
-        key = _hash_text(json.dumps([ide, session_key], separators=(',', ':')))
-        return os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'closed', key + '.json')
+        return str(self.store.closed_session_path(session_key, ide))
 
 
     def _closed_root_identity(self, context):
-        _runtime = self
-        return {key: context[key] for key in (
-            'session_id', 'session_span_id', 'trace_id', 'trace_flags', 'tracestate',
-            'root_agent_id', 'root_agent_id_source', 'conversation_id', 'ide',
-            'agent_engine', 'agent_engine_confirmed', 'execution_epoch',
-            'start_time_ns', 'end_time_ns',
-            'cursor_subagent', 'cursor_subagent_link_only',
-        ) if key in context}
+        return self.store.closed_root_identity(context)
 
 
     def _load_closed_session(self, session_key, ide):
-        _runtime = self
-        path = _runtime._closed_session_path(session_key, ide)
-        try:
-            ttl = _runtime._state_ttl_seconds()
-            if ttl > 0 and _runtime.clock.time() - os.path.getmtime(path) > ttl:
-                return None
-            with open(path, encoding='utf-8') as stream:
-                context = json.load(stream)
-            if (isinstance(context, dict) and context.get('ide') == ide
-                    and ProviderEventAdapter._native_trace_id(context.get('trace_id'))
-                    and ProviderEventAdapter._native_span_id(context.get('session_span_id'))
-                    and type(context.get('execution_epoch', 0)) is int and context.get('execution_epoch', 0) >= 0
-                    and type(context.get('start_time_ns')) is int and context['start_time_ns'] > 0):
-                return context
-            return None
-        except (OSError, ValueError, TypeError, RecursionError):
-            return None
+        return self.store.load_closed_session(session_key, ide)
 
 
     def _remember_closed_session(self, session_key, context):
-        _runtime = self
-        ide = context.get('ide', 'unknown')
-        prior = _runtime._load_closed_session(session_key, ide)
-        def order(ctx):
-            return (ctx.get('execution_epoch', 0), ctx.get('start_time_ns', 0))
-        if not prior or order(context) >= order(prior):
-            _runtime._atomic_write_json(_runtime._closed_session_path(session_key, ide), _runtime._closed_root_identity(context))
+        self.store.remember_closed_session(session_key, context)
 
 
     def _queue_closed_session_observation(self, session_key, ide, context, event, data):
-        _runtime = self
-        record = {'context': _runtime._closed_root_identity(context), 'session_id': session_key,
-                  'ide': ide, 'event': event, 'data': data, 'span_id': new_span_id(),
-                  'timestamp_ns': data['_hook_event_time_ns']}
-        path = os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'closed-events', record['span_id'] + '.json')
-        _runtime._atomic_write_json(path, record)
+        self.store.queue_closed_observation(session_key, ide, context, event, data)
 
 
     def _queue_standalone_observation(self, ide, event, data):
@@ -1628,36 +1481,13 @@ class RuntimeApplication:
         record = {'kind': 'standalone', 'context': context, 'ide': ide,
                   'event': event, 'data': frozen, 'span_id': new_span_id(),
                   'timestamp_ns': data['_hook_event_time_ns']}
-        path = os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'closed-events', record['span_id'] + '.json')
-        _runtime._atomic_write_json(path, record)
+        self.store.queue_observation(record)
 
 
     def _prepare_session_observation(self, session_key, ide, event, data, initial_context):
-        """Select a terminal's execution before a concurrent new start can own it."""
-        _runtime = self
-        with _runtime._acquire_lock(_runtime._session_lock_path(session_key)):
-            latest = _runtime._load_session_context(session_key)
-            closed = _runtime._load_closed_session(session_key, ide)
-            target = None
-            if event in _SESSION_END_EVENTS:
-                if (initial_context and initial_context.get('ide') == ide and latest
-                        and _runtime._execution_owner(initial_context) != _runtime._execution_owner(latest)):
-                    target = initial_context
-                elif latest is None:
-                    target = closed
-                elif (closed and data['_hook_event_time_ns'] < latest.get('start_time_ns', 0)
-                      and data['_hook_event_time_ns'] >= closed.get('start_time_ns', 0)):
-                    target = closed
-            if target:
-                _runtime._queue_closed_session_observation(session_key, ide, target, event, data)
-                return target, True
-            if latest is None:
-                latest = _runtime._new_session_context(data, ide)
-                latest['session_id'] = session_key
-                if closed:
-                    latest['execution_epoch'] = closed.get('execution_epoch', 0) + 1
-                _runtime._atomic_write_json(_runtime._session_path(session_key), latest)
-            return latest, False
+        owner = self.store.observe(session_key, ide, event, data, initial_context,
+                                   lambda: self._new_session_context(data, ide))
+        return owner.context, owner.closed
 
 
     def _new_session_context(self, data: dict, ide: str) -> dict:
@@ -1699,59 +1529,24 @@ class RuntimeApplication:
 
 
     def _session_lock_path(self, session_key: str) -> str:
-        _runtime = self
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_key)
-        return os.path.join(_runtime._LOCK_DIR, f"{safe_key}.lock")
+        return str(self.store.session_lock_path(session_key))
 
 
     def _create_session_context(self, session_key: str, data: dict, ide: str) -> dict:
-        """Idempotently create and persist a session context."""
-        _runtime = self
-        os.makedirs(_runtime._SESSION_DIR, exist_ok=True)
-        lock_path = _runtime._session_lock_path(session_key)
-        with _runtime._acquire_lock(lock_path):
-            existing = _runtime._load_session_context(session_key)
-            if existing:
-                return existing
-            ctx = _runtime._new_session_context(data, ide)
-            ctx["session_id"] = session_key
-            _runtime._atomic_write_json(_runtime._session_path(session_key), ctx)
-        return ctx
+        return self.store.create_session(session_key, lambda: self._new_session_context(data, ide))
 
 
     def _load_session_context(self, session_key: Optional[str]) -> Optional[dict]:
-        _runtime = self
-        if not session_key:
-            return None
-        path = _runtime._session_path(session_key)
-        if not os.path.exists(path):
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                return json.load(fh) or None
-        except (OSError, json.JSONDecodeError):
-            return None
+        return self.store.load_session(session_key)
 
 
     def _write_session_context(self, session_key: str, ctx: dict) -> None:
-        _runtime = self
-        os.makedirs(_runtime._SESSION_DIR, exist_ok=True)
-        lock_path = _runtime._session_lock_path(session_key)
-        with _runtime._acquire_lock(lock_path):
-            _runtime._atomic_write_json(_runtime._session_path(session_key), ctx)
+        self.store.write_session(session_key, ctx)
 
 
     def _update_session_context(self, session_key: str, mutator):
-        """Atomically reload, mutate, and persist one session record."""
-        _runtime = self
-        os.makedirs(_runtime._SESSION_DIR, exist_ok=True)
-        with _runtime._acquire_lock(_runtime._session_lock_path(session_key)):
-            ctx = _runtime._load_session_context(session_key)
-            if not ctx:
-                return None, None
-            result = mutator(ctx)
-            _runtime._atomic_write_json(_runtime._session_path(session_key), ctx)
-            return ctx, result
+        result = self.store.transact_session(session_key, mutator)
+        return result.context, result.value
 
 
     def _maybe_enrich_session_context(self, session_key: Optional[str], session_ctx: Optional[dict], data: dict) -> Optional[dict]:
@@ -1958,38 +1753,15 @@ class RuntimeApplication:
 
 
     def _clear_session_context(self, session_key: Optional[str]) -> None:
-        _runtime = self
-        if not session_key:
-            return
-        try:
-            path = _runtime._session_path(session_key)
-            if os.path.exists(path):
-                os.remove(path)
-        except OSError:
-            pass
+        self.store.clear_session(session_key)
 
 
     def _remember_pending_generation(self, session_ctx: dict, gen_key: str, *, make_current: bool = True) -> str:
-        _runtime = self
-        pending = session_ctx.setdefault("pending_generations", [])
-        if gen_key not in pending:
-            pending.append(gen_key)
-            session_ctx["generation_count"] = session_ctx.get("generation_count", 0) + 1
-        if make_current:
-            session_ctx["current_generation"] = gen_key
-        return gen_key
+        return remember_generation(session_ctx, gen_key, make_current=make_current)
 
 
     def _new_generation_key(self, session_key: str, session_ctx: dict) -> str:
-        _runtime = self
-        count = session_ctx.get("generation_count", 0) + 1
-        gen_key = f"{session_key}_gen_{count}"
-        session_ctx["generation_count"] = count
-        pending = session_ctx.setdefault("pending_generations", [])
-        if gen_key not in pending:
-            pending.append(gen_key)
-        session_ctx["current_generation"] = gen_key
-        return gen_key
+        return new_generation(session_key, session_ctx)
 
 
     def _resolve_generation_key(self, data: dict, session_ctx: Optional[dict]) -> Optional[str]:
@@ -2065,102 +1837,39 @@ class RuntimeApplication:
 
 
     def _local_span_path(self, session_key: Optional[str]) -> str:
-        _runtime = self
-        key = session_key or "unscoped"
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
-        return os.path.join(_runtime._LOCAL_SPANS_DIR, f"{safe_key}.jsonl")
+        return str(self.store.local_span_path(session_key))
 
 
     def _batch_path(self, key: str) -> str:
-        _runtime = self
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
-        return os.path.join(_runtime._BATCH_DIR, f"{safe_key}.jsonl")
+        return str(self.store.batch_path(key))
 
 
     def _batch_lock_path(self, key: str) -> str:
-        # Native generation IDs may equal their session ID. Keep their append/ack
-        # locks in a separate domain from the owning session context lock.
-        _runtime = self
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
-        return os.path.join(_runtime._LOCK_DIR, "batches", f"{safe_key}.lock")
+        return str(self.store.batch_lock_path(key))
 
 
     def _append_batch_event(self, key: str, event_name: str, data: dict) -> None:
-        _runtime = self
-        os.makedirs(_runtime._BATCH_DIR, exist_ok=True)
-        observed = data.get('_hook_observed_time_ns') or _runtime.clock.time_ns()
-        record = {"event": event_name, "timestamp_ns": data.get('_hook_event_time_ns') or observed,
-                  "observed_time_ns": observed, "span_id": new_span_id(), "data": data}
-        with _runtime._acquire_lock(_runtime._batch_lock_path(key)):
-            with open(_runtime._batch_path(key), "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=True) + "\n")
+        self.store.append_batch(key, event_name, data)
 
 
     def _batch_record_key(self, record):
-        _runtime = self
-        if record.get('span_id'):
-            return record['span_id']
-        return _hash_text(json.dumps(record, sort_keys=True))
+        return batch_record_key(record)
 
 
     def _ack_batch_snapshot(self, key, consumed, *, retire=False):
-        """Never unlink callbacks appended after the loaded snapshot.
-
-        With new observations, keep the snapshot for an at-least-once retry. When
-        quarantining it, retire only those records and retain unattempted callbacks.
-        No session lock is acquired while this file lock is held.
-        """
-        _runtime = self
-        with _runtime._acquire_lock(_runtime._batch_lock_path(key)):
-            current = _runtime._load_batch_events(key)
-            remaining = [record for record in current if _runtime._batch_record_key(record) not in consumed]
-            if remaining and not retire:
-                return False
-            if remaining:
-                text = ''.join(json.dumps(record, ensure_ascii=True) + '\n' for record in remaining)
-                path = _runtime._batch_path(key)
-                temporary = path + '.ack.tmp'
-                with open(temporary, 'w', encoding='utf-8') as fh:
-                    fh.write(text)
-                os.replace(temporary, path)
-            else:
-                _runtime._clear_batch_events(key)
-            return not remaining
+        return bool(self.store.ack_batch(BatchSnapshot(key, (), frozenset(consumed)), retire=retire))
 
 
     def _snapshot_generation(self, gen_key, session_ctx):
-        """Publish handoff ownership under the same lock used by callback append."""
-        _runtime = self
-        def snapshot(latest):
-            batch = sorted(_runtime._load_batch_events(gen_key), key=lambda entry: entry.get('timestamp_ns') or 0)
-            if batch:
-                latest.setdefault('batch_handoffs', {}).setdefault(gen_key, {'installed': False, 'pending': []})
-            return batch
-        owner = (session_ctx or {}).get('session_id')
-        if owner:
-            current, batch = _runtime._update_session_context(owner, snapshot)
-            if current is not None:
-                session_ctx.update(current)
-                return batch
-        return sorted(_runtime._load_batch_events(gen_key), key=lambda entry: entry.get('timestamp_ns') or 0)
+        return list(self.store.snapshot_batch(gen_key, session_ctx).records)
 
 
     def _active_agent_generation(self, state, event, data):
-        _runtime = self
-        agent = data.get('parent_agent_id') if event == 'SubagentStart' else data.get('agent_id') or data.get('subagent_id')
-        return next((item.get('generation_key') for item in state.get('agent_invocations', [])
-                     if agent and item.get('agent_id') == agent and item.get('state') == 'open'), None)
+        return active_generation(state, event, data)
 
 
     def _batch_generation_owner(self, state, event, data):
-        _runtime = self
-        scope = batch_delivery_scope(state, event, data)
-        if scope:
-            return scope.get('generation_key')
-        agent = data.get('parent_agent_id') if event == 'SubagentStart' else data.get('agent_id') or data.get('subagent_id')
-        handoffs = state.get('batch_handoffs', {})
-        return next((invocation.get('generation_key') for invocation in reversed(state.get('agent_invocations', []))
-                     if agent and invocation.get('agent_id') == agent and invocation.get('generation_key') in handoffs), None)
+        return batch_generation(state, event, data)
 
 
     def _install_batch_handoff(self, state, gen_key, deferred, now, identity):
@@ -2173,33 +1882,11 @@ class RuntimeApplication:
 
 
     def _load_batch_events(self, key: str) -> list:
-        _runtime = self
-        path = _runtime._batch_path(key)
-        if not os.path.exists(path):
-            return []
-        events = []
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if line:
-                        try:
-                            events.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-        except OSError:
-            pass
-        return events
+        return self.store.load_batch(key)
 
 
     def _clear_batch_events(self, key: str) -> None:
-        _runtime = self
-        try:
-            path = _runtime._batch_path(key)
-            if os.path.exists(path):
-                os.remove(path)
-        except OSError:
-            pass
+        self.store.clear_batch(key)
 
 
     def _defer_finalizing_callback(self, session_key, session_ctx, event_name, data):
@@ -2236,124 +1923,12 @@ class RuntimeApplication:
 
     def _buffer_session_event(self, session_key: str, event_name: str, data: dict, ide: str,
                               *, expected_context=None) -> BufferedEventDecision:
-        """Atomically prepare and append a generation-owned event."""
-        _runtime = self
-        now_ns = _runtime.clock.time_ns()
-
-        def mutate(session_ctx: dict) -> BufferedEventDecision:
-            deferred = _runtime._defer_finalizing_callback(session_key, session_ctx, event_name, data)
-            if deferred:
-                return deferred
-            prepared = correlate_native_subagent_launch(
-                session_ctx, ide, event_name, data, now_ns, ttl_seconds=_runtime._state_ttl_seconds(),
-            )
-            return prepare(session_ctx, prepared)
-
-        def prepare(session_ctx: dict, data: dict) -> BufferedEventDecision:
-            explicit_gen = _generation_key_from_data(data)
-            launch_generation = data.get('_hook_launch_generation_key')
-            branch_generation = _runtime._active_agent_generation(session_ctx, event_name, data)
-            if branch_generation and event_name != 'SubagentStart':
-                data['_hook_agent_branch'] = True
-            async_generation = _runtime._batch_generation_owner(session_ctx, event_name, data)
-            if async_generation or launch_generation or branch_generation:
-                gen_key = async_generation or launch_generation or branch_generation
-            elif event_name in _GENERATION_START_EVENTS:
-                event_id = data.get("_hook_event_id")
-                if (
-                    session_ctx.get("current_generation")
-                    and event_id
-                    and session_ctx.get("active_prompt_event_id") == event_id
-                ):
-                    return BufferedEventDecision(
-                        session_ctx.get("current_generation"),
-                        data,
-                        duplicate=True,
-                    )
-                gen_key = (
-                    _runtime._remember_pending_generation(session_ctx, explicit_gen)
-                    if explicit_gen
-                    else _runtime._new_generation_key(session_key, session_ctx)
-                )
-                session_ctx["active_prompt_event_id"] = event_id
-            elif explicit_gen:
-                gen_key = _runtime._remember_pending_generation(session_ctx, explicit_gen)
-            else:
-                gen_key = session_ctx.get("current_generation")
-                # Correlation may supply an omitted agent ID. Resolve that before
-                # creating another root generation for a late terminal callback.
-                if not gen_key and event_name != 'SubagentStop':
-                    gen_key = _runtime._new_generation_key(session_key, session_ctx)
-
-            decision = ToolInvocationCorrelator(
-                session_ctx, ide, gen_key, now_ns,
-                ttl_seconds=_runtime._state_ttl_seconds(), capture_content=_runtime._CAPTURE_POLICY.content_enabled,
-            ).prepare(
-                event_name,
-                data,
-            )
-            async_generation = _runtime._batch_generation_owner(session_ctx, event_name, decision.data) or async_generation
-            gen_key = async_generation or gen_key
-            if not gen_key:
-                gen_key = _runtime._new_generation_key(session_key, session_ctx)
-            decision.generation_key = gen_key
-            handoff = session_ctx.get('batch_handoffs', {}).get(gen_key)
-            if not decision.duplicate:
-                if decision.correlated:
-                    decision.data["_mcp_correlated_evidence"] = True
-                if not async_generation and handoff is None:
-                    _runtime._append_batch_event(gen_key, event_name, decision.data)
-            if async_generation or handoff is not None:
-                if not decision.duplicate:
-                    if handoff is not None and not handoff.get('installed'):
-                        handoff.setdefault('pending', []).append({'event': event_name, 'data': decision.data})
-                    else:
-                        plan_streaming(session_ctx, event_name, decision.data, gen_key)
-                decision.data['_batch_async_scope'] = True
-                decision.data['_replay_only'] = True
-            session_ctx["last_seen_at_ns"] = now_ns
-            return decision
-
-        _ctx, decision = _runtime._update_callback_context(session_key, event_name, data, ide, expected_context, mutate)
-        if decision is None:
-            session_ctx = _runtime._create_session_context(session_key, data, ide)
-            _ctx, decision = _runtime._update_session_context(session_key, mutate)
-            if decision is None:
-                gen_key = _runtime._resolve_generation_key(data, session_ctx)
-                return BufferedEventDecision(gen_key, data)
-        return decision
+        return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.BATCH, expected_context)
 
 
     def _buffer_generation_end(self, session_key: str, event_name: str, data: dict, ide: str,
                                *, expected_context=None) -> BufferedEventDecision:
-        """Append a terminal callback, creating an incomplete generation if needed."""
-        _runtime = self
-        now_ns = _runtime.clock.time_ns()
-
-        def mutate(session_ctx: dict) -> BufferedEventDecision:
-            deferred = _runtime._defer_finalizing_callback(session_key, session_ctx, event_name, data)
-            if deferred:
-                return deferred
-            gen_key = _generation_key_from_data(data) or session_ctx.get("current_generation")
-            if not gen_key:
-                pending = session_ctx.get("pending_generations") or []
-                gen_key = pending[-1] if pending else None
-            if not gen_key:
-                gen_key = _runtime._new_generation_key(session_key, session_ctx)
-            decision = ToolInvocationCorrelator(
-                session_ctx, ide, gen_key, now_ns,
-                ttl_seconds=_runtime._state_ttl_seconds(), capture_content=_runtime._CAPTURE_POLICY.content_enabled,
-            ).prepare(
-                event_name,
-                data,
-            )
-            if not decision.duplicate:
-                _runtime._append_batch_event(gen_key, event_name, decision.data)
-            session_ctx["last_seen_at_ns"] = now_ns
-            return decision
-
-        _ctx, decision = _runtime._update_callback_context(session_key, event_name, data, ide, expected_context, mutate)
-        return decision or BufferedEventDecision(None, data)
+        return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.BATCH_TERMINAL, expected_context)
 
 
     def _journal_session_end(self, session_key, event_name, data, *, session_ctx=None, ide=None):
@@ -2386,68 +1961,7 @@ class RuntimeApplication:
         ide: str,
         *, expected_context=None,
     ) -> BufferedEventDecision:
-        """Apply the same persisted dedupe/correlation policy without writing a batch."""
-        _runtime = self
-        now_ns = _runtime.clock.time_ns()
-
-        def mutate(session_ctx: dict) -> BufferedEventDecision:
-            deferred = _runtime._defer_finalizing_callback(session_key, session_ctx, event_name, data)
-            if deferred:
-                return deferred
-            prepared = correlate_native_subagent_launch(
-                session_ctx, ide, event_name, data, now_ns, ttl_seconds=_runtime._state_ttl_seconds(),
-            )
-            return prepare(session_ctx, prepared)
-
-        def prepare(session_ctx: dict, data: dict) -> BufferedEventDecision:
-            explicit_gen = _generation_key_from_data(data)
-            launch_generation = data.get('_hook_launch_generation_key')
-            branch_generation = _runtime._active_agent_generation(session_ctx, event_name, data)
-            if branch_generation and event_name != 'SubagentStart':
-                data['_hook_agent_branch'] = True
-            async_scope = active_agent_scope(session_ctx, event_name, data)
-            if async_scope or launch_generation or branch_generation:
-                gen_key = async_scope['generation_key'] if async_scope else launch_generation or branch_generation
-            elif event_name in _GENERATION_START_EVENTS:
-                event_id = data.get("_hook_event_id")
-                if (
-                    session_ctx.get("current_generation")
-                    and event_id
-                    and session_ctx.get("active_prompt_event_id") == event_id
-                ):
-                    return BufferedEventDecision(
-                        session_ctx.get("current_generation"),
-                        data,
-                        duplicate=True,
-                    )
-                gen_key = (
-                    _runtime._remember_pending_generation(session_ctx, explicit_gen)
-                    if explicit_gen
-                    else _runtime._new_generation_key(session_key, session_ctx)
-                )
-                session_ctx["active_prompt_event_id"] = event_id
-            elif event_name in _GENERATION_END_EVENTS:
-                gen_key = explicit_gen or session_ctx.get("current_generation")
-                if not gen_key:
-                    gen_key = _runtime._new_generation_key(session_key, session_ctx)
-            elif explicit_gen:
-                gen_key = _runtime._remember_pending_generation(session_ctx, explicit_gen)
-            else:
-                gen_key = session_ctx.get("current_generation")
-                if not gen_key:
-                    gen_key = _runtime._new_generation_key(session_key, session_ctx)
-            decision = ToolInvocationCorrelator(
-                session_ctx, ide, gen_key, now_ns,
-                ttl_seconds=_runtime._state_ttl_seconds(), capture_content=_runtime._CAPTURE_POLICY.content_enabled,
-            ).prepare(
-                event_name,
-                data,
-            )
-            session_ctx["last_seen_at_ns"] = now_ns
-            return decision
-
-        _ctx, decision = _runtime._update_callback_context(session_key, event_name, data, ide, expected_context, mutate)
-        return decision or BufferedEventDecision(None, data)
+        return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.STREAM, expected_context)
 
 
     def _emit_streaming_event(self, tracer, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
@@ -2557,30 +2071,7 @@ class RuntimeApplication:
 
 
     def _pending_batch_keys_for_session(self, session_key: str, session_ctx: Optional[dict]) -> list:
-        """Enumerate registered and discovered generation batches owned by a session."""
-        _runtime = self
-        keys = []
-        if session_ctx:
-            for key in session_ctx.get("pending_generations") or []:
-                if key and key not in keys:
-                    keys.append(key)
-            current = session_ctx.get("current_generation")
-            if current and current not in keys:
-                keys.append(current)
-
-        if not os.path.isdir(_runtime._BATCH_DIR):
-            return keys
-        session_batch_key = f"{session_key}_session"
-        for name in os.listdir(_runtime._BATCH_DIR):
-            if not name.endswith(".jsonl"):
-                continue
-            key = name[:-6]
-            if key == session_batch_key or key in keys:
-                continue
-            events = _runtime._load_batch_events(key)
-            if any(_session_key(entry.get("data") or {}) == session_key for entry in events):
-                keys.append(key)
-        return keys
+        return self.store.pending_batch_keys(session_key, session_ctx)
 
 
     def _parse_traceparent(self, value: Optional[str]) -> Optional[dict]:
@@ -3096,12 +2587,8 @@ class RuntimeApplication:
 
 
     def _flush_generation(self, tracer, gen_key: str, session_ctx: Optional[dict], ide: str, flush: bool = True) -> bool:
-        """Serialize generation flushes so duplicate Stop/SessionEnd callbacks are idempotent."""
-        _runtime = self
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", gen_key)
-        lock_path = os.path.join(_runtime._LOCK_DIR, f"flush_{safe_key}.lock")
-        with _runtime._acquire_lock(lock_path):
-            return _runtime._flush_generation_unlocked(tracer, gen_key, session_ctx, ide, flush=flush)
+        with self.store.generation_lock(gen_key):
+            return self._flush_generation_unlocked(tracer, gen_key, session_ctx, ide, flush=flush)
 
 
     def _flush_session(self, tracer, session_key: str, session_ctx: dict, ide: str, flush: bool = True, *, session_events=None) -> bool:
@@ -3188,51 +2675,16 @@ class RuntimeApplication:
 
 
     def _drain_closed_session_observations(self, tracer, ide):
-        """Retry persisted callbacks with their original parent or standalone identity."""
+        """Emit owned observation snapshots and acknowledge accepted records only."""
         _runtime = self
-        directory = os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'closed-events')
-        if not os.path.isdir(directory):
-            return
-        # Serialize exporters, not producers: observations persist without waiting
-        # for the network and each accepted immutable file acknowledges only itself.
-        with _runtime._acquire_lock(os.path.join(_runtime._LOCK_DIR, 'closed-events-export.lock')):
-            matched = 0
-            for name in sorted(os.listdir(directory)):
-                path = os.path.join(directory, name)
-                if not name.endswith('.json'):
-                    continue
-                try:
-                    with open(path, encoding='utf-8') as stream:
-                        record = json.load(stream)
-                    if not isinstance(record, dict) or not isinstance(record.get('ide'), str):
-                        raise ValueError('invalid callback record')
-                    if record['ide'] != ide:
-                        continue
-                    context, data = record.get('context'), record.get('data')
-                    standalone = record.get('kind') == 'standalone'
-                    if (not isinstance(context, dict) or not isinstance(data, dict)
-                            or record.get('kind') not in (None, 'standalone')
-                            or not ProviderEventAdapter._native_trace_id(context.get('trace_id'))
-                            or not ProviderEventAdapter._native_span_id(record.get('span_id'))
-                            or not isinstance(record.get('event'), str) or not record['event']
-                            or type(record.get('timestamp_ns')) is not int or record['timestamp_ns'] <= 0
-                            or type(record.get('attempts', 0)) is not int or record.get('attempts', 0) < 0):
-                        raise ValueError('invalid callback record')
-                    if standalone:
-                        if (record.get('session_id') is not None or context.get('session_span_id') is not None
-                                or (context.get('upstream_parent_span_id') is not None
-                                    and not ProviderEventAdapter._native_span_id(context['upstream_parent_span_id']))):
-                            raise ValueError('invalid standalone callback record')
-                    elif (not isinstance(record.get('session_id'), str)
-                          or not ProviderEventAdapter._native_span_id(context.get('session_span_id'))):
-                        raise ValueError('invalid session callback record')
-                except (ValueError, TypeError, RecursionError):
-                    os.replace(path, path + '.invalid')
-                    _runtime._LOGGER.error('Invalid late callback record retained separately')
-                    continue
-                if matched >= 16:
-                    break
-                matched += 1
+        with self.store.observation_export_lock():
+            batch = self.store.observation_snapshots(ide)
+            if batch.invalid_paths:
+                self._LOGGER.error('Invalid late callback record retained separately')
+            for snapshot in batch.observations:
+                record = snapshot.record
+                context, data = record['context'], record['data']
+                standalone = record.get('kind') == 'standalone'
                 if _runtime._local_spans_enabled():
                     _runtime._enable_file_exporter(_runtime._local_span_path(record.get('session_id')),
                                           expected_session_key=record.get('session_id'), standalone_only=standalone)
@@ -3264,54 +2716,25 @@ class RuntimeApplication:
                     span.end(end_time=record['timestamp_ns'])
                     success = _runtime._force_flush_provider(authoritative_signal='traces')
                 if success:
-                    os.remove(path)
+                    self.store.ack_observation(snapshot)
                 else:
-                    record['attempts'] = record.get('attempts', 0) + 1
-                    if record['attempts'] >= _runtime._CAPTURE_POLICY.max_export_attempts:
-                        _runtime._atomic_write_json(os.path.join(_runtime._BATCH_DIR, record['span_id'] + '.quarantine.json'), {
-                            'record': record, 'policy_id': _runtime._CAPTURE_POLICY.fingerprint,
-                            'reason': 'export_attempts_exhausted',
-                        })
-                        os.remove(path)
-                        _runtime._LOGGER.error('Late callback export attempts exhausted; policy-filtered record quarantined')
-                    else:
-                        _runtime._atomic_write_json(path, record)
+                    if self.store.fail_observation(snapshot, max_attempts=self._CAPTURE_POLICY.max_export_attempts,
+                                                   policy_id=self._CAPTURE_POLICY.fingerprint):
+                        self._LOGGER.error('Late callback export attempts exhausted; policy-filtered record quarantined')
                     return
 
 
     def _execution_owner(self, context):
-        _runtime = self
-        return (context.get('session_span_id'), context.get('execution_epoch', 0))
+        return execution_owner(context)
 
 
     def _execution_signature(self, context):
-        _runtime = self
-        return (context.get('session_span_id'), context.get('execution_epoch', 0), context.get('observation_revision', 0))
+        return execution_signature(context)
 
 
     def _ack_session_root(self, session_key, filename, expected):
-        _runtime = self
-        with open(os.path.join(_runtime._BATCH_DIR, filename), encoding='utf-8') as stream:
-            accepted_context = json.load(stream)['context']
-        with _runtime._acquire_lock(_runtime._session_lock_path(session_key)):
-            latest = _runtime._load_session_context(session_key)
-            if latest and _runtime._execution_signature(latest) == expected:
-                _runtime._remember_closed_session(session_key, accepted_context)
-                _runtime._clear_batch_events(f'{session_key}_session')
-                _runtime._clear_session_context(session_key)
-            elif latest and latest.get('session_span_id') != expected[0]:
-                _runtime._remember_closed_session(session_key, accepted_context)
-                # A new execution already owns the native session ID. Retire only
-                # this accepted prior root, never its successor's callback journal.
-                pending = latest.get('pending_session_exports', [])
-                latest['pending_session_exports'] = [item for item in pending if item != filename]
-                _runtime._atomic_write_json(_runtime._session_path(session_key), latest)
-            elif latest:
-                return False  # A producer appended more observations to this root.
-            else:
-                _runtime._remember_closed_session(session_key, accepted_context)
-        os.remove(os.path.join(_runtime._BATCH_DIR, filename))
-        return True
+        snapshot = self.store.load_root_snapshot(session_key, filename, expected)
+        return bool(self.store.ack_root(snapshot))
 
 
     def _resume_session_context(self, session_key, data, ide, event_name, *, expected_context=None):
@@ -3367,27 +2790,10 @@ class RuntimeApplication:
 
 
     def _root_export_snapshot(self, session_key, session_ctx, expected):
-        _runtime = self
-        def freeze(latest):
-            if _runtime._execution_signature(latest) != expected:
-                return None
-            filename = latest.get('root_export_file') or new_span_id() + '.session-export.json'
-            path = os.path.join(_runtime._BATCH_DIR, filename)
-            if latest.get('root_export_file'):
-                with open(path, encoding='utf-8') as stream:
-                    snapshot = json.load(stream)
-            else:
-                snapshot = {'context': dict(session_ctx), 'events': []}
-            # The root's identity/times stay frozen. Later observations of that
-            # execution retain their own stable callback identities in its journal.
-            known = {_runtime._batch_record_key(item) for item in snapshot['events']}
-            snapshot['events'].extend(item for item in _runtime._load_batch_events(f'{session_key}_session')
-                                      if _runtime._batch_record_key(item) not in known)
-            _runtime._atomic_write_json(path, snapshot)
-            latest['root_export_file'] = filename
-            return filename, snapshot
-        _, result = _runtime._update_session_context(session_key, freeze)
-        return result
+        snapshot = self.store.snapshot_root(session_key, session_ctx, expected)
+        if snapshot is None:
+            return None
+        return snapshot.filename, {'context': snapshot.context, 'events': list(snapshot.events)}
 
 
     def _drain_prior_session_exports(self, tracer, session_key, session_ctx, ide, flush):
@@ -3417,9 +2823,7 @@ class RuntimeApplication:
     ) -> bool:
         """Flush every session-owned batch, emit one root, then clean all state."""
         _runtime = self
-        safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_key)
-        finalize_lock = os.path.join(_runtime._LOCK_DIR, f"finalize_{safe_key}.lock")
-        with _runtime._acquire_lock(finalize_lock):
+        with self.store.finalization_lock(session_key):
             latest = _runtime._load_session_context(session_key)
             if session_ctx and latest and _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx):
                 return False
