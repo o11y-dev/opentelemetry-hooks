@@ -33,17 +33,6 @@ def main() -> int:
     return create_application().run()
 
 
-def __getattr__(name):
-    # Legacy helper reads remain available; runtime state belongs to applications.
-    from otel_hooks.runtime import application
-    if name in application.__dict__:
-        return application.__dict__[name]
-    current = create_application()
-    if hasattr(current, name):
-        return getattr(current, name)
-    raise AttributeError(name)
-
-
 if __name__ == '__main__':
     from otel_hooks.cli import run_cli
     run_cli(runtime=create_application())

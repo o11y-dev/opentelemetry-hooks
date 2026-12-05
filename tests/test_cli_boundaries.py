@@ -95,6 +95,19 @@ runpy.run_path(script, run_name="__main__")
     assert json.loads(result.stdout)["continue"] is True
 
 
+def test_compatibility_entrypoint_exports_only_its_explicit_api(monkeypatch):
+    import otel_hook
+
+    def forbidden_factory(**_kwargs):
+        raise AssertionError("attribute lookup constructed a runtime")
+
+    monkeypatch.setattr(otel_hook, "create_application", forbidden_factory)
+    assert all(getattr(otel_hook, name) is not None for name in otel_hook.__all__)
+    for name in ("os", "_normalize_input_data", "_init_tracing"):
+        with pytest.raises(AttributeError):
+            getattr(otel_hook, name)
+
+
 @patch.dict(os.environ, {}, clear=True)
 def test_doctor_uses_current_runtime_policy_and_source(monkeypatch, tmp_path):
     from tests.runtime_support import app as otel_hook

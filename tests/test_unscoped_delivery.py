@@ -313,7 +313,7 @@ def test_doctor_counts_pending_callbacks_and_their_age(runtime, monkeypatch):
     path, = pending()
     old = time.time() - 120
     os.utime(path, (old, old))
-    summary = cli._pending_state_summary(hook.diagnostics())
+    summary = dict(hook.diagnostics().state)
     assert summary['callbacks'] == 1
     assert summary['sessions'] == 0 and summary['batches'] == 0
     assert summary['oldest_pending_age_seconds'] >= 119

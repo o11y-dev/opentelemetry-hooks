@@ -233,7 +233,8 @@ def test_windsurf_uses_active_devin_config(tmp_path, monkeypatch):
     path.parent.mkdir()
     path.write_text(json.dumps({"hooks": {"pre_read_code": [{"command": "echo custom"}]}}))
     hook_cli.setup_windsurf(global_=False, cwd=str(tmp_path))
-    assert hook_cli._agent_config_paths(False, str(tmp_path))["windsurf"] == str(path)
+    context = hook_cli._registration_context(False, str(tmp_path))
+    assert hook_cli._agent_config_paths(context)["windsurf"] == str(path)
     assert json.loads(path.read_text())["hooks"]["pre_read_code"][0]["command"] == "echo custom"
     assert not (tmp_path / ".windsurf/hooks.json").exists()
 
@@ -241,7 +242,7 @@ def test_windsurf_uses_active_devin_config(tmp_path, monkeypatch):
 @pytest.mark.parametrize("provider", ["cursor", "claude", "codex", "copilot"])
 def test_packaged_examples_match_setup_contract(provider):
     path = Path(__file__).parents[1] / "examples" / f"{provider}-hooks.example.json"
-    assert set(json.loads(path.read_text())["hooks"]) == set(getattr(hook_cli, f"_{provider.upper()}_EVENTS"))
+    assert set(json.loads(path.read_text())["hooks"]) == set(hook_cli.PROVIDERS[provider].events)
 
 
 @pytest.mark.parametrize("legacy_command", [False, True])

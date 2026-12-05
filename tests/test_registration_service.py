@@ -12,6 +12,11 @@ import pytest
 from otel_hooks import cli as hook_cli
 
 
+def registered_events(agent, path):
+    context = hook_cli._registration_context(False, ".")
+    return list(hook_cli.registration_backend(agent, context, path=path).inspect().enabled_events)
+
+
 @pytest.fixture
 def registration_root(tmp_path, monkeypatch):
     home, project = tmp_path / "home", tmp_path / "project"
@@ -32,12 +37,12 @@ def test_windsurf_uninstall_removes_owned_hooks_from_selected_path(registration_
     selected.parent.mkdir()
     selected.write_text(json.dumps({"hooks": {"pre_user_prompt": [{"command": "other-observer"}]}, "other": [1]}))
     hook_cli.setup_windsurf(global_=False, cwd=str(project))
-    assert hook_cli._registered_hook_events("windsurf", str(selected))
+    assert registered_events("windsurf", str(selected))
     result = CliRunner().invoke(
         hook_cli.cli, ["uninstall", "--agent", "windsurf", "--no-global", "--cwd", str(project)]
     )
     assert result.exit_code == 0, result.output
-    assert hook_cli._registered_hook_events("windsurf", str(selected)) == []
+    assert registered_events("windsurf", str(selected)) == []
     assert json.loads(selected.read_text()) == {
         "hooks": {"pre_user_prompt": [{"command": "other-observer"}]},
         "other": [1],
@@ -45,22 +50,23 @@ def test_windsurf_uninstall_removes_owned_hooks_from_selected_path(registration_
 
 
 @pytest.mark.parametrize("global_", [False, True], ids=["project", "user"])
-@pytest.mark.parametrize("agent", hook_cli._SUPPORTED_AGENTS)
+@pytest.mark.parametrize("agent", hook_cli.SUPPORTED_AGENTS)
 def test_all_providers_complete_registration_lifecycle(registration_root, agent, global_):
     project = registration_root
-    path = Path(hook_cli._agent_config_paths(global_, str(project))[agent])
+    context = hook_cli._registration_context(global_, str(project))
+    path = Path(hook_cli._agent_config_paths(context)[agent])
     if agent != "opencode":
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"unrelated": {"value": "preserved"}}))
     hook_cli.setup_agent(agent, global_=global_, cwd=str(project))
-    assert hook_cli._registered_hook_events(agent, str(path))
+    assert registered_events(agent, str(path))
     installed = path.read_bytes()
     hook_cli.setup_agent(agent, global_=global_, cwd=str(project))
     assert path.read_bytes() == installed
     args = ["uninstall", "--agent", agent, "--global" if global_ else "--no-global", "--cwd", str(project)]
     first = CliRunner().invoke(hook_cli.cli, args)
     assert first.exit_code == 0, first.output
-    assert hook_cli._registered_hook_events(agent, str(path)) == []
+    assert registered_events(agent, str(path)) == []
     remaining = path.read_bytes() if path.exists() else None
     second = CliRunner().invoke(hook_cli.cli, args)
     assert second.exit_code == 0, second.output
@@ -72,7 +78,8 @@ def test_all_providers_complete_registration_lifecycle(registration_root, agent,
 @pytest.mark.parametrize("agent", ["claude", "gemini", "codex"])
 def test_uninstall_retains_unrelated_handler_in_shared_matcher(registration_root, agent):
     project = registration_root
-    path = Path(hook_cli._agent_config_paths(False, str(project))[agent])
+    context = hook_cli._registration_context(False, str(project))
+    path = Path(hook_cli._agent_config_paths(context)[agent])
     path.parent.mkdir(parents=True)
     path.write_text(
         json.dumps(
@@ -107,7 +114,7 @@ def test_inspection_preserves_event_and_handler_counts(registration_root):
     path = registration_root / ".cursor" / "hooks.json"
     path.parent.mkdir()
     path.write_text(json.dumps({"hooks": {"sessionStart": [{"command": "otel-hook"}, {"command": "otel-hook"}]}}))
-    assert hook_cli._registered_hook_events("cursor", str(path)) == ["sessionStart"]
+    assert registered_events("cursor", str(path)) == ["sessionStart"]
     result = CliRunner().invoke(
         hook_cli.cli, ["diagnose", "--agent", "cursor", "--no-global", "--cwd", str(registration_root)]
     )
@@ -192,7 +199,7 @@ def test_selected_uninstall_ignores_unrelated_invalid_configuration(registration
     ])
     assert result.exit_code == 0, result.output
     path = registration_root / ".cursor" / "hooks.json"
-    assert hook_cli._registered_hook_events("cursor", str(path)) == []
+    assert registered_events("cursor", str(path)) == []
     assert invalid.read_text() == "{invalid"
 
 

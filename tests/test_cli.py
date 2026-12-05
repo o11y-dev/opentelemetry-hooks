@@ -111,17 +111,7 @@ class TestDoctor:
             lambda _agent, _context: str(config),
         )
         monkeypatch.setattr(otel_hook, "_detect_ide", lambda _data: "claude")
-        monkeypatch.setattr(
-            hook_cli,
-            "_pending_state_summary",
-            lambda _runtime: {
-                "sessions": 0,
-                "batches": 0,
-                "locks": 0,
-                "oldest_pending_age_seconds": 0,
-                "state_directory_writable": True,
-            },
-        )
+        monkeypatch.setattr(otel_hook, "_HOOK_DIR", str(tmp_path))
         monkeypatch.setattr(otel_hook, "_load_delivery_health", lambda: {})
         monkeypatch.delenv("IDE_OTEL_CAPTURE_TEXT", raising=False)
         monkeypatch.delenv("IDE_OTEL_CAPTURE_CONVERSATION_CONTENT", raising=False)
@@ -147,7 +137,7 @@ class TestDoctor:
         monkeypatch.setattr(
             hook_cli,
             "_agent_config_paths",
-            lambda _global, _cwd: {agent: str(config) for agent in hook_cli._SUPPORTED_AGENTS},
+            lambda _context: {agent: str(config) for agent in hook_cli.SUPPORTED_AGENTS},
         )
         result = CliRunner().invoke(cli, ["diagnose", "--agent", "windsurf"], obj=otel_hook)
         assert result.exit_code == 0

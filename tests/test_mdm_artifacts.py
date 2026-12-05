@@ -36,9 +36,9 @@ def test_managed_profiles_have_typed_restrictions_and_matching_registry(name):
 
 
 def test_claude_example_covers_passive_events_with_missing_file_guard(tmp_path):
-    from otel_hooks.cli import _CLAUDE_EVENTS
+    from otel_hooks.registration.catalog import PROVIDERS
     doc = json.loads((artifact_root() / "claude-managed-settings.example.json").read_text())
-    assert set(doc["hooks"]) == set(_CLAUDE_EVENTS)
+    assert set(doc["hooks"]) == set(PROVIDERS["claude"].events)
     assert "REPLACE_THROUGH_MDM" in doc["env"]["OTEL_EXPORTER_OTLP_HEADERS"]
     for entries in doc["hooks"].values():
         for entry in entries:

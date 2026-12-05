@@ -20,17 +20,8 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 from .registration.catalog import (
     PROVIDERS, SUPPORTED_AGENTS,
-    _CODEX_EVENTS as _CODEX_EVENTS, _COPILOT_EVENTS as _COPILOT_EVENTS,
-    _WINDSURF_EVENT_ALIASES as _WINDSURF_EVENT_ALIASES,
-    _ANTIGRAVITY_NATIVE_EVENTS as _ANTIGRAVITY_NATIVE_EVENTS,
-    _CURSOR_EVENTS as _CURSOR_EVENTS, _CLAUDE_EVENTS as _CLAUDE_EVENTS,
-    _CLAUDE_MATCHER_EVENTS as _CLAUDE_MATCHER_EVENTS, _GEMINI_EVENTS as _GEMINI_EVENTS,
-    _GEMINI_MATCHER_EVENTS as _GEMINI_MATCHER_EVENTS, _CODEX_MATCHERS as _CODEX_MATCHERS,
-    _WINDSURF_EVENTS as _WINDSURF_EVENTS,
     _OPENCODE_PLUGIN_SOURCE_FILENAME as _OPENCODE_PLUGIN_SOURCE_FILENAME,
-    _OPENCODE_PLUGIN_FILENAME as _OPENCODE_PLUGIN_FILENAME,
 )
-from .registration.formats import FORMATS, RegistrationInspection, inspect_document, copilot_command
 from .registration.commands import hook_command, configure_command
 from .registration.service import RegistrationContext, backend as registration_backend, registration_path, available_agents
 from .registration.storage import write_json as write_registration_json
@@ -47,10 +38,6 @@ def _hook_cmd_for_agent(agent: str) -> str:
     return hook_command(agent, _resolve_hook_cmd(), sys.platform)
 
 
-def _is_copilot_hook(hook: dict) -> bool:
-    return copilot_command(hook)
-
-
 def _load_json_file(path: str) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
@@ -65,6 +52,18 @@ def _write_json_file(path: str, data: dict) -> None:
     write_registration_json(path, data)
 
 
+def _toml_section_bounds(lines: list[str], section: str) -> tuple[Optional[int], int]:
+    section_header = f"[{section}]"
+    section_re = re.compile(r"^\s*\[.*\]\s*$")
+    for index, line in enumerate(lines):
+        if line.strip() == section_header:
+            for probe in range(index + 1, len(lines)):
+                if section_re.match(lines[probe]):
+                    return index, probe
+            return index, len(lines)
+    return None, len(lines)
+
+
 def _ensure_toml_bool(path: str, section: str, key: str, value: bool) -> None:
     """Set a boolean in a simple TOML section while preserving unrelated text."""
     desired = "true" if value else "false"
@@ -75,25 +74,13 @@ def _ensure_toml_bool(path: str, section: str, key: str, value: bool) -> None:
     else:
         lines = []
 
-    section_header = f"[{section}]"
-    section_start = None
-    section_end = len(lines)
-    section_re = re.compile(r"^\s*\[.*\]\s*$")
-    for index, line in enumerate(lines):
-        if line.strip() == section_header:
-            section_start = index
-            section_end = len(lines)
-            for probe in range(index + 1, len(lines)):
-                if section_re.match(lines[probe]):
-                    section_end = probe
-                    break
-            break
+    section_start, section_end = _toml_section_bounds(lines, section)
 
     new_line = f"{key} = {desired}\n"
     if section_start is None:
         if lines and lines[-1].strip():
             lines.append("\n")
-        lines.extend([f"{section_header}\n", new_line])
+        lines.extend([f"[{section}]\n", new_line])
     else:
         key_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
         for index in range(section_start + 1, section_end):
@@ -116,20 +103,7 @@ def _remove_toml_key(path: str, section: str, key: str) -> None:
     with open(path, encoding="utf-8") as f:
         lines = f.readlines()
 
-    section_header = f"[{section}]"
-    section_start = None
-    section_end = len(lines)
-    section_re = re.compile(r"^\s*\[.*\]\s*$")
-    for index, line in enumerate(lines):
-        if line.strip() == section_header:
-            section_start = index
-            section_end = len(lines)
-            for probe in range(index + 1, len(lines)):
-                if section_re.match(lines[probe]):
-                    section_end = probe
-                    break
-            break
-
+    section_start, section_end = _toml_section_bounds(lines, section)
     if section_start is None:
         return
 
@@ -202,12 +176,6 @@ def _registration_context(global_: bool, cwd: str) -> RegistrationContext:
         _hook_cmd_for_agent, _configure_managed_hook_command,
         _find_opencode_plugin_source, _ensure_toml_bool, _remove_toml_key,
     )
-
-
-def _registration_inspection(agent: str, path: str) -> RegistrationInspection:
-    if agent == "opencode":
-        return RegistrationInspection(("plugin",) if os.path.isfile(path) else (), int(os.path.isfile(path)))
-    return inspect_document(_load_json_file(path), PROVIDERS[agent])
 
 
 def _setup_registration(agent: str, global_: bool, cwd: str) -> None:
@@ -365,43 +333,22 @@ def setup_cmd(agents: tuple, global_: bool, cwd: str) -> None:
         raise SystemExit(1)
 
 
-_SUPPORTED_AGENTS = SUPPORTED_AGENTS
-
-
-def _agent_config_paths(global_: bool, cwd: str) -> dict[str, str]:
-    context = _registration_context(global_, cwd)
+def _agent_config_paths(context: RegistrationContext) -> dict[str, str]:
     return {agent: registration_path(agent, context) for agent in PROVIDERS}
-
-
-def _registration_hooks(agent: str, doc: dict) -> dict:
-    hooks = {}
-    for container in FORMATS[PROVIDERS[agent].format].containers(doc, enabled_only=True):
-        for event, entries in container.items():
-            if isinstance(entries, list):
-                hooks.setdefault(event, []).extend(entries)
-    return hooks
-
-
-def _registered_hook_events(agent: str, path: str) -> list[str]:
-    return list(_registration_inspection(agent, path).enabled_events)
-
-
-def _pending_state_summary(snapshot: RuntimeSnapshot) -> dict:
-    return dict(snapshot.state)
 
 
 def _doctor_report(snapshot: RuntimeSnapshot, agents: tuple, global_: bool, cwd: str) -> tuple[dict, int]:
     from . import managed
     registrations = []
     context = _registration_context(global_, cwd)
-    for agent in list(agents) or list(_SUPPORTED_AGENTS):
+    for agent in list(agents) or list(SUPPORTED_AGENTS):
         scope = "user" if global_ else "project"
         if managed.active(agent, "machine"):
             path, scope = managed.registration_path(agent, "machine"), "machine"
             enabled_events = sorted(managed._events(agent))
         else:
             path = registration_path(agent, context)
-            enabled_events = _registered_hook_events(agent, path)
+            enabled_events = list(registration_backend(agent, context, path=path).inspect().enabled_events)
         registrations.append({
             "agent": agent, "path": path, "scope": scope,
             "registered_events": len(enabled_events), "enabled_events": enabled_events,
@@ -411,14 +358,9 @@ def _doctor_report(snapshot: RuntimeSnapshot, agents: tuple, global_: bool, cwd:
 
 def _assemble_doctor_report(snapshot: RuntimeSnapshot, registrations: list[dict]) -> tuple[dict, int]:
     """Combine sanitized runtime facts and registration inspections, without I/O."""
-    report = {
-        "schema_version": 1, "status": "healthy", "package": dict(snapshot.package),
-        "detected_agent": snapshot.detected_agent, "hook_schema_version": snapshot.hook_schema_version,
-        "registrations": registrations, "privacy": dict(snapshot.privacy),
-        "exporter": dict(snapshot.exporter), "state": _pending_state_summary(snapshot),
-        "configuration_sources": dict(snapshot.policy_sources),
-        "recent_delivery_failures": [dict(failure) for failure in snapshot.recent_delivery_failures],
-    }
+    report = snapshot.to_dict()
+    report.update(schema_version=1, status="healthy", registrations=registrations,
+                  configuration_sources=report.pop("policy_sources"))
     warnings = []
     if not any(item["registered_events"] for item in registrations):
         warnings.append("no requested agent hooks are registered")
@@ -539,7 +481,7 @@ def _doctor_human_lines(report: dict) -> list[str]:
 @cli.command("doctor")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(list(_SUPPORTED_AGENTS)),
+    type=click.Choice(list(SUPPORTED_AGENTS)),
     multiple=True,
     help="Agent to inspect. Omit to inspect all.",
 )
@@ -571,7 +513,7 @@ def doctor_cmd(ctx: click.Context, agents: tuple, global_: bool, cwd: str, json_
 @cli.command("diagnose")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(list(_SUPPORTED_AGENTS)),
+    type=click.Choice(list(SUPPORTED_AGENTS)),
     multiple=True,
     help="Agent to check. Omit to check all.",
 )
@@ -579,16 +521,17 @@ def doctor_cmd(ctx: click.Context, agents: tuple, global_: bool, cwd: str, json_
 @click.option("--cwd", default=".")
 def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
     """Show hook registration status for each agent."""
-    paths = _agent_config_paths(global_, cwd)
-    for agent in list(agents) or list(_SUPPORTED_AGENTS):
+    context = _registration_context(global_, cwd)
+    paths = _agent_config_paths(context)
+    for agent in list(agents) or list(SUPPORTED_AGENTS):
         path = paths[agent]
         if agent == "opencode":
-            installed = bool(_registration_inspection(agent, path).enabled_events)
+            installed = bool(registration_backend(agent, context, path=path).inspect().enabled_events)
             click.echo(f"  {'✓' if installed else '·'} [opencode] {'Plugin installed' if installed else 'Not installed'} ({path})")
         elif not os.path.exists(path):
             click.echo(f"  · [{agent}] Not found ({path})")
         else:
-            count = _registration_inspection(agent, path).handler_count
+            count = registration_backend(agent, context, path=path).inspect().handler_count
             status = f"{count} events registered" if count else "not registered"
             click.echo(f"  {'✓' if count else '·'} [{agent}] {status} ({path})")
 
@@ -596,7 +539,7 @@ def diagnose_cmd(agents: tuple, global_: bool, cwd: str) -> None:
 @cli.command("uninstall")
 @click.option(
     "--agent", "agents",
-    type=click.Choice(list(_SUPPORTED_AGENTS)),
+    type=click.Choice(list(SUPPORTED_AGENTS)),
     multiple=True,
     required=True,
 )

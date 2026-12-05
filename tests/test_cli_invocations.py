@@ -138,6 +138,8 @@ def test_doctor_consumes_snapshot_and_invocation_without_environment_translation
     assert report["hook_schema_version"] == 3
     assert report["privacy"] == dict(runtime.snapshot.privacy)
     assert report["exporter"] == dict(runtime.snapshot.exporter)
+    assert report["configuration_sources"] == dict(runtime.snapshot.policy_sources)
+    assert "policy_sources" not in report
     assert report["registrations"][0]["enabled_events"] == ["SessionStart"]
     assert "private" not in result.output
 

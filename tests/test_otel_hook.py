@@ -3178,7 +3178,7 @@ class TestSetupCodex:
         assert hooks_path.is_file()
         assert config_path.is_file()
         doc = json.loads(hooks_path.read_text())
-        assert set(hook_cli._CODEX_EVENTS).issubset(doc["hooks"])
+        assert set(hook_cli.PROVIDERS["codex"].events).issubset(doc["hooks"])
         hook = doc["hooks"]["PostToolUse"][0]["hooks"][0]
         assert hook["command"] == "otel-hook --codex"
         assert "env" not in hook

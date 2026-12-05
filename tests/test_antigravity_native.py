@@ -19,6 +19,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from tests.runtime_support import app as hook
 from otel_hooks import cli as hook_cli
+from otel_hooks.registration.catalog import PROVIDERS
+from otel_hooks.registration.formats import inspect_document
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.identity import _detect_payload_client_name, _get_event_name, _resolved_agent_engine
 from otel_hooks.parsers.antigravity import AntigravityEventAdapter
@@ -339,7 +341,7 @@ def test_native_setup_diagnose_uninstall_preserve_named_groups(tmp_path, monkeyp
         assert handlers == [{'type': 'command', 'command': 'otel-hook --antigravity'}]
     assert runner.invoke(hook_cli.cli, ['setup', *args], obj=hook).exit_code == 0
     assert json.loads(path.read_text()) == first
-    assert hook_cli._registered_hook_events('antigravity', str(path)) == sorted(NATIVE_EVENTS)
+    assert inspect_document(json.loads(path.read_text()), PROVIDERS['antigravity']).enabled_events == tuple(sorted(NATIVE_EVENTS))
     diagnosed = runner.invoke(hook_cli.cli, ['diagnose', *args], obj=hook)
     assert diagnosed.exit_code == 0
     assert '[antigravity] 6 events registered' in diagnosed.output
@@ -365,4 +367,4 @@ def test_setup_preserves_a_disabled_native_hook_group(tmp_path, monkeypatch):
     monkeypatch.setattr(hook_cli, '_resolve_hook_cmd', lambda: 'otel-hook')
     hook_cli.setup_antigravity(global_=False, cwd=str(tmp_path))
     assert json.loads(path.read_text())['opentelemetry-hooks']['enabled'] is False
-    assert hook_cli._registered_hook_events('antigravity', str(path)) == []
+    assert inspect_document(json.loads(path.read_text()), PROVIDERS['antigravity']).enabled_events == ()

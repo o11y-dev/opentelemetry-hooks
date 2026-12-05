@@ -410,7 +410,10 @@ def test_doctor_reports_enabled_log_exporter_failure(monkeypatch, isolated_state
         "registration_path",
         lambda _agent, _context: "/fixture",
     )
-    monkeypatch.setattr(hook_cli, "_registered_hook_events", lambda _agent, _path: ["Stop"])
+    from types import SimpleNamespace
+    from otel_hooks.registration.formats import RegistrationInspection
+    monkeypatch.setattr(hook_cli, "registration_backend", lambda *_args, **_kwargs: SimpleNamespace(
+        inspect=lambda: RegistrationInspection(("Stop",), 1)))
     monkeypatch.setattr(otel_hook, "_detect_ide", lambda _data: "codex")
     otel_hook._record_delivery_health("traces", True)
     otel_hook._record_delivery_health("logs", False)
