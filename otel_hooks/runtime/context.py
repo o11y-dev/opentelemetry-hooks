@@ -31,7 +31,7 @@ class RuntimePaths:
 
     @classmethod
     def resolve(cls, source_file: str, environment: Mapping[str, str]):
-        home = environment.get('IDE_OTEL_HOOK_HOME') or bootstrap.resolve_hook_home(source_file)
+        home = bootstrap._resolve_hook_home(source_file, environment)
         state = os.path.join(home, '.state')
         return cls(home, state, os.path.join(state, 'sessions'), os.path.join(state, 'batches'),
                    os.path.join(state, 'locks'), os.path.join(state, 'local_spans'),

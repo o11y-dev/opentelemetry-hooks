@@ -887,6 +887,7 @@ class RuntimeApplication:
 
         if _runtime._TRACING_INITIALIZED:
             return True
+        _runtime._bootstrap()
         if not _runtime._load_otel_modules():
             _runtime._LOGGER.error("opentelemetry-sdk not installed; tracing disabled.")
             return False
@@ -2424,7 +2425,6 @@ class RuntimeApplication:
 
     def main(self) -> int:
         _runtime = self
-        _runtime._bootstrap()
 
         started = _runtime.clock.monotonic()
         if _safe_bool(_runtime.getenv("IDE_OTEL_LOG_EVENTS", "")):

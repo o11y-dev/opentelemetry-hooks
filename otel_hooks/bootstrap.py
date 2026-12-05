@@ -26,7 +26,12 @@ def resolve_hook_home(module_file: str) -> str:
     3. The directory that contains ``module_file`` — legacy behaviour for a
        source checkout (keep its companion modules).
     """
-    explicit = os.environ.get("IDE_OTEL_HOOK_HOME", "").strip()
+    return _resolve_hook_home(module_file, os.environ)
+
+
+def _resolve_hook_home(module_file: str, environment) -> str:
+    """Resolve state paths from one application's environment snapshot."""
+    explicit = environment.get("IDE_OTEL_HOOK_HOME", "").strip()
     if explicit:
         return os.path.abspath(explicit)
 
@@ -56,11 +61,11 @@ def resolve_hook_home(module_file: str) -> str:
 
     if in_site_packages:
         if sys.platform == "win32":
-            local_data = os.environ.get("LOCALAPPDATA", "").strip() or os.path.join(
+            local_data = environment.get("LOCALAPPDATA", "").strip() or os.path.join(
                 os.path.expanduser("~"), "AppData", "Local",
             )
             return os.path.join(local_data, "opentelemetry-hooks")
-        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        xdg_data = environment.get("XDG_DATA_HOME", "").strip()
         if not xdg_data:
             xdg_data = os.path.join(os.path.expanduser("~"), ".local", "share")
         return os.path.join(xdg_data, "opentelemetry-hooks")
