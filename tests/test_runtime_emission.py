@@ -143,7 +143,7 @@ def test_local_exporter_filters_session_and_standalone_ownership(tmp_path):
     records = tuple(SpanRecord('callback', '1' * 32, digit * 16, 1, 2,
                               attributes={'o11y.client.session_id': session})
                     for digit, session in [('2', 'expected'), ('3', 'other')])
-    assert service.emit(ExportSnapshot(records)).traces_accepted
+    assert not service.emit(ExportSnapshot(records)).traces_accepted
     entries = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(entries) == 1 and entries[0]['span_id'] == '2' * 16
     service.shutdown()
@@ -178,10 +178,12 @@ def test_exporter_uses_resolved_settings_instead_of_later_process_environment(tm
         monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'authorization=ambient-only')
         monkeypatch.setenv('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT', '1')
         monkeypatch.setenv('OTEL_RESOURCE_ATTRIBUTES', 'service.name=ambient-service')
+        monkeypatch.setenv('OTEL_SDK_DISABLED', 'true')
         service = runtime(tmp_path, logs=True, environment={
             'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
             'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{server.server_port}/v1/traces',
             'OTEL_RESOURCE_ATTRIBUTES': 'service.name=resolved-service',
+            'OTEL_SDK_DISABLED': 'false',
         })
         record = SpanRecord('callback', '1' * 32, '2' * 16, 1, 2,
                             attributes={'gen_ai.request.model': 'resolved-model'},
@@ -192,7 +194,7 @@ def test_exporter_uses_resolved_settings_instead_of_later_process_environment(tm
         assert receipt.traces_accepted
         assert receipt.logs_accepted
         assert {request[0] for request in requests} == {'/v1/traces', '/v1/logs'}
-        assert all('Authorization' not in request[1] for request in requests)
+        assert all('authorization' not in {key.lower(): value for key, value in request[1].items()} for request in requests)
         requests_by_path = {request[0]: request for request in requests}
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
         exported = ExportTraceServiceRequest.FromString(requests_by_path['/v1/traces'][2])
@@ -332,4 +334,216 @@ def test_missing_optional_log_bridge_keeps_successful_traces(tmp_path, monkeypat
     assert receipt.traces_accepted and not receipt.logs_accepted
     assert len(traces.get_finished_spans()) == 1
     assert service.logger_provider is None and service.log_handler is None
+    service.shutdown()
+
+
+def test_batch_queue_eviction_is_not_a_delivery_acknowledgment(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
+    import threading
+
+    release = threading.Event()
+    exported = []
+    class Exporter:
+        def export(self, spans):
+            release.wait(2)
+            exported.extend(spans)
+            return SpanExportResult.SUCCESS
+        def shutdown(self):
+            pass
+
+    service = runtime(tmp_path)
+    service.load()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(BatchSpanProcessor(Exporter(), max_queue_size=2,
+        max_export_batch_size=2, schedule_delay_millis=60000))
+    service.trace.set_tracer_provider(provider)
+    health = []
+    service.health_sink = lambda *args: health.append(args)
+    flush = service._flush_signal
+    def release_then_flush(*args, **kwargs):
+        release.set()
+        return flush(*args, **kwargs)
+    monkeypatch.setattr(service, '_flush_signal', release_then_flush)
+    service.enable_file(str(tmp_path / 'complete-local.jsonl'))
+    records = tuple(SpanRecord('callback', '1' * 32, f'{index:016x}', index, index + 1) for index in range(1, 9))
+    receipt = service.emit(ExportSnapshot(records))
+    assert len(exported) < len(records)
+    assert len((tmp_path / 'complete-local.jsonl').read_text().splitlines()) == len(records)
+    assert not receipt.traces_accepted
+    assert health[-1][:2] == ('traces', False)
+    assert set(receipt.exported_span_ids) == {f'{span.context.span_id:016x}' for span in exported}
+    provider.shutdown()
+    recovered_provider = TracerProvider(id_generator=PersistedIdGenerator())
+    recovered_provider.add_span_processor(SimpleSpanProcessor(Exporter()))
+    service.trace.set_tracer_provider(recovered_provider)
+    recovered = service.emit(ExportSnapshot(records))
+    assert recovered.traces_accepted
+    assert recovered.attempted_span_ids == receipt.attempted_span_ids
+    service.shutdown()
+
+
+def test_unprocessed_record_is_not_accepted_by_a_bare_file_only_provider(tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider
+    service = runtime(tmp_path)
+    service.load()
+    service.trace.set_tracer_provider(TracerProvider(id_generator=PersistedIdGenerator()))
+    record = SpanRecord('callback', '1' * 32, '2' * 16, 1, 2,
+                        attributes={'o11y.client.session_id': 's'})
+    assert not service.emit(ExportSnapshot((record,))).traces_accepted
+    service.enable_file(str(tmp_path / 'spans.jsonl'), expected_session_key='s')
+    accepted = service.emit(ExportSnapshot((record,)))
+    assert accepted.traces_accepted and accepted.exported_span_ids == ('2' * 16,)
+    service.shutdown()
+
+
+def test_intentional_sampler_drop_is_distinct_from_missing_delivery(tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider, sampling
+    service = runtime(tmp_path)
+    service.load()
+    service.trace.set_tracer_provider(TracerProvider(id_generator=PersistedIdGenerator(), sampler=sampling.ALWAYS_OFF))
+    receipt = service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),)))
+    assert receipt.traces_accepted
+    assert receipt.exported_span_ids == ()
+    assert receipt.sampled_out_span_ids == ('2' * 16,)
+    assert receipt.suppressed_span_ids == ()
+    service.shutdown()
+
+
+def test_disabled_policy_is_suppressed_and_enabled_policy_ignores_ambient_disable(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    snapshot = ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),))
+    monkeypatch.setenv('OTEL_SDK_DISABLED', 'true')
+    enabled = runtime(tmp_path / 'enabled', environment={'OTEL_SDK_DISABLED': 'false'})
+    enabled.load()
+    exported = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(SimpleSpanProcessor(exported))
+    enabled.trace.set_tracer_provider(provider)
+    receipt = enabled.emit(snapshot)
+    assert receipt.traces_accepted and len(exported.get_finished_spans()) == 1
+    assert receipt.span_contexts['2' * 16].trace_id == '1' * 32
+    monkeypatch.setenv('OTEL_SDK_DISABLED', 'false')
+    disabled = runtime(tmp_path / 'disabled', environment={'OTEL_SDK_DISABLED': 'true'})
+    suppressed = disabled.emit(snapshot)
+    assert suppressed.traces_accepted
+    assert suppressed.suppressed_span_ids == ('2' * 16,)
+    assert suppressed.exported_span_ids == ()
+    assert disabled.initialize({'service.name': 'disabled'})
+    assert not disabled.trace.get_tracer('disabled').start_span('never-export').is_recording()
+    disabled.shutdown()
+    enabled.shutdown()
+
+
+def test_bridge_runtime_error_is_contained_and_partial_logger_is_released(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from otel_hooks.runtime import emission
+
+    class BrokenBridge:
+        def __init__(self, **kwargs):
+            raise RuntimeError('bridge initialization failed')
+    monkeypatch.setattr(emission, 'get_logging_handler', lambda: BrokenBridge)
+    service = runtime(tmp_path, logs=True)
+    service.load()
+    traces = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(SimpleSpanProcessor(traces))
+    service.trace.set_tracer_provider(provider)
+    receipt = service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2,
+        event_name='Stop', log_body={'result': 'done'}),)))
+    assert receipt.traces_accepted and not receipt.logs_accepted
+    assert service.logger_provider is None and service.log_handler is None
+    assert len(traces.get_finished_spans()) == 1
+    service.shutdown()
+
+
+def test_resource_attribute_values_preserve_sdk_percent_decoding(tmp_path):
+    service = runtime(tmp_path, environment={'OTEL_RESOURCE_ATTRIBUTES': 'service.name=resolved%20service,custom=a%2Cb%3Dc'})
+    resource = service._resource({})
+    assert resource.attributes['service.name'] == 'resolved service'
+    assert resource.attributes['custom'] == 'a,b=c'
+
+
+def test_interleaved_http_instances_isolate_signal_header_fallback_and_ambient_credentials(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import requests.sessions
+
+    captured = []
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            captured.append((self.path, {key.lower(): value for key, value in self.headers.items()}))
+            self.send_response(200)
+            self.end_headers()
+        def log_message(self, *args):
+            pass
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    services = []
+    try:
+        monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
+        monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'authorization=ambient')
+        monkeypatch.setattr(requests.sessions, 'get_netrc_auth', lambda *args, **kwargs: ('ambient-user', 'ambient-password'))
+        base = f'http://127.0.0.1:{server.server_port}'
+        for label, headers in [('one', {'OTEL_EXPORTER_OTLP_HEADERS': '', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS': 'authorization=instance-one'}),
+                               ('two', {'OTEL_EXPORTER_OTLP_HEADERS': 'Authorization=instance-two'}),
+                               ('empty', {})]:
+            service = runtime(tmp_path / label, environment={'OTEL_EXPORTER_OTLP_PROTOCOL': 'http/protobuf',
+                'OTEL_EXPORTER_OTLP_ENDPOINT': base + '/' + label, **headers})
+            assert service.initialize({'service.name': label}, disable_batch=True)
+            services.append(service)
+        monkeypatch.setenv('OTEL_EXPORTER_OTLP_HEADERS', 'authorization=ambient-later')
+        snapshot = ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),))
+        for service in reversed(services):
+            assert service.emit(snapshot).traces_accepted
+        by_path = dict(captured)
+        assert by_path['/one'].get('authorization') == 'instance-one'
+        assert by_path['/two'].get('authorization') == 'instance-two'
+        assert 'authorization' not in by_path['/empty']
+    finally:
+        for service in services:
+            service.shutdown()
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
+def test_child_first_snapshot_uses_actual_parent_sampling_context(tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider, sampling
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    service = runtime(tmp_path)
+    service.load()
+    exported = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator(), sampler=sampling.ParentBased(sampling.ALWAYS_OFF))
+    provider.add_span_processor(SimpleSpanProcessor(exported))
+    service.trace.set_tracer_provider(provider)
+    records = (SpanRecord('child', '1' * 32, '2' * 16, 2, 3, parent_span_id='3' * 16),
+               SpanRecord('parent', '1' * 32, '3' * 16, 1, 4))
+    receipt = service.emit(ExportSnapshot(records))
+    assert receipt.traces_accepted
+    assert exported.get_finished_spans() == ()
+    assert set(receipt.sampled_out_span_ids) == {'2' * 16, '3' * 16}
+    assert receipt.span_contexts['2' * 16].trace_flags == 0
+    assert receipt.span_contexts['3' * 16].trace_flags == 0
+    service.shutdown()
+
+
+def test_intentional_sampler_drop_can_retire_after_flush_budget_expires(tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider, sampling
+    import time
+    service = runtime(tmp_path)
+    service.load()
+    service.trace.set_tracer_provider(TracerProvider(id_generator=PersistedIdGenerator(), sampler=sampling.ALWAYS_OFF))
+    receipt = service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2),)),
+                           budget=SimpleNamespace(deadline=time.monotonic() - 1))
+    assert receipt.traces_accepted and receipt.sampled_out_span_ids == ('2' * 16,)
     service.shutdown()
