@@ -4,7 +4,7 @@ Callers own persistence and pass the active state lifetime and capture settings.
 """
 from dataclasses import dataclass
 import uuid
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from otel_hooks.parsers.common import _first_present, _hash_text, _normalize_mcp_event_data, _stringify
 from otel_hooks.parsers.events import _GENERATION_END_EVENTS, _MCP_EVENTS
@@ -200,10 +200,12 @@ class SubagentInvocationCorrelator:
         now_ns: int,
         *,
         ttl_seconds: int,
+        id_factory: Optional[Callable[[], str]] = None,
     ) -> None:
         self.session_ctx = session_ctx
         self.generation_key = generation_key
         self.now_ns = now_ns
+        self.id_factory = id_factory or (lambda: str(uuid.uuid4()))
         self.deduplicator = SessionEventDeduplicator(
             session_ctx, generation_key, now_ns, ttl_seconds=ttl_seconds,
         )
@@ -230,7 +232,7 @@ class SubagentInvocationCorrelator:
 
     def _start(self, prepared: dict, agent_id: Optional[str]) -> dict:
         if not agent_id:
-            agent_id = f"hook:{uuid.uuid4()}"
+            agent_id = 'hook:' + self.id_factory()
             prepared["agent_id"] = agent_id
             prepared["agent_id_source"] = "hook"
         else:
@@ -413,6 +415,7 @@ class ToolInvocationCorrelator:
         *,
         ttl_seconds: int,
         capture_content: bool,
+        id_factory: Optional[Callable[[], str]] = None,
     ) -> None:
         self.session_ctx = session_ctx
         self.ide = ide
@@ -420,6 +423,7 @@ class ToolInvocationCorrelator:
         self.now_ns = now_ns
         self.ttl_seconds = ttl_seconds
         self.capture_content = capture_content
+        self.id_factory = id_factory or (lambda: str(uuid.uuid4()))
         self.deduplicator = SessionEventDeduplicator(
             session_ctx, generation_key, now_ns, ttl_seconds=ttl_seconds,
         )
@@ -438,6 +442,7 @@ class ToolInvocationCorrelator:
                 self.generation_key,
                 self.now_ns,
                 ttl_seconds=self.ttl_seconds,
+                id_factory=self.id_factory,
             ).prepare(event_name, prepared)
             return self._decision(prepared, duplicate=duplicate)
 
@@ -480,7 +485,7 @@ class ToolInvocationCorrelator:
     def _correlate_idless_gemini_tool(self, event_name, data):
         original = data.get('_hook_original_event')
         if event_name == 'PreToolUse' and original == 'BeforeTool' and _event_tool_key(data):
-            return {**data, 'tool_use_id': 'hook:' + str(uuid.uuid4()), '_hook_tool_id_source': 'hook'}
+            return {**data, 'tool_use_id': 'hook:' + self.id_factory(), '_hook_tool_id_source': 'hook'}
         if event_name != 'PostToolUse' or original != 'AfterTool':
             return data
         _prune_session_event_state(self.session_ctx, self.now_ns, self.ttl_seconds)

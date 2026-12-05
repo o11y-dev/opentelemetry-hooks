@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import math
 import secrets
+from .event_pairs import CALLBACK_PAIRS
 
 _IDENTITIES = contextvars.ContextVar('hook_span_identity', default=None)
 
@@ -39,11 +40,7 @@ def branch(data):
             data.get('agent_id') or data.get('subagent_id') or '')
 
 
-_PAIRS = {'PreToolUse': {'PostToolUse', 'PostToolUseFailure'},
-          'BeforeShellExecution': {'AfterShellExecution'},
-          'BeforeMCPExecution': {'AfterMCPExecution'},
-          'SubagentStart': {'SubagentStop'}, 'BeforeModel': {'AfterModel'},
-          'BeforeReadFile': {'AfterReadFile'}, 'BeforeFileEdit': {'AfterFileEdit'}}
+_PAIRS = CALLBACK_PAIRS
 
 
 def boundaries(batch):

@@ -2,11 +2,9 @@
 from .timing import branch, new_span_id
 from .semconv import completed_data, scope_role, span_name
 from .parsers.events import _GENERATION_START_EVENTS
+from .event_pairs import STREAM_SCOPE_PAIRS
 
-_START_END = {'PreToolUse': {'PostToolUse', 'PostToolUseFailure'},
-              'BeforeShellExecution': {'AfterShellExecution'},
-              'BeforeMCPExecution': {'AfterMCPExecution'},
-              'SubagentStart': {'SubagentStop'}}
+_START_END = STREAM_SCOPE_PAIRS
 
 
 def active_agent_scope(state, event, data):
