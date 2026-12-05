@@ -22,6 +22,7 @@
 ### Changed
 - Separate callback preparation, lifecycle transitions, transactional state and SDK delivery behind explicit runtime services while preserving public parser and adapter interfaces.
 - Create parsers and telemetry providers per runtime, with shared registration formats and atomic persistence helpers.
+- Remove obsolete internal SDK and compatibility paths while preserving public parser interfaces, telemetry fields and registration behavior.
 - Index buffered callback timing and terminal matches once per flush, preserving branch/matching semantics while avoiding quadratic scans on long generations. Rebuild the index on every flush/retry; unusual identity values retain the existing equality-based fallback.
 - Adopt semantic schema 3 without backward aliases: reserve `gen_ai.*` for current OTel fields, move hook metadata to `o11y.*`, remove deprecated system/cache/total attributes, and name reconstructed tool/agent invocations with their semantic operation. Validate structured content against pinned upstream JSON schemas and propagate matching terminal failures to invocation spans.
 - Use one capture pipeline for every configuration; metadata-only capture and disabled hook logs are the defaults.
@@ -29,6 +30,7 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Preserve valid IPv6 exporter addresses in delivery diagnostics while omitting credentials and rejecting malformed endpoints.
 - Remove owned Windsurf and mixed Claude/Gemini registrations without losing unrelated hooks; preserve configuration permissions during updates.
 - Acknowledge only accepted records from immutable export snapshots, retaining rejected records and newer state for retry.
 - Preserve parent sampling and trace state across reconstructed callbacks, child sessions and delegation links.
