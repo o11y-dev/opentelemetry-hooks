@@ -101,22 +101,19 @@ def batch_record_key(record: dict) -> str:
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode('utf-8')).hexdigest()
 
 
-@dataclass(frozen=True, slots=True)
-class TransactionResult:
+class TransactionResult(NamedTuple):
     context: dict | None
     value: Any = None
     matched: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class BatchSnapshot:
+class BatchSnapshot(NamedTuple):
     generation_key: str
     records: tuple[dict, ...]
     consumed: frozenset[str]
 
 
-@dataclass(frozen=True, slots=True)
-class RootExportSnapshot:
+class RootExportSnapshot(NamedTuple):
     session_key: str
     filename: str
     expected_signature: ExecutionSignature
@@ -124,8 +121,7 @@ class RootExportSnapshot:
     events: tuple[dict, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class AckResult:
+class AckResult(NamedTuple):
     complete: bool
     remaining: int = 0
 
@@ -133,20 +129,17 @@ class AckResult:
         return self.complete
 
 
-@dataclass(frozen=True, slots=True)
-class ObservationOwner:
+class ObservationOwner(NamedTuple):
     context: dict
     closed: bool
 
 
-@dataclass(frozen=True, slots=True)
-class ObservationSnapshot:
+class ObservationSnapshot(NamedTuple):
     path: Path
     record: dict
 
 
-@dataclass(frozen=True, slots=True)
-class ObservationBatch:
+class ObservationBatch(NamedTuple):
     observations: tuple[ObservationSnapshot, ...]
     invalid_paths: tuple[Path, ...] = ()
 

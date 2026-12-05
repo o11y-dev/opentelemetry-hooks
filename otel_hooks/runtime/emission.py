@@ -422,11 +422,11 @@ class TelemetryRuntime:
 
     def _resource(self, attributes):
         from opentelemetry.sdk.resources import Resource
-        from importlib.metadata import version
+        from opentelemetry.sdk.version import __version__ as sdk_version
         # Resource.create runs process-global detectors. The application already
         # resolved configured resource fields into this instance's attributes.
         defaults = {'telemetry.sdk.language': 'python', 'telemetry.sdk.name': 'opentelemetry',
-                    'telemetry.sdk.version': version('opentelemetry-sdk')}
+                    'telemetry.sdk.version': sdk_version}
         # The SDK's default instance detector is process-scoped and does not
         # consult environment settings. Keep its stable identity without running
         # environment-based detectors against another application's settings.

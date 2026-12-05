@@ -128,7 +128,6 @@ from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
 from .preparation import CallbackPreparer
-from .batching import BatchPlanningServices, allocate_identity, build_generation_plan, accepted_trace_ids
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
 from .context import (HookInvocation, RuntimeContext, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
@@ -2081,6 +2080,7 @@ class RuntimeApplication:
         consumed = {self._batch_record_key(entry) for entry in batch}
         if not batch:
             return self._ack_batch_snapshot(gen_key, consumed)
+        from .batching import BatchPlanningServices, allocate_identity, build_generation_plan, accepted_trace_ids
         for entry in batch:
             entry['data'] = enrich_buffered_event(entry.get('data') or {}, session_ctx)
         identity = allocate_identity(batch, self.store.load_export_identity(gen_key), session_ctx,
