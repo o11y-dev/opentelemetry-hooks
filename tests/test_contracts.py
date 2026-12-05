@@ -443,17 +443,28 @@ def test_subagent_stop_links_to_recorded_start_context():
     assert f"{links[0].context.span_id:016x}" == "2" * 16
 
 
-def test_delivery_health_sanitizes_endpoint_and_error(monkeypatch, isolated_state):
-    monkeypatch.setenv(
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "https://user:password@collector.example.test:4318/v1/traces?token=secret",
-    )
+@pytest.mark.parametrize("endpoint,expected", [
+    ("https://user:password@collector.example.test:4318/v1/traces?token=secret",
+     "https://collector.example.test:4318"),
+    ("https://user:password@[::1]:4318/v1/traces?token=secret", "https://[::1]:4318"),
+    ("[::1]:4317", "grpc://[::1]:4317"),
+    ("https://user:password@[invalid/v1/traces?token=secret", None),
+    ("https://user:password@collector.example.test:invalid/v1/traces?token=secret", None),
+])
+def test_delivery_health_sanitizes_endpoint_and_error(monkeypatch, isolated_state, endpoint, expected):
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
     otel_hook._record_delivery_health("traces", False, RuntimeError("private failure detail"))
     health = json.loads((isolated_state / "delivery_health.json").read_text(encoding="utf-8"))
     record = health["signals"]["traces"]
-    assert record["endpoint"] == "https://collector.example.test:4318"
+    assert record["endpoint"] == expected
     assert record["last_error"]["type"] == "RuntimeError"
     assert "private failure detail" not in json.dumps(record)
+    snapshot = otel_hook.diagnostics().to_dict()
+    assert snapshot["exporter"]["endpoint"] == expected
+    assert snapshot["recent_delivery_failures"][0]["endpoint"] == expected
+    for secret in ("password", "token=secret", "private failure detail"):
+        assert secret not in json.dumps(health)
+        assert secret not in json.dumps(snapshot)
 
 
 @pytest.mark.parametrize("name,fields", [

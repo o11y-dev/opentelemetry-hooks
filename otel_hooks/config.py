@@ -15,6 +15,22 @@ _MDM_REGISTRY_PATH = r"SOFTWARE\Policies\OpenTelemetryHook"
 _SHARED_KEYS = {"OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME"}
 
 
+def sanitized_endpoint(value) -> str | None:
+    """Keep only a valid endpoint scheme and authority for delivery diagnostics."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        parsed = urllib.parse.urlsplit(value if "://" in value else "grpc://" + value)
+        if not parsed.hostname:
+            return None
+        host = "[" + parsed.hostname + "]" if ":" in parsed.hostname else parsed.hostname
+        authority = host + (":" + str(parsed.port) if parsed.port else "")
+    except ValueError:
+        return None
+    return f"{parsed.scheme}://{authority}"
+
+
 def claude_settings_paths() -> list[str]:
     if sys.platform == "darwin":
         machine = "/Library/Application Support/ClaudeCode/managed-settings.json"

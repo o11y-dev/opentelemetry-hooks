@@ -5,26 +5,11 @@ import importlib.metadata
 import os
 import re
 from typing import Mapping
-from urllib.parse import urlsplit
 
+from ..config import sanitized_endpoint
 from ..enrichment import _HOOK_SCHEMA_VERSION
 from ..parsers.common import _safe_bool
 from .context import RuntimePaths, RuntimeSettings, RuntimeSnapshot
-
-
-def sanitized_endpoint(value) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    value = value.strip()
-    parsed = urlsplit(value if "://" in value else "grpc://" + value)
-    if not parsed.hostname:
-        return None
-    host = "[" + parsed.hostname + "]" if ":" in parsed.hostname else parsed.hostname
-    try:
-        authority = host + (":" + str(parsed.port) if parsed.port else "")
-    except ValueError:
-        return None
-    return f"{parsed.scheme}://{authority}"
 
 
 def _executable(environment: Mapping[str, str]) -> str | None:

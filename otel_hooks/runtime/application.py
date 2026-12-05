@@ -10,7 +10,6 @@ import random
 import re
 import sys
 import time
-import urllib.parse
 from dataclasses import replace
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -38,7 +37,7 @@ from otel_hooks.capture import CapturePolicy
 from otel_hooks.config import (
     environment_settings, merge_settings, shared_claude_settings, export_enforced,
     _coerce_env_value, _load_mdm_config_macos, _load_mdm_config_windows,
-    _load_json_config, _parse_resource_attributes,
+    _load_json_config, _parse_resource_attributes, sanitized_endpoint,
 )
 from otel_hooks.events import (
     _GENERATION_START_EVENTS, _GENERATION_END_EVENTS, _TRACE_ID_RE, _SPAN_ID_RE,
@@ -62,7 +61,7 @@ from ..model_identity import ModelIdentityResolver
 from ..payloads import lower_or_none as _lower_or_none
 from ..identity import ClientIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
-from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
+from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, new_generation, active_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink
 from .preparation import CallbackPreparer
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
@@ -648,31 +647,13 @@ class RuntimeApplication:
         _runtime._LOCK_DIR = os.path.join(policy_dir, "locks")
 
 
-    def _sanitized_exporter_endpoint(self, endpoint: Optional[str]) -> Optional[str]:
-        _runtime = self
-        if not isinstance(endpoint, str) or not endpoint.strip():
-            return None
-        value = endpoint.strip()
-        parsed = urllib.parse.urlsplit(value if "://" in value else f"grpc://{value}")
-        if not parsed.hostname:
-            return None
-        scheme = parsed.scheme if "://" in value else "grpc"
-        authority = parsed.hostname
-        try:
-            if parsed.port:
-                authority = f"{authority}:{parsed.port}"
-        except ValueError:
-            return None
-        return f"{scheme}://{authority}"
-
-
     def _load_delivery_health(self) -> dict:
         return self.store.load_delivery_health()
 
 
     def _record_delivery_health(self, signal: str, success: bool, error: Optional[BaseException] = None) -> None:
         endpoint = self._derive_logs_endpoint() if signal == 'logs' else self.getenv('OTEL_EXPORTER_OTLP_ENDPOINT')
-        self.store.record_delivery_health(signal, success, endpoint=self._sanitized_exporter_endpoint(endpoint), error=error)
+        self.store.record_delivery_health(signal, success, endpoint=sanitized_endpoint(endpoint), error=error)
 
 
     def _hook_distro_attributes(self) -> dict:
@@ -929,20 +910,8 @@ class RuntimeApplication:
         return str(self.store.session_path(session_key))
 
 
-    def _closed_session_path(self, session_key, ide):
-        return str(self.store.closed_session_path(session_key, ide))
-
-
-    def _closed_root_identity(self, context):
-        return self.store.closed_root_identity(context)
-
-
     def _load_closed_session(self, session_key, ide):
         return self.store.load_closed_session(session_key, ide)
-
-
-    def _remember_closed_session(self, session_key, context):
-        self.store.remember_closed_session(session_key, context)
 
 
     def _queue_closed_session_observation(self, session_key, ide, context, event, data):
@@ -1239,10 +1208,6 @@ class RuntimeApplication:
         self.store.clear_session(session_key)
 
 
-    def _remember_pending_generation(self, session_ctx: dict, gen_key: str, *, make_current: bool = True) -> str:
-        return remember_generation(session_ctx, gen_key, make_current=make_current)
-
-
     def _new_generation_key(self, session_key: str, session_ctx: dict) -> str:
         return new_generation(session_key, session_ctx)
 
@@ -1323,14 +1288,6 @@ class RuntimeApplication:
         return str(self.store.local_span_path(session_key))
 
 
-    def _batch_path(self, key: str) -> str:
-        return str(self.store.batch_path(key))
-
-
-    def _batch_lock_path(self, key: str) -> str:
-        return str(self.store.batch_lock_path(key))
-
-
     def _append_batch_event(self, key: str, event_name: str, data: dict) -> None:
         self.store.append_batch(key, event_name, data)
 
@@ -1351,10 +1308,6 @@ class RuntimeApplication:
         return active_generation(state, event, data)
 
 
-    def _batch_generation_owner(self, state, event, data):
-        return batch_generation(state, event, data)
-
-
     def _install_batch_handoff(self, state, gen_key, deferred, now, identity):
         _runtime = self
         defer_batch_scopes(state, gen_key, deferred, now)
@@ -1370,18 +1323,6 @@ class RuntimeApplication:
 
     def _clear_batch_events(self, key: str) -> None:
         self.store.clear_batch(key)
-
-
-    def _defer_finalizing_callback(self, session_key, session_ctx, event_name, data):
-        _runtime = self
-        if not session_ctx.get('finalizing'):
-            return None
-        # A callback without evidence of a new execution is still an observation.
-        # Keep it on the old root's journal rather than labeling it a duplicate or
-        # mutating an already attempted generation's identities and timestamps.
-        _runtime._append_batch_event(f'{session_key}_session', event_name, data)
-        session_ctx['observation_revision'] = session_ctx.get('observation_revision', 0) + 1
-        return BufferedEventDecision(None, {**data, '_hook_deferred_callback': True})
 
 
     def _update_callback_context(self, session_key, event_name, data, ide, expected_context, mutate):
