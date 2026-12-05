@@ -97,6 +97,19 @@ def test_copied_context_cannot_claim_legacy_alias_reentry(store):
         assert store.generation_lock_path('x').exists()
 
 
+def test_copied_context_does_not_keep_a_released_batch_ordering_guard(store):
+    with store.batch_lock('g'):
+        inherited = copy_context()
+    assert not store.batch_lock_path('g').exists()
+    def acquire_after_release():
+        with store.session_lock('s'):
+            assert store.session_lock_path('s').exists()
+            assert store._held_domains.get() == ('session',)
+        assert store._held_domains.get() == ()
+    inherited.run(acquire_after_release)
+    assert not store.session_lock_path('s').exists()
+
+
 def test_other_thread_cannot_claim_legacy_alias_reentry(store):
     store.settings = replace(store.settings, lock_timeout_seconds=0.01)
     with store.generation_lock('x'):
@@ -402,3 +415,50 @@ def test_stale_record_recursion_failure_does_not_abort_other_candidates(store, m
     monkeypatch.setattr(json, 'load', recursive_read)
     assert store.stale_sessions() == [(store.session_path('valid'), store.load_session('valid'))]
     assert bad.exists()
+
+
+def test_stale_decode_budget_bounds_a_malformed_backlog(store, monkeypatch):
+    store.settings = StoreSettings(ttl_seconds=10, stale_flush_session_limit=1)
+    store.write_session('valid', context(session_id='valid'))
+    for index in range(50):
+        path = store.session_path(f'bad-{index}')
+        path.write_text('[1]')
+        os.utime(path, (index + 1, index + 1))
+    os.utime(store.session_path('valid'), (100, 100))
+    original_load = json.load
+    reads = []
+    def count_reads(stream, *args, **kwargs):
+        reads.append(Path(stream.name))
+        return original_load(stream, *args, **kwargs)
+    monkeypatch.setattr(json, 'load', count_reads)
+    store.stale_sessions()
+    assert len(reads) <= 16
+    assert len(list(Path(store.paths.session_dir).glob('bad-*.json'))) == 50
+
+
+@pytest.mark.parametrize('empty', ['null', 'false', '0', '[]', '""', '{}'])
+def test_empty_stale_documents_keep_baseline_cleanup_behavior(store, empty):
+    store.settings = StoreSettings(ttl_seconds=10, stale_flush_session_limit=1)
+    store.write_session('valid', context(session_id='valid'))
+    path = store.session_path('empty')
+    path.write_text(empty)
+    os.utime(path, (1, 1))
+    os.utime(store.session_path('valid'), (2, 2))
+    assert store.stale_sessions()[0][0] == store.session_path('valid')
+    assert not path.exists()
+
+
+def test_recent_probe_window_does_not_starve_an_old_valid_session(store, monkeypatch):
+    store.settings = StoreSettings(ttl_seconds=10, stale_flush_session_limit=1)
+    for index in range(16):
+        store.write_session(f'recent-{index}', context(session_id=f'recent-{index}'))
+    store.write_session('old', context(session_id='old'))
+    os.utime(store.session_path('old'), (1, 1))
+    original_load = json.load
+    reads = []
+    def count_reads(stream, *args, **kwargs):
+        reads.append(Path(stream.name))
+        return original_load(stream, *args, **kwargs)
+    monkeypatch.setattr(json, 'load', count_reads)
+    assert store.stale_sessions()[0][0] == store.session_path('old')
+    assert len(reads) == 17

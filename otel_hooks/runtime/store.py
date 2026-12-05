@@ -31,6 +31,7 @@ class _LockHold:
     thread_id: int
     probe: ContextVar
     token: Any
+    active: bool = True
 
     @classmethod
     def create(cls, path: str, domain: str):
@@ -38,7 +39,7 @@ class _LockHold:
         return cls(path, domain, os.getpid(), threading.get_ident(), probe, probe.set(True))
 
     def same_execution(self) -> bool:
-        return self.pid == os.getpid() and self.thread_id == threading.get_ident()
+        return self.active and self.pid == os.getpid() and self.thread_id == threading.get_ident()
 
     def same_context(self) -> bool:
         # A copied Context inherits ContextVar values, but it cannot reset a
@@ -209,9 +210,9 @@ class FileSessionStore:
         hold a generation/finalization serialization lock, but not session or
         batch locks while performing network I/O.
         """
-        held = self._held_domains.get()
         ownership = _HELD_LOCKS.get()
         execution_holds = [item for item in ownership if item.same_execution()]
+        held = tuple(item.domain for item in execution_holds)
         if domain == 'session' and any(item.domain == 'batch' for item in execution_holds):
             raise RuntimeError('session lock cannot be acquired inside a batch lock')
         path = Path(path)
@@ -248,8 +249,10 @@ class FileSessionStore:
         try:
             yield
         finally:
+            owner.active = False
             self._held_domains.reset(token)
             _HELD_LOCKS.reset(ownership_token)
+            self._held_domains.set(tuple(item.domain for item in _HELD_LOCKS.get() if item.same_execution()))
             owner.probe.reset(owner.token)
             if fd is not None:
                 try:
@@ -688,7 +691,13 @@ class FileSessionStore:
                     continue
 
     def stale_sessions(self) -> list[tuple[Path, dict]]:
-        """Return bounded finalization candidates without emitting or deleting."""
+        """Bound both selected sessions and decoding work during maintenance.
+
+        Preserve the sixteen-record recent retry window, then decode at most
+        max(16, session limit) stale records. Malformed backlogs cannot turn one
+        callback into unbounded JSON parsing. Empty documents retain the
+        existing cleanup behavior; malformed nonempty documents are retained.
+        """
         if self.settings.ttl_seconds <= 0 or self.settings.stale_flush_session_limit <= 0:
             return []
         directory = Path(self.paths.session_dir)
@@ -714,17 +723,22 @@ class FileSessionStore:
                 continue
         candidates = sorted(ready) + [(mtime, path, None) for mtime, path in sorted(stale)]
         result = []
+        stale_probes = 0
+        stale_probe_limit = max(16, self.settings.stale_flush_session_limit)
         for _mtime, path, context in candidates:
             if len(result) >= self.settings.stale_flush_session_limit:
                 break
             try:
                 if context is None:
+                    if stale_probes >= stale_probe_limit:
+                        break
+                    stale_probes += 1
                     with path.open(encoding='utf-8') as stream:
                         context = json.load(stream)
-                if not isinstance(context, dict):
-                    continue
                 if not context:
                     path.unlink()
+                    continue
+                if not isinstance(context, dict):
                     continue
                 key = context.get('session_id')
                 if not isinstance(key, str) or not key:
