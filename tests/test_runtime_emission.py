@@ -762,3 +762,20 @@ def test_grpc_headers_preserve_common_or_signal_fallback_without_http_merging(tm
         'OTEL_EXPORTER_OTLP_HEADERS': '', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS': 'signal=value'})
     signal._exporter('traces', 'grpc').shutdown()
     assert captured == [{'common': 'value'}, {'signal': 'value'}]
+
+
+def test_snapshot_no_proxy_respects_dns_label_boundaries_and_ports():
+    from otel_hooks.runtime.emission import _proxy_settings
+    proxy = {'https': 'http://snapshot-proxy:3128'}
+    for no_proxy, bypassed, proxied in (
+        ('example.com', ['example.com', 'child.example.com', 'example.com:443', 'child.example.com:443'],
+         ['notexample.com', 'notexample.com:443', 'example.com.attacker.test']),
+        ('example.com:443', ['example.com:443', 'child.example.com:443'],
+         ['notexample.com:443', 'example.com:444', 'child.example.com:444']),
+        ('.example.com', ['example.com', 'child.example.com'], ['notexample.com']),
+    ):
+        environment = {'HTTPS_PROXY': proxy['https'], 'NO_PROXY': no_proxy}
+        for authority in bypassed:
+            assert _proxy_settings(environment, 'https://' + authority + '/v1/traces') == {}, (no_proxy, authority)
+        for authority in proxied:
+            assert _proxy_settings(environment, 'https://' + authority + '/v1/traces') == proxy, (no_proxy, authority)

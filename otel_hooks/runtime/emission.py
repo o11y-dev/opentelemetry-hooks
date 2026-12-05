@@ -75,8 +75,14 @@ def _proxy_settings(environment, endpoint):
                 pass
             if hostname == pattern:
                 return {}
-        elif hostname.endswith(pattern) or (parsed.netloc and parsed.netloc.endswith(pattern)):
-            return {}
+        else:
+            host = pattern.lstrip('.')
+            host_with_port = hostname + (f':{parsed.port}' if parsed.port else '')
+            if hostname == host or host_with_port == host:
+                return {}
+            suffix = '.' + host
+            if hostname.endswith(suffix) or host_with_port.endswith(suffix):
+                return {}
     if proxy_bypass_environment(parsed.netloc, {'no': bypass}):
         return {}
     return {key: value for key, value in proxies.items() if key != 'no'}
