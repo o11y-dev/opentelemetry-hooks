@@ -637,10 +637,10 @@ class TelemetryRuntime:
             return True
         except Exception as error:
             if isinstance(error, ImportError):
-                logging.getLogger(__name__).warning(
+                _LOGGER.warning(
                     'OTel log export unavailable; install opentelemetry-hooks[logs] (%s)', type(error).__name__)
             else:
-                logging.getLogger(__name__).warning('OTel log export unavailable (%s)', type(error).__name__)
+                _LOGGER.warning('OTel log export unavailable (%s)', type(error).__name__)
             self.logger_provider = self.log_handler = None
             self.failures.add('logs')
             self.record_health('logs', False, error)
