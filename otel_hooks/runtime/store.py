@@ -144,23 +144,6 @@ class ObservationBatch(NamedTuple):
     invalid_paths: tuple[Path, ...] = ()
 
 
-class SessionStore(Protocol):
-    def load_session(self, session_key: str | None) -> dict | None: ...
-    def transact_session(self, session_key: str, transition: Callable[[dict], Any], *,
-                         expected_owner: ExecutionOwner | tuple | None = None) -> TransactionResult: ...
-    def append_batch(self, generation_key: str, event: str, data: dict) -> dict: ...
-    def snapshot_batch(self, generation_key: str, session_context: dict | None = None) -> BatchSnapshot: ...
-    def ack_batch(self, snapshot: BatchSnapshot, *, retire: bool = False) -> AckResult: ...
-    def snapshot_root(self, session_key: str, context: dict,
-                      expected: ExecutionSignature | tuple) -> RootExportSnapshot | None: ...
-    def ack_root(self, snapshot: RootExportSnapshot) -> AckResult: ...
-    def observe(self, session_key: str, ide: str, event: str, data: dict,
-                initial_context: dict | None, new_context_factory: Callable[[], dict]) -> ObservationOwner: ...
-    def queue_observation(self, record: dict) -> ObservationSnapshot: ...
-    def load_export_identity(self, generation_key: str) -> dict | None: ...
-    def save_export_identity(self, generation_key: str, identity: dict) -> None: ...
-
-
 class FileSessionStore:
     """Own file transactions, lock domains and exact-snapshot acknowledgment."""
 
@@ -170,7 +153,6 @@ class FileSessionStore:
         self.settings = settings or StoreSettings()
         self.clock = clock
         self.span_id_factory = span_id_factory
-        self._held_domains = ContextVar(f'state_locks_{id(self)}', default=())
 
     @staticmethod
     def _safe_key(key: str) -> str:
@@ -207,7 +189,6 @@ class FileSessionStore:
         """
         ownership = _HELD_LOCKS.get()
         execution_holds = [item for item in ownership if item.same_execution()]
-        held = tuple(item.domain for item in execution_holds)
         if domain == 'session' and any(item.domain == 'batch' for item in execution_holds):
             raise RuntimeError('session lock cannot be acquired inside a batch lock')
         path = Path(path)
@@ -240,16 +221,11 @@ class FileSessionStore:
                 self.clock.sleep(0.01)
         owner = _LockHold.create(physical_path, domain)
         ownership_token = _HELD_LOCKS.set((*ownership, owner))
-        token = self._held_domains.set((*held, domain))
         try:
             yield
         finally:
             owner.active = False
-            self._held_domains.reset(token)
             _HELD_LOCKS.reset(ownership_token)
-            active_domains = tuple(item.domain for item in _HELD_LOCKS.get() if item.same_execution())
-            if self._held_domains.get() != active_domains:
-                self._held_domains.set(active_domains)
             owner.probe.reset(owner.token)
             if fd is not None:
                 try:

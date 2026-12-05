@@ -81,9 +81,12 @@ def test_known_legacy_lock_alias_reentry_holds_outer_file(store, outer, key):
         assert path.exists()
         with store.session_lock(key):
             assert path.exists()
-            assert store._held_domains.get() == (outer, 'session')
+            with pytest.raises(RuntimeError, match='same state lock domain'):
+                with store.session_lock(key):
+                    pytest.fail('recursive session lock entered')
         assert path.exists()
-        assert store._held_domains.get() == (outer,)
+        with store.session_lock(key):
+            assert path.exists()
     assert not path.exists()
 
 
@@ -114,8 +117,14 @@ def test_copied_context_does_not_keep_a_released_batch_ordering_guard(store):
     def acquire_after_release():
         with store.session_lock('s'):
             assert store.session_lock_path('s').exists()
-            assert store._held_domains.get() == ('session',)
-        assert store._held_domains.get() == ()
+            with pytest.raises(RuntimeError, match='same state lock domain'):
+                with store.session_lock('s'):
+                    pytest.fail('recursive session lock entered')
+        assert not store.session_lock_path('s').exists()
+        with store.batch_lock('g'):
+            with pytest.raises(RuntimeError, match='session lock'):
+                with store.session_lock('s'):
+                    pytest.fail('reverse lock ordering entered')
     inherited.run(acquire_after_release)
     assert not store.session_lock_path('s').exists()
 
