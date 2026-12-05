@@ -280,6 +280,17 @@ def test_gemini_observed_start_or_prompt_reopens_a_completed_session(
     _assert_no_pending_session(root)
 
 
+def _assert_stable_logical_span(spans):
+    assert spans
+    first = spans[0]
+    for span in spans:
+        assert span.context == first.context
+        assert span.parent == first.parent
+        assert (span.start_time, span.end_time) == (first.start_time, first.end_time)
+        assert dict(span.attributes) == dict(first.attributes)
+    return first
+
+
 def test_concurrent_native_gemini_ends_preserve_both_observations_without_new_roots(
     runtime, native_gemini_logs, monkeypatch,
 ):
@@ -305,16 +316,33 @@ def test_concurrent_native_gemini_ends_preserve_both_observations_without_new_ro
         outcomes = [pool.submit(observe_end, timestamp) for timestamp in (40, 50)]
         assert [outcome.result(timeout=10) for outcome in outcomes] == [0, 0]
     sessions = by_role(exporter, 'session')
-    assert len(sessions) == 1
+    # A journal append during export can require another delivery attempt of the
+    # same committed root and callbacks. Their identities and facts stay frozen.
+    session = _assert_stable_logical_span(sessions)
     callbacks = _gemini_end_callbacks(exporter)
-    assert len(callbacks) == 2
+    grouped = {}
+    for span in callbacks:
+        grouped.setdefault((span.context.trace_id, span.context.span_id), []).append(span)
+    assert len(grouped) == 2
+    for attempts in grouped.values():
+        _assert_stable_logical_span(attempts)
     assert {span.start_time for span in callbacks} == {40, 50}
-    assert {span.context.trace_id for span in callbacks} == {sessions[0].context.trace_id}
+    assert {span.context.trace_id for span in callbacks} == {session.context.trace_id}
+    event_ids = {span.attributes['o11y.client.hook.event_id'] for span in callbacks}
+    assert len(event_ids) == 2
+    assert len({(span.attributes['o11y.client.hook.event_id'], span.start_time) for span in callbacks}) == 2
     logs = _gemini_end_logs(native_gemini_logs)
-    assert len(logs) == 2
-    assert {record.attributes['o11y.client.hook.event_id'] for record in logs} == {
-        span.attributes['o11y.client.hook.event_id'] for span in callbacks
-    }
+    assert {record.attributes['o11y.client.hook.event_id'] for record in logs} == event_ids
+    assert {(record.trace_id, record.span_id) for record in logs} == set(grouped)
+    for identity, attempts in grouped.items():
+        matching = [record for record in logs if (record.trace_id, record.span_id) == identity]
+        first = matching[0]
+        assert first.attributes['o11y.client.hook.event_id'] == attempts[0].attributes['o11y.client.hook.event_id']
+        assert first.body['timestamp_ns'] == attempts[0].start_time
+        for record in matching:
+            assert (record.timestamp, record.observed_timestamp) == (first.timestamp, first.observed_timestamp)
+            assert record.body == first.body
+            assert dict(record.attributes) == dict(first.attributes)
     _assert_no_pending_session(root)
 
 
@@ -377,7 +405,7 @@ def test_gemini_end_appended_after_root_snapshot_survives_earlier_acknowledgemen
         assert first.result(timeout=10) == second.result(timeout=10) == 0
 
     sessions = by_role(exporter, 'session')
-    assert len({(span.context.trace_id, span.context.span_id) for span in sessions}) == 1
+    _assert_stable_logical_span(sessions)
     assert {(span.start_time, span.end_time) for span in sessions} == {(10, 40)}
     callbacks = _gemini_end_callbacks(exporter)
     assert {span.start_time for span in callbacks} == {40, 50}
