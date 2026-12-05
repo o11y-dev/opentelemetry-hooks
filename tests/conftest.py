@@ -11,14 +11,15 @@ from tests import runtime_support
 
 
 @pytest.fixture(autouse=True)
-def runtime_app(monkeypatch):
+def runtime_app(monkeypatch, tmp_path):
     """Provide one isolated application to the runtime contract fixtures per test.
 
     Runtime tests import this fixture's application rather than patching the
     compatibility module. Environment edits are explicit inputs to that test
     application; configuration resolved by it never writes process settings.
     """
-    current = RuntimeApplication(source_file=runtime_support.SOURCE_FILE, environment=dict(os.environ))
+    environment = {**os.environ, 'IDE_OTEL_HOOK_HOME': str(tmp_path / 'hook-home')}
+    current = RuntimeApplication(source_file=runtime_support.SOURCE_FILE, environment=environment)
     current.__file__ = runtime_support.SOURCE_FILE
     monkeypatch.setattr(runtime_support, 'app', current)
     for name, module in tuple(sys.modules.items()):
@@ -29,6 +30,7 @@ def runtime_app(monkeypatch):
                 monkeypatch.setattr(module, alias, current)
 
     def settings_from_environment():
+        current._input_environment = dict(current.environment)
         current.context = replace(current.context, settings=replace(
             current.context.settings, environment=current.environment,
             text_preview_max_chars=preview_limit(current.environment),
@@ -54,6 +56,7 @@ def runtime_app(monkeypatch):
     def main():
         # Tests using patch.dict provide a fresh invocation environment too.
         current.environment = dict(os.environ)
+        current.environment.setdefault('IDE_OTEL_HOOK_HOME', current._HOOK_DIR)
         settings_from_environment()
         return original_main()
 

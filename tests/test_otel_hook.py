@@ -1,5 +1,5 @@
 """Meaningful tests for otel_hook.py — focused on core logic, not too many."""
-from tests.runtime_support import set_trace_delivery
+from tests.runtime_support import set_trace_delivery, use_trace_provider, use_tracer
 
 import contextlib
 import hashlib
@@ -1495,31 +1495,25 @@ class TestCrossAgentBatchLifecycle:
         monkeypatch.setattr(otel_hook, "_event_parent_trace_context", lambda *_args: None)
         monkeypatch.setattr(otel_hook, "_emit_stdout_response", lambda *_args, **_kwargs: None)
 
-        span = mock.MagicMock()
-        span_context = mock.MagicMock()
-        span_context.__enter__.return_value = span
-        span_context.__exit__.return_value = False
-        tracer = mock.MagicMock()
-        tracer.start_as_current_span.return_value = span_context
-        trace_api = mock.MagicMock()
-        trace_api.get_tracer.return_value = tracer
-        monkeypatch.setattr(otel_hook, "trace", trace_api)
-        monkeypatch.setattr(otel_hook, "SpanKind", mock.MagicMock(INTERNAL="internal"))
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from otel_hooks.timing import PersistedIdGenerator
 
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider(id_generator=PersistedIdGenerator())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        use_trace_provider(otel_hook, provider)
+        use_tracer(otel_hook, provider.get_tracer('cursor-correlation'))
         emitted = []
-        logged = []
-        monkeypatch.setattr(
-            otel_hook,
-            "_populate_span",
-            lambda _span, event_name, data, *_args, **_kwargs: emitted.append(
-                (event_name, dict(data))
-            ),
-        )
-        monkeypatch.setattr(
-            otel_hook,
-            "_emit_event_log",
-            lambda event_name, data, *_args: logged.append((event_name, dict(data))),
-        )
+        original_prepare = otel_hook._prepare_span_record
+
+        def prepare_record(**fields):
+            if fields.get('role', 'callback') == 'callback' and not fields.get('scope_only'):
+                emitted.append((fields['event_name'], dict(fields['data'])))
+            return original_prepare(**fields)
+
+        monkeypatch.setattr(otel_hook, '_prepare_span_record', prepare_record)
 
         payloads = [
             {
@@ -1574,7 +1568,9 @@ class TestCrossAgentBatchLifecycle:
             "AfterMCPExecution",
             "PostToolUse",
         ]
-        assert logged == []
+        assert otel_hook.telemetry.logger_provider is None
+        assert exporter.get_finished_spans()
+        provider.shutdown()
         dedicated = [
             data
             for event, data in emitted
@@ -1753,6 +1749,7 @@ class TestCrossAgentBatchLifecycle:
 
 class TestLocalTracePersistence:
     def _make_mock_span(self, name="invoke_agent", session_key="sess-1", trace_id=0xABCD, span_id=0x1234):
+        assert otel_hook._load_otel_modules()
         span = mock.MagicMock()
         span.name = name
         ctx = mock.MagicMock()
@@ -1776,6 +1773,7 @@ class TestLocalTracePersistence:
         return span
 
     def test_file_span_exporter_writes_jsonl(self, tmp_path):
+        assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
         exporter = otel_hook._FileSpanExporter(out_file)
         span = self._make_mock_span()
@@ -1790,6 +1788,7 @@ class TestLocalTracePersistence:
         assert rec["status"] == "OK"
 
     def test_file_span_exporter_appends_multiple_spans(self, tmp_path):
+        assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
         exporter = otel_hook._FileSpanExporter(out_file)
         with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
@@ -1802,6 +1801,7 @@ class TestLocalTracePersistence:
         assert json.loads(lines[1])["name"] == "span-2"
 
     def test_file_span_exporter_routes_only_matching_session(self, tmp_path):
+        assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
         exporter = otel_hook._FileSpanExporter(
             out_file,
@@ -1818,14 +1818,17 @@ class TestLocalTracePersistence:
         assert [record["name"] for record in records] == ["matching"]
 
     def test_file_span_exporter_shutdown_is_noop(self, tmp_path):
+        assert otel_hook._load_otel_modules()
         exporter = otel_hook._FileSpanExporter(str(tmp_path / "spans.jsonl"))
         exporter.shutdown()  # must not raise
 
     def test_file_span_exporter_force_flush_returns_true(self, tmp_path):
+        assert otel_hook._load_otel_modules()
         exporter = otel_hook._FileSpanExporter(str(tmp_path / "spans.jsonl"))
         assert exporter.force_flush() is True
 
     def test_uses_batch_fallback_when_local_flag_unset(self, monkeypatch):
+        assert otel_hook._load_otel_modules()
         monkeypatch.delenv("IDE_OTEL_LOCAL_SPANS", raising=False)
         monkeypatch.delenv("IDE_OTEL_LOCAL_TRACE_SAVING", raising=False)
         monkeypatch.setenv("IDE_OTEL_BATCH_ON_STOP", "true")
@@ -2040,6 +2043,17 @@ class _AggregateFakeTracer:
 class TestFlushAggregateIdentity:
     def test_generation_span_uses_codex_batch_payload_over_stale_claude_session_engine(self, monkeypatch):
         tracer = _AggregateFakeTracer()
+        assert otel_hook._load_otel_modules()
+        from otel_hooks.runtime.emission import DeliveryReceipt
+
+        def capture(snapshot, budget):
+            for record in snapshot.records:
+                span = _AggregateFakeSpan(record.name)
+                span.attrs.update(record.attributes)
+                tracer.spans.append(span)
+            return DeliveryReceipt(tuple(record.span_id for record in snapshot.records), True, True)
+
+        monkeypatch.setattr(otel_hook.telemetry, 'emit', capture)
         batch = [
             {
                 "event": "UserPromptSubmit",
@@ -2067,7 +2081,7 @@ class TestFlushAggregateIdentity:
             "agent_engine": "claude",
             "agent_engine_confirmed": True,
         }
-        monkeypatch.setattr(otel_hook, "_load_batch_events", lambda key: batch)
+        monkeypatch.setattr(otel_hook.store, "load_batch", lambda key: batch)
         monkeypatch.setattr(otel_hook, "_clear_batch_events", lambda key: None)
         monkeypatch.setattr(otel_hook, "_session_trace_context", lambda ctx: None)
         monkeypatch.setattr(otel_hook.trace, "set_span_in_context", lambda span: None)
@@ -2083,6 +2097,17 @@ class TestFlushAggregateIdentity:
 
     def test_session_span_uses_codex_session_payload_over_stale_claude_session_engine(self, monkeypatch):
         tracer = _AggregateFakeTracer()
+        assert otel_hook._load_otel_modules()
+        from otel_hooks.runtime.emission import DeliveryReceipt
+
+        def capture(snapshot, budget):
+            for record in snapshot.records:
+                span = _AggregateFakeSpan(record.name)
+                span.attrs.update(record.attributes)
+                tracer.spans.append(span)
+            return DeliveryReceipt(tuple(record.span_id for record in snapshot.records), True, True)
+
+        monkeypatch.setattr(otel_hook.telemetry, 'emit', capture)
         session_batch = [
             {
                 "event": "SessionStart",
@@ -2101,7 +2126,7 @@ class TestFlushAggregateIdentity:
             "agent_engine": "claude",
             "agent_engine_confirmed": True,
         }
-        monkeypatch.setattr(otel_hook, "_load_batch_events", lambda key: session_batch)
+        monkeypatch.setattr(otel_hook.store, "load_batch", lambda key: session_batch)
         monkeypatch.setattr(otel_hook, "_session_trace_context", lambda ctx: None)
         monkeypatch.setattr(otel_hook, "_span_context", lambda span: contextlib.nullcontext(span))
 
@@ -2416,9 +2441,11 @@ class TestMainFlow:
         monkeypatch.setattr(otel_hook, "_configure_logging", lambda: None)
         monkeypatch.setattr(otel_hook, "_cleanup_state", lambda: None)
         monkeypatch.setattr(otel_hook, "_load_config", lambda: {})
-        monkeypatch.setattr(otel_hook, "_load_session_context", lambda _sk: {"current_generation": "g1"})
+        otel_hook._apply_config_env({})
+        otel_hook._create_session_context("s1", {"session_id": "s1"}, "cursor")
+        otel_hook._update_session_context("s1", lambda context: context.update(current_generation="g1"))
         appended = []
-        monkeypatch.setattr(otel_hook, "_append_batch_event", lambda key, evt, data: appended.append((key, evt)))
+        monkeypatch.setattr(otel_hook.store, "append_batch", lambda key, evt, data: appended.append((key, evt)))
         called = {"init": 0}
         monkeypatch.setattr(otel_hook, "_init_tracing", lambda ide, **kwargs: called.__setitem__("init", called["init"] + 1) or True)
         captured = []
@@ -2467,15 +2494,17 @@ class TestFileOnlyTracerProvider:
         monkeypatch.setenv("IDE_OTEL_LOCAL_SPANS", "true")
         set_provider_calls = []
         monkeypatch.setattr(
-            otel_hook.trace, "set_tracer_provider",
+            "opentelemetry.trace.set_tracer_provider",
             lambda p: set_provider_calls.append(p),
         )
         result = otel_hook._init_sdk_tracer_provider({}, False)
         assert result is True
-        assert len(set_provider_calls) == 1
-        provider = set_provider_calls[0]
+        assert set_provider_calls == []
+        provider = otel_hook.telemetry.tracer_provider
+        assert provider is not None
         # No span processors should have been added (no OTLP exporter)
         assert len(provider._active_span_processor._span_processors) == 0
+        provider.shutdown()
 
     def test_otlp_exporter_created_when_endpoint_set(self, monkeypatch):
         """When an OTLP endpoint is configured, the normal exporter path runs."""
@@ -2484,15 +2513,17 @@ class TestFileOnlyTracerProvider:
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
         set_provider_calls = []
         monkeypatch.setattr(
-            otel_hook.trace, "set_tracer_provider",
+            "opentelemetry.trace.set_tracer_provider",
             lambda p: set_provider_calls.append(p),
         )
         result = otel_hook._init_sdk_tracer_provider({}, False)
         assert result is True
-        assert len(set_provider_calls) == 1
-        provider = set_provider_calls[0]
+        assert set_provider_calls == []
+        provider = otel_hook.telemetry.tracer_provider
+        assert provider is not None
         # At least one span processor should have been added (OTLP exporter)
         assert len(provider._active_span_processor._span_processors) >= 1
+        provider.shutdown()
 
 
 # ── Hook home resolution ──────────────────────────────────────────────────
@@ -2906,9 +2937,7 @@ class TestEnableFileExporterIdempotency:
             pytest.skip("opentelemetry SDK not available")
 
         mock_provider = mock.MagicMock(spec=TracerProvider)
-        mock_trace = mock.MagicMock()
-        mock_trace.get_tracer_provider.return_value = mock_provider
-        monkeypatch.setattr(otel_hook, "trace", mock_trace)
+        monkeypatch.setattr(otel_hook.telemetry, "tracer_provider", mock_provider)
 
         otel_hook._enable_file_exporter(path)
         otel_hook._enable_file_exporter(path)
@@ -2928,9 +2957,7 @@ class TestEnableFileExporterIdempotency:
             pytest.skip("opentelemetry SDK not available")
 
         mock_provider = mock.MagicMock(spec=TracerProvider)
-        mock_trace = mock.MagicMock()
-        mock_trace.get_tracer_provider.return_value = mock_provider
-        monkeypatch.setattr(otel_hook, "trace", mock_trace)
+        monkeypatch.setattr(otel_hook.telemetry, "tracer_provider", mock_provider)
 
         otel_hook._enable_file_exporter(path_a)
         otel_hook._enable_file_exporter(path_a)
@@ -2954,9 +2981,7 @@ class TestEnableConsoleExporterIdempotency:
             pytest.skip("opentelemetry SDK not available")
 
         mock_provider = mock.MagicMock(spec=TracerProvider)
-        mock_trace = mock.MagicMock()
-        mock_trace.get_tracer_provider.return_value = mock_provider
-        monkeypatch.setattr(otel_hook, "trace", mock_trace)
+        monkeypatch.setattr(otel_hook.telemetry, "tracer_provider", mock_provider)
 
         otel_hook._enable_console_exporter()
         otel_hook._enable_console_exporter()

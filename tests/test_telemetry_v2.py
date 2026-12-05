@@ -796,12 +796,10 @@ def test_default_tracing_never_loads_optional_log_bridge(monkeypatch):
 
 
 def test_missing_optional_log_bridge_is_reported_without_disabling_spans(runtime, monkeypatch, caplog):
-    from otel_hooks import serialization
-
     def unavailable():
         raise ImportError('Optional bridge unavailable')
 
-    monkeypatch.setattr(serialization, 'get_logging_handler', unavailable)
+    monkeypatch.setattr('otel_hooks.runtime.emission.get_logging_handler', unavailable)
     monkeypatch.setattr(hook._LOGGER, 'handlers', [caplog.handler])
     with caplog.at_level(logging.WARNING):
         assert hook._init_sdk_logger_provider({}, True) is False

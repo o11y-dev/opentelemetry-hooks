@@ -307,7 +307,7 @@ def test_persistence_failure_is_passive(runtime, monkeypatch):
     def unavailable(*args, **kwargs):
         raise OSError('synthetic unwritable state')
 
-    monkeypatch.setattr(hook, '_atomic_write_json', unavailable)
+    monkeypatch.setattr(hook.store, 'atomic_write_json', unavailable)
     observe(monkeypatch)
     assert not exporter.get_finished_spans()
 

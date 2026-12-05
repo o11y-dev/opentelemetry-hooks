@@ -377,6 +377,7 @@ def test_trace_authoritative_flush_does_not_fail_for_log_only_failure(monkeypatc
         "trace",
         mock.MagicMock(get_tracer_provider=lambda: trace_provider),
     )
+    monkeypatch.setattr(otel_hook.telemetry, "tracer_provider", trace_provider)
     monkeypatch.setattr(otel_hook, "_logger_provider", log_provider)
 
     assert not otel_hook._force_flush_provider()
