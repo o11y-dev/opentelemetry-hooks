@@ -66,6 +66,21 @@ def enforce_export_environment(managed: dict) -> None:
             os.environ[key] = _coerce_env_value(key, value)
 
 
+def enforced_export_environment(managed: dict, environment: dict) -> dict:
+    """Resolve managed export settings without mutating process configuration."""
+    result = dict(environment)
+    if not export_enforced(managed):
+        return result
+    endpoint = managed.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+    protocol = managed.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+    if not isinstance(endpoint, str) or not endpoint or protocol not in {"grpc", "http/protobuf"}:
+        raise ValueError("enforced export requires a managed endpoint and grpc or http/protobuf protocol")
+    result = {key: value for key, value in result.items() if not key.startswith("OTEL_EXPORTER_OTLP")}
+    result.update({key: _coerce_env_value(key, value) for key, value in managed.items()
+                   if key.startswith("OTEL_EXPORTER_OTLP")})
+    return result
+
+
 ALIASES = {
     "batch.on_stop": "BATCH_ON_STOP",
     "batch.disable_sdk_batch": "DISABLE_BATCH",
