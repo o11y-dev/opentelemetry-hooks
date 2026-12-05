@@ -1,4 +1,5 @@
 """Parsing shortcuts preserve original evidence and the capture boundary."""
+from tests.runtime_support import set_invocation
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -133,7 +134,7 @@ def test_alias_expansion_cannot_hide_boolean_integer_difference(prepare_callback
 
 @pytest.mark.parametrize("mode", ["metadata_only", "selected_content", "full"])
 def test_cli_only_codex_event_blocks_stale_session_engine(prepare_callback, monkeypatch, mode):
-    monkeypatch.setattr(hook, "_CLI_HOOK_EVENT", "PreToolUse")
+    set_invocation(monkeypatch, hook, event='PreToolUse')
     monkeypatch.setattr(hook, "_load_session_context", lambda key: {
         "agent_engine": "claude", "agent_engine_confirmed": True,
     })

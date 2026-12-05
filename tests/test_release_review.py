@@ -1,4 +1,5 @@
 """Real SDK regressions from the final 0.16.0 release review."""
+from tests.runtime_support import set_paths
 from tests.runtime_support import emit_callback
 from tests.runtime_support import use_tracer
 from tests.runtime_support import use_log_handler
@@ -23,8 +24,11 @@ from otel_hooks.timing import PersistedIdGenerator
 def runtime(tmp_path, monkeypatch):
     with patch.dict(os.environ, {}, clear=True):
         hook._load_otel_modules()
-        for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
-            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        for field, folder in (
+            ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+            ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+        ):
+            set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
         monkeypatch.setattr(hook, '_load_config', lambda: {})
         monkeypatch.setattr(hook, '_apply_config_env', lambda config: None)
@@ -661,7 +665,7 @@ def test_closed_execution_preserves_terminal_observations_and_namespace(runtime,
     other = 'claude' if provider != 'claude' else 'gemini'
     assert hook.store.load_closed_session('s', other) is None
     with monkeypatch.context() as isolated:
-        isolated.setattr(hook, '_SESSION_DIR', str(root / 'other-policy' / 'sessions'))
+        set_paths(isolated, hook, session_dir=str(root / 'other-policy' / 'sessions'))
         assert hook.store.load_closed_session('s', provider) is None
     # A first observation may still be a terminal from a partially captured
     # execution. Only a previously accepted root supplies closure evidence.

@@ -1,4 +1,5 @@
 """Platform contracts plus installed-command replay on native CI runners."""
+from tests.runtime_support import set_paths
 
 import io
 import json
@@ -204,8 +205,8 @@ def test_installed_cli_replays_unicode_session_outside_checkout(tmp_path):
 
 
 def test_equal_session_and_generation_ids_allow_batch_append_and_ack(tmp_path, monkeypatch):
-    monkeypatch.setattr(otel_hook, "_LOCK_DIR", str(tmp_path / "locks"))
-    monkeypatch.setattr(otel_hook, "_BATCH_DIR", str(tmp_path / "batches"))
+    set_paths(monkeypatch, otel_hook, lock_dir=str(tmp_path / 'locks'))
+    set_paths(monkeypatch, otel_hook, batch_dir=str(tmp_path / 'batches'))
     identity = "shared-native-id"
     payload = {"session_id": identity, "generation_id": identity, "tool_use_id": "fixture-call"}
     with otel_hook._acquire_lock(otel_hook._session_lock_path(identity)):

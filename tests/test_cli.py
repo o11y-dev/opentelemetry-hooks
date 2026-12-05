@@ -1,4 +1,5 @@
 """Tests for the otel-hook Click CLI (setup / diagnose / uninstall subcommands)."""
+from tests.runtime_support import set_paths
 import json
 import os
 
@@ -62,7 +63,7 @@ class TestHookRunnerBackwardCompat:
         seen = []
 
         def fake_main():
-            seen.append(otel_hook._CLI_HOOK_SOURCE)
+            seen.append(otel_hook.context.invocation.source)
             return 0
 
         monkeypatch.setattr(otel_hook, "main", fake_main)
@@ -111,7 +112,7 @@ class TestDoctor:
             lambda _agent, _context: str(config),
         )
         monkeypatch.setattr(otel_hook, "_detect_ide", lambda _data: "claude")
-        monkeypatch.setattr(otel_hook, "_HOOK_DIR", str(tmp_path))
+        set_paths(monkeypatch, otel_hook, hook_dir=str(tmp_path))
         monkeypatch.setattr(otel_hook, "_load_delivery_health", lambda: {})
         monkeypatch.delenv("IDE_OTEL_CAPTURE_TEXT", raising=False)
         monkeypatch.delenv("IDE_OTEL_CAPTURE_CONVERSATION_CONTENT", raising=False)

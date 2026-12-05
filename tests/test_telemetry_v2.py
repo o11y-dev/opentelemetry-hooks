@@ -1,4 +1,5 @@
 """Semantic-convention acceptance checks against SDK spans and decoded OTLP."""
+from tests.runtime_support import set_paths
 from tests.runtime_support import emit_callback
 from tests.runtime_support import use_tracer
 from tests.runtime_support import use_log_handler
@@ -29,8 +30,11 @@ from otel_hooks.parsers.cursor import CursorEventAdapter
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
     hook._load_otel_modules()
-    for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
-        monkeypatch.setattr(hook, name, str(tmp_path / name))
+    for field, folder in (
+        ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+        ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+    ):
+        set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
     monkeypatch.setenv('IDE_OTEL_MASK_PROMPTS', 'false')
     set_trace_delivery(hook, lambda **kwargs: True)
@@ -823,7 +827,7 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
     monkeypatch.setattr(api_logs, 'set_logger_provider', providers.append)
     monkeypatch.setattr(hook.telemetry, 'log_handler', None)
     monkeypatch.setattr(hook, '_EXPORT_DEADLINE', None)
-    monkeypatch.setattr(hook, '_DELIVERY_HEALTH_PATH', str(tmp_path / 'delivery.json'))
+    set_paths(monkeypatch, hook, delivery_health_path=str(tmp_path / 'delivery.json'))
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf')
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://collector.example.test/v1/traces')
     monkeypatch.setattr(hook.telemetry, '_exporter', lambda signal, _protocol:
@@ -892,7 +896,7 @@ def test_retry_budget_quarantines_records_with_original_identity(runtime, monkey
     first_ids = [s.context.span_id for s in exporter.get_finished_spans()]
     assert not hook._flush_generation('g', context, 'claude')
     from pathlib import Path
-    quarantined, = Path(hook._BATCH_DIR).glob('*.quarantine.json')
+    quarantined, = Path(hook.context.paths.batch_dir).glob('*.quarantine.json')
     archive = json.loads(quarantined.read_text())
     assert archive['reason'] == 'export_attempts_exhausted'
     assert int(archive['identity']['span_id'], 16) in first_ids

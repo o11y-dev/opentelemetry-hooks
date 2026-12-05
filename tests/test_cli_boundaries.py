@@ -1,4 +1,5 @@
 """The CLI stays independent of runtime setup and preserves executable boundaries."""
+from tests.runtime_support import set_invocation, set_paths
 import json
 import os
 from pathlib import Path
@@ -113,11 +114,14 @@ def test_doctor_uses_current_runtime_policy_and_source(monkeypatch, tmp_path):
     from tests.runtime_support import app as otel_hook
 
     monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", CapturePolicy())
-    monkeypatch.setattr(otel_hook, "_CLI_HOOK_SOURCE", None)
-    monkeypatch.setattr(otel_hook, "_CLI_HOOK_EVENT", None)
-    for name in ("_HOOK_DIR", "_STATE_DIR", "_SESSION_DIR", "_BATCH_DIR", "_LOCK_DIR",
-                 "_LOCAL_SPANS_DIR", "_DELIVERY_HEALTH_PATH"):
-        monkeypatch.setattr(otel_hook, name, str(tmp_path / name))
+    set_invocation(monkeypatch, otel_hook, source=None)
+    set_invocation(monkeypatch, otel_hook, event=None)
+    for field, folder in (
+        ('hook_dir', '_HOOK_DIR'), ('state_dir', '_STATE_DIR'), ('session_dir', '_SESSION_DIR'),
+        ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'), ('local_spans_dir', '_LOCAL_SPANS_DIR'),
+        ('delivery_health_path', '_DELIVERY_HEALTH_PATH'),
+    ):
+        set_paths(monkeypatch, otel_hook, **{field: str(tmp_path / folder)})
     config = {"capture": {"mode": "full"}, "logs": {"enabled": True}}
     monkeypatch.setattr(otel_hook, "_load_config", lambda: config)
     monkeypatch.setattr(hook_cli, "_find_repo_root", lambda _cwd: str(tmp_path))

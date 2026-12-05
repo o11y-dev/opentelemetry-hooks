@@ -1,4 +1,5 @@
 """Regressions based on the first-party contracts linked in docs/hook-coverage.md."""
+from tests.runtime_support import set_invocation
 import json
 from pathlib import Path
 
@@ -113,8 +114,8 @@ def test_copilot_payload_without_event_name_uses_registration(monkeypatch):
     monkeypatch.setattr(hook, "_configure_logging", lambda: None)
     monkeypatch.setattr(hook, "_cleanup_state", lambda: None)
     # Restore global CLI selection after CliRunner, as real invocations are separate processes.
-    monkeypatch.setattr(hook, "_CLI_HOOK_EVENT", None)
-    monkeypatch.setattr(hook, "_CLI_HOOK_SOURCE", None)
+    set_invocation(monkeypatch, hook, event=None)
+    set_invocation(monkeypatch, hook, source=None)
     runner = CliRunner()
     for name, payload in [("sessionStart", {}), ("userPromptSubmitted", {"prompt": "fixture"}),
                           ("preToolUse", {"toolName": "bash", "toolArgs": '{"command":"pwd"}'})]:
@@ -127,7 +128,7 @@ def test_copilot_payload_without_event_name_uses_registration(monkeypatch):
 
 
 def test_native_windsurf_identity_and_fields(monkeypatch):
-    monkeypatch.setattr(hook, "_CLI_HOOK_EVENT", None)
+    set_invocation(monkeypatch, hook, event=None)
     raw = {"agent_action_name": "pre_user_prompt", "trajectory_id": "trajectory", "execution_id": "turn",
            "tool_info": {"user_prompt": "private prompt"}}
     item = event("windsurf", _get_event_name(raw), **raw)

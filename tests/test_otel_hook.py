@@ -1,4 +1,5 @@
 """Meaningful tests for otel_hook.py — focused on core logic, not too many."""
+from tests.runtime_support import override_paths, set_invocation, set_paths
 from otel_hooks.runtime.emission import _FileSpanExporter
 from otel_hooks.transitions import new_generation
 from tests.runtime_support import set_trace_delivery, use_emitter, use_trace_provider, use_tracer
@@ -27,7 +28,7 @@ from otel_hooks.runtime.responses import GovernanceResponse
 # ---------------------------------------------------------------------------
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import enrichment_connectors
-from tests.runtime_support import app as otel_hook, override
+from tests.runtime_support import app as otel_hook
 from otel_hooks import cli as hook_cli
 from otel_hooks import bootstrap
 from otel_hooks import enrichment, identity, workspace
@@ -375,12 +376,12 @@ class TestDetectIDE:
         assert otel_hook._detect_ide({"session_id": "sess-1"}) == "codex"
 
     def test_cli_hook_source_beats_leaked_claude_env(self, monkeypatch):
-        monkeypatch.setattr(otel_hook, "_CLI_HOOK_SOURCE", "codex")
+        set_invocation(monkeypatch, otel_hook, source='codex')
         monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "1")
         assert otel_hook._detect_ide({"session_id": "sess-1"}) == "codex"
 
     def test_cli_hook_source_beats_legacy_ide_override(self, monkeypatch):
-        monkeypatch.setattr(otel_hook, "_CLI_HOOK_SOURCE", "codex")
+        set_invocation(monkeypatch, otel_hook, source='codex')
         monkeypatch.setenv("IDE_OTEL_IDE_NAME", "claude")
         assert otel_hook._detect_ide({"session_id": "sess-1"}) == "codex"
 
@@ -1185,8 +1186,8 @@ class TestDeriveLogsEndpoint:
 
 class TestBatchBuffer:
     def test_append_and_load(self, tmp_path):
-        with override(otel_hook, "_BATCH_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, batch_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 otel_hook._append_batch_event("test-gen", "PreToolUse", {"tool_name": "grep"})
                 otel_hook._append_batch_event("test-gen", "PostToolUse", {"tool_name": "grep"})
                 events = otel_hook._load_batch_events("test-gen")
@@ -1195,14 +1196,14 @@ class TestBatchBuffer:
                 assert events[1]["event"] == "PostToolUse"
 
     def test_clear(self, tmp_path):
-        with override(otel_hook, "_BATCH_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, batch_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 otel_hook._append_batch_event("test-gen", "PreToolUse", {})
                 otel_hook._clear_batch_events("test-gen")
                 assert otel_hook._load_batch_events("test-gen") == []
 
     def test_load_empty(self, tmp_path):
-        with override(otel_hook, "_BATCH_DIR", str(tmp_path)):
+        with override_paths(otel_hook, batch_dir=str(tmp_path)):
             assert otel_hook._load_batch_events("nonexistent") == []
 
 
@@ -1252,11 +1253,11 @@ class _RecordingTracer:
 @pytest.fixture
 def isolated_hook_state(monkeypatch, tmp_path):
     state_dir = tmp_path / "state"
-    monkeypatch.setattr(otel_hook, "_STATE_DIR", str(state_dir))
-    monkeypatch.setattr(otel_hook, "_SESSION_DIR", str(state_dir / "sessions"))
-    monkeypatch.setattr(otel_hook, "_BATCH_DIR", str(state_dir / "batches"))
-    monkeypatch.setattr(otel_hook, "_LOCK_DIR", str(state_dir / "locks"))
-    monkeypatch.setattr(otel_hook, "_CLEANUP_MARKER", str(state_dir / "last_cleanup"))
+    set_paths(monkeypatch, otel_hook, state_dir=str(state_dir))
+    set_paths(monkeypatch, otel_hook, session_dir=str(state_dir / 'sessions'))
+    set_paths(monkeypatch, otel_hook, batch_dir=str(state_dir / 'batches'))
+    set_paths(monkeypatch, otel_hook, lock_dir=str(state_dir / 'locks'))
+    set_paths(monkeypatch, otel_hook, cleanup_marker=str(state_dir / 'last_cleanup'))
     monkeypatch.setattr(workspace, "_resolve_repository_context", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(otel_hook, "_log_with_span", lambda *_args, **_kwargs: None)
     set_trace_delivery(otel_hook, lambda *_args, **_kwargs: True)
@@ -1794,7 +1795,7 @@ class TestLocalTracePersistence:
         out_file = str(tmp_path / "spans.jsonl")
         exporter = _FileSpanExporter(otel_hook.telemetry, out_file)
         span = self._make_mock_span()
-        with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
             exporter.export([span])
         assert os.path.exists(out_file)
         with open(out_file) as f:
@@ -1808,7 +1809,7 @@ class TestLocalTracePersistence:
         assert otel_hook._load_otel_modules()
         out_file = str(tmp_path / "spans.jsonl")
         exporter = _FileSpanExporter(otel_hook.telemetry, out_file)
-        with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
             exporter.export([self._make_mock_span("span-1")])
             exporter.export([self._make_mock_span("span-2")])
         with open(out_file) as f:
@@ -1827,7 +1828,7 @@ class TestLocalTracePersistence:
         matching = self._make_mock_span("matching", session_key="session-1")
         other = self._make_mock_span("other", session_key="session-2")
 
-        with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
             exporter.export([matching, other])
 
         with open(out_file) as f:
@@ -1858,8 +1859,8 @@ class TestLocalTracePersistence:
 
 class TestSessionContext:
     def test_create_and_load(self, tmp_path):
-        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, session_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 ctx = otel_hook._create_session_context("sess-1", {}, "cursor")
                 assert "trace_id" in ctx
                 assert len(ctx["trace_id"]) == 32
@@ -1868,8 +1869,8 @@ class TestSessionContext:
                 assert loaded["trace_id"] == ctx["trace_id"]
 
     def test_clear(self, tmp_path):
-        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, session_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 otel_hook._create_session_context("sess-2", {}, "cursor")
                 otel_hook.store.clear_session("sess-2")
                 assert otel_hook._load_session_context("sess-2") is None
@@ -1879,8 +1880,8 @@ class TestSessionContext:
         assert otel_hook._load_session_context("nonexistent-session") is None
 
     def test_create_uses_upstream_trace_context_when_present(self, tmp_path):
-        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, session_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 ctx = otel_hook._create_session_context(
                     "sess-upstream",
                     {"traceparent": f"00-{'a' * 32}-{'b' * 16}-00", "tracestate": "vendor=value"},
@@ -1893,8 +1894,8 @@ class TestSessionContext:
                 assert ctx["context_origin"] == "upstream"
 
     def test_binds_existing_synthetic_session_to_first_upstream_context(self, tmp_path):
-        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, session_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 ctx = otel_hook._create_session_context("sess-bind", {}, "cursor")
                 assert ctx["context_origin"] == "synthetic"
                 updated = otel_hook._maybe_bind_session_to_upstream_context(
@@ -1910,8 +1911,8 @@ class TestSessionContext:
                 assert loaded["upstream_parent_span_id"] == "e" * 16
 
     def test_create_session_context_requires_confirmed_nested_engine(self, tmp_path):
-        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, session_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 ctx = otel_hook._create_session_context(
                     "sess-engine",
                     {"transcript_path": "/tmp/transcript.jsonl"},
@@ -2012,8 +2013,8 @@ class TestTraceContextSelection:
 
 class TestGenerationContext:
     def test_increments_counter(self, tmp_path):
-        with override(otel_hook, "_SESSION_DIR", str(tmp_path)):
-            with override(otel_hook, "_LOCK_DIR", str(tmp_path / "locks")):
+        with override_paths(otel_hook, session_dir=str(tmp_path)):
+            with override_paths(otel_hook, lock_dir=str(tmp_path / 'locks')):
                 otel_hook._create_session_context("sess-adv", {}, "copilot")
                 first = otel_hook.store.transact_session(
                     "sess-adv", lambda latest: new_generation("sess-adv", latest),
@@ -2162,7 +2163,7 @@ class TestFlushStaleSessions:
 
         tracer = _RecordingTracer()
 
-        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override_paths(otel_hook, session_dir=str(session_dir)):
             otel_hook._flush_stale_sessions()
 
         # Session span should have been emitted
@@ -2185,7 +2186,7 @@ class TestFlushStaleSessions:
         sess_file.write_text(json.dumps(ctx))
 
         tracer = mock.MagicMock()
-        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override_paths(otel_hook, session_dir=str(session_dir)):
             otel_hook._flush_stale_sessions()
 
         tracer.start_span.assert_not_called()
@@ -2194,7 +2195,7 @@ class TestFlushStaleSessions:
     def test_no_crash_on_missing_dir(self):
         """Should not crash when session directory does not exist."""
         tracer = mock.MagicMock()
-        with override(otel_hook, "_SESSION_DIR", "/nonexistent/path"):
+        with override_paths(otel_hook, session_dir='/nonexistent/path'):
             otel_hook._flush_stale_sessions()
         tracer.start_span.assert_not_called()
 
@@ -2208,7 +2209,7 @@ class TestFlushStaleSessions:
         os.utime(str(sess_file), (old_mtime, old_mtime))
 
         tracer = mock.MagicMock()
-        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override_paths(otel_hook, session_dir=str(session_dir)):
             otel_hook._flush_stale_sessions()
 
         tracer.start_span.assert_not_called()
@@ -2224,7 +2225,7 @@ class TestFlushStaleSessions:
         os.utime(str(sess_file), (old_mtime, old_mtime))
 
         tracer = mock.MagicMock()
-        with override(otel_hook, "_SESSION_DIR", str(session_dir)):
+        with override_paths(otel_hook, session_dir=str(session_dir)):
             with mock.patch.dict(otel_hook.environment, {"IDE_OTEL_STATE_TTL_SECONDS": "0"}):
                 otel_hook._flush_stale_sessions()
 
@@ -2250,7 +2251,7 @@ class TestFlushStaleSessions:
 
         monkeypatch.setenv("IDE_OTEL_STALE_FLUSH_MAX_SESSIONS", "1")
         monkeypatch.setattr(otel_hook, "_finalize_session", finalize)
-        monkeypatch.setattr(otel_hook, "_SESSION_DIR", str(session_dir))
+        set_paths(monkeypatch, otel_hook, session_dir=str(session_dir))
 
         otel_hook._flush_stale_sessions()
 
@@ -2622,7 +2623,7 @@ class TestLoadConfigWithFindExampleConfig:
         example.write_text(json.dumps({"OTEL_SERVICE_NAME": "example-svc"}))
         config_path = tmp_path / "subdir" / "otel_config.json"
 
-        monkeypatch.setattr(otel_hook, "_HOOK_DIR", str(config_path.parent))
+        set_paths(monkeypatch, otel_hook, hook_dir=str(config_path.parent))
         monkeypatch.setattr(otel_hook, "_find_example_config", lambda: str(example))
         monkeypatch.setattr(otel_hook, "_load_mdm_config", lambda: {})
         monkeypatch.delenv("IDE_OTEL_CONFIG", raising=False)
@@ -2635,7 +2636,7 @@ class TestLoadConfigWithFindExampleConfig:
         """When no example config can be found, _load_config returns {}."""
         config_path = tmp_path / "otel_config.json"
 
-        monkeypatch.setattr(otel_hook, "_HOOK_DIR", str(config_path.parent))
+        set_paths(monkeypatch, otel_hook, hook_dir=str(config_path.parent))
         monkeypatch.setattr(otel_hook, "_find_example_config", lambda: "")
         monkeypatch.setattr(otel_hook, "_load_mdm_config", lambda: {})
         monkeypatch.delenv("IDE_OTEL_CONFIG", raising=False)

@@ -2,6 +2,7 @@
 
 Contract: https://antigravity.google/docs/hooks
 """
+from tests.runtime_support import set_invocation, set_paths
 from tests.runtime_support import use_tracer
 from tests.runtime_support import use_log_handler
 from tests.runtime_support import set_trace_delivery, use_trace_provider
@@ -146,11 +147,14 @@ def test_native_non_idle_stop_keeps_generation_and_root_tool_open(native_runtime
 def native_runtime(tmp_path, monkeypatch):
     with patch.dict(os.environ, {}, clear=True):
         hook._load_otel_modules()
-        for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
-            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        for field, folder in (
+            ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+            ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+        ):
+            set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
-        monkeypatch.setattr(hook, '_CLI_HOOK_SOURCE', 'antigravity')
-        monkeypatch.setattr(hook, '_CLI_HOOK_EVENT', None)
+        set_invocation(monkeypatch, hook, source='antigravity')
+        set_invocation(monkeypatch, hook, event=None)
         monkeypatch.setattr(hook, '_load_config', lambda: {})
         monkeypatch.setattr(hook, '_apply_config_env', lambda config: None)
         monkeypatch.setattr(hook, '_configure_logging', lambda: None)
@@ -350,9 +354,7 @@ def test_native_setup_diagnose_uninstall_preserve_named_groups(tmp_path, monkeyp
 
 def test_native_cli_flag_selects_the_antigravity_source(monkeypatch):
     observed = []
-    for name in ('_CLI_HOOK_SOURCE', '_CLI_HOOK_EVENT', '_CLI_REGISTRATION_SCOPE'):
-        monkeypatch.setattr(hook, name, getattr(hook, name))
-    monkeypatch.setattr(hook, 'main', lambda: observed.append(hook._CLI_HOOK_SOURCE) or 0)
+    monkeypatch.setattr(hook, 'main', lambda: observed.append(hook.context.invocation.source) or 0)
     result = CliRunner().invoke(hook_cli.cli, ['--antigravity'], input='{}', obj=hook)
     assert result.exit_code == 0
     assert observed == ['antigravity']

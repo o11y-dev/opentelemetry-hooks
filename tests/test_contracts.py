@@ -1,4 +1,5 @@
 """Provider contract, privacy, lifecycle, and diagnostics regressions."""
+from tests.runtime_support import set_paths
 from tests.runtime_support import use_log_handler
 
 import hashlib
@@ -53,12 +54,12 @@ def isolated_state(monkeypatch, tmp_path):
     local_spans = state / "local_spans"
     for path in (sessions, batches, locks, local_spans):
         path.mkdir(parents=True)
-    monkeypatch.setattr(otel_hook, "_STATE_DIR", str(state))
-    monkeypatch.setattr(otel_hook, "_SESSION_DIR", str(sessions))
-    monkeypatch.setattr(otel_hook, "_BATCH_DIR", str(batches))
-    monkeypatch.setattr(otel_hook, "_LOCK_DIR", str(locks))
-    monkeypatch.setattr(otel_hook, "_LOCAL_SPANS_DIR", str(local_spans))
-    monkeypatch.setattr(otel_hook, "_DELIVERY_HEALTH_PATH", str(state / "delivery_health.json"))
+    set_paths(monkeypatch, otel_hook, state_dir=str(state))
+    set_paths(monkeypatch, otel_hook, session_dir=str(sessions))
+    set_paths(monkeypatch, otel_hook, batch_dir=str(batches))
+    set_paths(monkeypatch, otel_hook, lock_dir=str(locks))
+    set_paths(monkeypatch, otel_hook, local_spans_dir=str(local_spans))
+    set_paths(monkeypatch, otel_hook, delivery_health_path=str(state / 'delivery_health.json'))
     return state
 
 

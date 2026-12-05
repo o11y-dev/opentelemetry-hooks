@@ -1,4 +1,5 @@
 """Session finalization must not acknowledge observations from a newer execution."""
+from tests.runtime_support import set_invocation, set_paths
 from tests.runtime_support import use_tracer
 from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
@@ -24,11 +25,14 @@ import time
 def test_accepted_old_root_preserves_new_execution(tmp_path, monkeypatch, provider_name, batch):
     with patch.dict(os.environ, {}, clear=True):
         hook._load_otel_modules()
-        for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
-            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        for field, folder in (
+            ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+            ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+        ):
+            set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
-        monkeypatch.setattr(hook, '_CLI_HOOK_SOURCE', provider_name)
-        monkeypatch.setattr(hook, '_CLI_HOOK_EVENT', None)
+        set_invocation(monkeypatch, hook, source=provider_name)
+        set_invocation(monkeypatch, hook, event=None)
         monkeypatch.setattr(hook, '_load_config', lambda: {})
         monkeypatch.setattr(hook, '_apply_config_env', lambda config: None)
         monkeypatch.setattr(hook, '_configure_logging', lambda: None)
@@ -98,9 +102,11 @@ def test_accepted_old_root_preserves_new_execution(tmp_path, monkeypatch, provid
 
 def test_prior_export_ack_preserves_a_newly_queued_root(tmp_path, monkeypatch):
     """An accepted snapshot acknowledges its own file, not a stale whole list."""
-    for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR'):
-        monkeypatch.setattr(hook, name, str(tmp_path / name))
-    batch_dir = Path(hook._BATCH_DIR)
+    for field, folder in (
+        ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+    ):
+        set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
+    batch_dir = Path(hook.context.paths.batch_dir)
     batch_dir.mkdir()
     prior = 'prior.session-export.json'
     successor = 'successor.session-export.json'
@@ -127,8 +133,11 @@ def test_prior_export_ack_preserves_a_newly_queued_root(tmp_path, monkeypatch):
 def test_root_timing_distinguishes_observed_end_from_idle_maintenance(tmp_path, monkeypatch, observed_end):
     with patch.dict(os.environ, {}, clear=True):
         hook._load_otel_modules()
-        for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
-            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        for field, folder in (
+            ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+            ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+        ):
+            set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         set_trace_delivery(hook, lambda **kwargs: True)

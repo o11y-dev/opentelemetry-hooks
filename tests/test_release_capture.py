@@ -1,4 +1,5 @@
 """Release regressions for identity, original facts and credential masking."""
+from tests.runtime_support import set_paths
 import hashlib
 import json
 import os
@@ -19,8 +20,11 @@ from otel_hooks.parsers.copilot import CopilotEventAdapter
 @pytest.fixture
 def runtime(monkeypatch, tmp_path):
     with patch.dict(os.environ, {}, clear=True):
-        for name in ('_SESSION_DIR', '_BATCH_DIR', '_LOCK_DIR', '_LOCAL_SPANS_DIR', '_STATE_DIR'):
-            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        for field, folder in (
+            ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+            ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+        ):
+            set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
         monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
         monkeypatch.setattr(hook, '_configure_logging', lambda: None)
@@ -217,7 +221,7 @@ def test_serialized_redaction_fix_isolates_earlier_candidate_queues(runtime, mon
         'schema_version': 3, 'redaction_revision': previous_revision, **policy.__dict__,
     }, sort_keys=True).encode()).hexdigest()[:16]
     hook._apply_config_env(config)
-    previous = Path(hook._BATCH_DIR).parent.parent / previous_policy / 'batches'
+    previous = Path(hook.context.paths.batch_dir).parent.parent / previous_policy / 'batches'
     previous.mkdir(parents=True, exist_ok=True)
     old_batch = previous / 's_gen_1.jsonl'
     original = json.dumps({'event': 'PreToolUse', 'data': {'session_id': 's', 'tool_args': 'API_KEY=old-secret'}}) + '\n'
@@ -225,6 +229,6 @@ def test_serialized_redaction_fix_isolates_earlier_candidate_queues(runtime, mon
     monkeypatch.setattr(hook, '_load_config', lambda: config)
     monkeypatch.setattr(hook, '_load_input', lambda: {'hook_event_name': 'PreToolUse', 'session_id': 's', 'tool_name': 'read'})
     assert hook.main() == 0
-    assert Path(hook._BATCH_DIR) != previous
+    assert Path(hook.context.paths.batch_dir) != previous
     assert old_batch.read_text() == original
-    assert 'old-secret' not in '\n'.join(file.read_text() for file in Path(hook._BATCH_DIR).glob('*.jsonl'))
+    assert 'old-secret' not in '\n'.join(file.read_text() for file in Path(hook.context.paths.batch_dir).glob('*.jsonl'))

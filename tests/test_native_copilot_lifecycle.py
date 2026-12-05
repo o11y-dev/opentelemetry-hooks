@@ -1,4 +1,5 @@
 """Copilot callback ownership and durable lifecycle contracts through the SDK."""
+from tests.runtime_support import set_invocation
 from tests.runtime_support import use_log_handler
 from tests.runtime_support import set_trace_delivery
 import json
@@ -50,7 +51,7 @@ def copilot(runtime, monkeypatch, capsys):
         now = 1_000_000_000 + timestamp * 1_000_000
         payload = {'sessionId': session, 'timestamp': now // 1_000_000, **fields}
         monkeypatch.setattr(time, 'time_ns', lambda: now)
-        monkeypatch.setattr(hook, '_CLI_HOOK_EVENT', event)
+        set_invocation(monkeypatch, hook, event=event)
         monkeypatch.setattr(hook, '_load_input', lambda: payload)
         assert hook.main() == 0
         response = capsys.readouterr()
@@ -86,8 +87,8 @@ def assert_complete_graph(copilot):
 
 
 def assert_drained():
-    assert not list(Path(hook._SESSION_DIR).glob('*.json'))
-    assert not list(Path(hook._BATCH_DIR).glob('*.json*'))
+    assert not list(Path(hook.context.paths.session_dir).glob('*.json'))
+    assert not list(Path(hook.context.paths.batch_dir).glob('*.json*'))
 
 
 def ancestor_ids(span, graph):

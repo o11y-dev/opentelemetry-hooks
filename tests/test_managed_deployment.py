@@ -1,4 +1,5 @@
 """Managed installs preserve unrelated settings and enforce the configured boundary."""
+from tests.runtime_support import set_invocation, set_paths
 import json
 import os
 from pathlib import Path
@@ -91,11 +92,11 @@ def test_duplicate_callback_returns_passive_response_without_state(registrations
         monkeypatch.setattr(hook, "_load_config", lambda: {})
         monkeypatch.setattr(hook, "_load_input", lambda: {"hook_event_name": "beforeSubmitPrompt", "session_id": "s"})
         monkeypatch.setattr(hook, "_configure_logging", lambda: None)
-        monkeypatch.setattr(hook, "_CLI_HOOK_SOURCE", "cursor")
-        monkeypatch.setattr(hook, "_CLI_REGISTRATION_SCOPE", None)
+        set_invocation(monkeypatch, hook, source='cursor')
+        set_invocation(monkeypatch, hook, registration_scope=None)
         monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
         state = registrations.parent.parent / "state"
-        monkeypatch.setattr(hook, "_STATE_DIR", str(state))
+        set_paths(monkeypatch, hook, state_dir=str(state))
         assert hook.main() == 0
         assert json.loads(capsys.readouterr().out)["continue"] is True
         assert not state.exists()
@@ -138,7 +139,7 @@ def test_claude_shared_settings_per_key_precedence_and_allowlist(tmp_path, monke
 def test_enforced_export_clears_environment_and_local_signal_overrides(monkeypatch, tmp_path):
     from tests.runtime_support import app as hook
     with patch.dict(os.environ, {}, clear=True):
-        monkeypatch.setattr(hook, "_STATE_DIR", str(tmp_path))
+        set_paths(monkeypatch, hook, state_dir=str(tmp_path))
         monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://wrong.example")
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=wrong-secret")
@@ -168,7 +169,7 @@ def test_enforcement_and_shared_settings_survive_skip_flag(tmp_path, monkeypatch
     path.write_text('{"OTEL_EXPORTER_OTLP_ENDPOINT":"https://local.example"}')
     with patch.dict(hook.environment, {"IDE_OTEL_SKIP_MDM": "true"}, clear=True):
         monkeypatch.setenv("IDE_OTEL_CONFIG", str(path))
-        monkeypatch.setattr(hook, "_CLI_HOOK_SOURCE", "claude")
+        set_invocation(monkeypatch, hook, source='claude')
         monkeypatch.setattr(hook, "_load_mdm_config", lambda: {
             "enforce_export": True, "claude": {"shared_config": True},
             "capture": {"mode": "metadata_only"}, "logs": {"enabled": False},

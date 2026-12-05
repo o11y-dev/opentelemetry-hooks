@@ -28,7 +28,7 @@ def observe(monkeypatch, event='workspaceOpen', timestamp=42, *, provider='curso
 
 
 def pending():
-    return sorted((Path(hook._SESSION_DIR).parent / 'closed-events').glob('*.json'))
+    return sorted((Path(hook.context.paths.session_dir).parent / 'closed-events').glob('*.json'))
 
 
 def callbacks(exporter):
@@ -54,7 +54,7 @@ def test_sessionless_events_remain_standalone_callbacks(runtime, monkeypatch, ba
         'o11y.client.agent_id', 'gen_ai.conversation.id',
     ))
     assert not pending()
-    assert not list(Path(hook._SESSION_DIR).glob('*.json'))
+    assert not list(Path(hook.context.paths.session_dir).glob('*.json'))
 
 
 @pytest.mark.parametrize('batch', [False, True])
@@ -187,7 +187,7 @@ def test_standalone_exhaustion_uses_existing_policy_quarantine(runtime, monkeypa
     original, = callbacks(exporter)
     hook._drain_closed_session_observations('cursor')
     assert not pending()
-    quarantine, = Path(hook._BATCH_DIR).glob('*.quarantine.json')
+    quarantine, = Path(hook.context.paths.batch_dir).glob('*.quarantine.json')
     record = json.loads(quarantine.read_text())
     assert record['reason'] == 'export_attempts_exhausted'
     assert record['policy_id'] == hook._CAPTURE_POLICY.fingerprint

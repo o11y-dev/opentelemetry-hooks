@@ -55,7 +55,7 @@ def runtime_app(monkeypatch, tmp_path):
     def main():
         # Tests using patch.dict provide a fresh invocation environment too.
         current.environment = dict(os.environ)
-        current.environment.setdefault('IDE_OTEL_HOOK_HOME', current._HOOK_DIR)
+        current.environment.setdefault('IDE_OTEL_HOOK_HOME', current.context.paths.hook_dir)
         settings_from_environment()
         return original_main()
 

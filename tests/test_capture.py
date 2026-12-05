@@ -1,4 +1,5 @@
 """Capture contract: preserve provider evidence without bypassing privacy policy."""
+from tests.runtime_support import set_paths
 from tests.runtime_support import emit_callback
 from tests.runtime_support import use_log_handler
 import json
@@ -26,8 +27,11 @@ def policy(mode="metadata_only", **kwargs):
 @pytest.fixture
 def isolated_runtime(monkeypatch, tmp_path):
     with patch.dict(os.environ, {}, clear=True):
-        for name in ("_SESSION_DIR", "_BATCH_DIR", "_LOCK_DIR", "_LOCAL_SPANS_DIR", "_STATE_DIR"):
-            monkeypatch.setattr(hook, name, str(tmp_path / name))
+        for field, folder in (
+            ('session_dir', '_SESSION_DIR'), ('batch_dir', '_BATCH_DIR'), ('lock_dir', '_LOCK_DIR'),
+            ('local_spans_dir', '_LOCAL_SPANS_DIR'), ('state_dir', '_STATE_DIR'),
+        ):
+            set_paths(monkeypatch, hook, **{field: str(tmp_path / folder)})
         monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
         monkeypatch.setattr(hook, "_detect_ide_from_process_tree", lambda: None)
         monkeypatch.setattr(hook, "_configure_logging", lambda: None)
@@ -128,12 +132,12 @@ def test_invalid_capture_settings_fail_closed(settings):
 
 
 def test_policy_change_isolates_old_queue_but_preserves_reflect_directory(isolated_runtime):
-    original_spans = hook._LOCAL_SPANS_DIR
+    original_spans = hook.context.paths.local_spans_dir
     hook._apply_config_env({"capture": {"mode": "full"}})
-    old_batches = hook._BATCH_DIR
+    old_batches = hook.context.paths.batch_dir
     hook._apply_config_env({"capture": {"mode": "metadata_only"}})
-    assert hook._BATCH_DIR != old_batches
-    assert hook._LOCAL_SPANS_DIR == original_spans
+    assert hook.context.paths.batch_dir != old_batches
+    assert hook.context.paths.local_spans_dir == original_spans
 
 
 def test_primary_log_body_and_trace_correlation_without_legacy_fanout(monkeypatch):
@@ -512,10 +516,10 @@ def test_span_allowlist_rejects_invalid_configuration(value):
 
 def test_managed_span_allowlist_overrides_local_and_isolates_pending_state(isolated_runtime):
     hook._apply_config_env({"capture": {"mode": "full", "span_include": ["*"]}})
-    old_batches = hook._BATCH_DIR
+    old_batches = hook.context.paths.batch_dir
     hook._apply_config_env({"capture": {"mode": "full", "span_include": ["*"]},
                            "_managed": {"capture": {"span_include": []}}})
-    assert hook._BATCH_DIR != old_batches
+    assert hook.context.paths.batch_dir != old_batches
     assert hook._CAPTURE_POLICY.attributes({"field": 42}) == {}
     assert hook._CAPTURE_POLICY.filter({"field": 42}) == {"field": 42}
 

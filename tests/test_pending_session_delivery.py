@@ -99,7 +99,7 @@ def test_recovery_without_a_second_start_retains_both_tool_operations(
               if span.attributes.get('o11y.client.hook.event') == 'SessionStart']
     assert len(starts) == 1
     assert hook._load_session_context(session) is None
-    assert not list(Path(hook._BATCH_DIR).glob('*.json*'))
+    assert not list(Path(hook.context.paths.batch_dir).glob('*.json*'))
 
 
 @pytest.mark.parametrize('requested_end', [False, True])

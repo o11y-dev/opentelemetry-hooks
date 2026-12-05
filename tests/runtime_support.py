@@ -13,15 +13,27 @@ SOURCE_FILE = str(Path(entrypoint.__file__).resolve())
 app = RuntimeApplication(source_file=SOURCE_FILE, environment={})
 
 
+def set_paths(monkeypatch, application, **paths):
+    """Arrange immutable path values on the test application's typed context."""
+    monkeypatch.setattr(application, 'context', replace(application.context,
+        paths=replace(application.context.paths, **paths)))
+
+
+def set_invocation(monkeypatch, application, **invocation):
+    """Arrange explicit hook invocation values for one test application."""
+    monkeypatch.setattr(application, 'context', replace(application.context,
+        invocation=replace(application.context.invocation, **invocation)))
+
+
 @contextmanager
-def override(application, name, value):
-    """Temporarily change an application property, restoring through its setter."""
-    original = getattr(application, name)
-    setattr(application, name, value)
+def override_paths(application, **paths):
+    """Temporarily replace selected typed path fields, preserving other context changes."""
+    original = {name: getattr(application.context.paths, name) for name in paths}
+    application.context = replace(application.context, paths=replace(application.context.paths, **paths))
     try:
-        yield value
+        yield
     finally:
-        setattr(application, name, original)
+        application.context = replace(application.context, paths=replace(application.context.paths, **original))
 
 
 class _TestTransport:

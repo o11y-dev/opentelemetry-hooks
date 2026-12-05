@@ -54,7 +54,7 @@ def _accepted_root(runtime, monkeypatch):
 
 
 def _queue(context, provider, name, timestamp):
-    directory = Path(hook._SESSION_DIR).parent / 'closed-events'
+    directory = Path(hook.context.paths.session_dir).parent / 'closed-events'
     before = set(directory.glob('*.json'))
     data = {'session_id': context['session_id'], '_hook_event_time_ns': timestamp,
             '_hook_observed_time_ns': timestamp + 1, '_hook_event_id': name}
@@ -230,7 +230,7 @@ def test_deferred_callback_append_after_root_snapshot_survives_ack(runtime, even
     assert records[0].observed_timestamp == pending['data']['_hook_observed_time_ns']
     assert 'deferred-value' not in repr(records[0].body)
     assert hook._load_session_context('s') is None
-    assert not list(Path(hook._BATCH_DIR).glob('*.json*'))
+    assert not list(Path(hook.context.paths.batch_dir).glob('*.json*'))
     assert all('deferred-value' not in path.read_text() for path in directory.rglob('*.json*'))
 
 

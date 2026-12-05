@@ -99,8 +99,8 @@ class RuntimeApplication:
         self._resolve_repository_context = _resolve_repository_context
         self._collect_repository_attributes = _collect_repository_attributes
         self._get_os_info = _get_os_info
-        self._VENV_DIR = bootstrap.select_bootstrap_venv_dir(self._HOOK_DIR)
-        self._SETUP_LOCK = os.path.join(self._HOOK_DIR, '.state', f'setup-py{sys.version_info.major}.{sys.version_info.minor}.lock')
+        self._VENV_DIR = bootstrap.select_bootstrap_venv_dir(self.context.paths.hook_dir)
+        self._SETUP_LOCK = os.path.join(self.context.paths.hook_dir, '.state', f'setup-py{sys.version_info.major}.{sys.version_info.minor}.lock')
         self._RUNTIME_HAS_OTEL_DEPENDENCIES = None
         self._telemetry = None
         self._telemetry_settings = None
@@ -225,83 +225,6 @@ class RuntimeApplication:
         return _TraceContextFilter(self)
 
     @property
-    def _HOOK_DIR(self):
-        return self.context.paths.hook_dir
-    @_HOOK_DIR.setter
-    def _HOOK_DIR(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, hook_dir=value))
-
-    @property
-    def _STATE_DIR(self):
-        return self.context.paths.state_dir
-    @_STATE_DIR.setter
-    def _STATE_DIR(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, state_dir=value))
-
-    @property
-    def _SESSION_DIR(self):
-        return self.context.paths.session_dir
-    @_SESSION_DIR.setter
-    def _SESSION_DIR(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, session_dir=value))
-
-    @property
-    def _BATCH_DIR(self):
-        return self.context.paths.batch_dir
-    @_BATCH_DIR.setter
-    def _BATCH_DIR(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, batch_dir=value))
-
-    @property
-    def _LOCK_DIR(self):
-        return self.context.paths.lock_dir
-    @_LOCK_DIR.setter
-    def _LOCK_DIR(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, lock_dir=value))
-
-    @property
-    def _LOCAL_SPANS_DIR(self):
-        return self.context.paths.local_spans_dir
-    @_LOCAL_SPANS_DIR.setter
-    def _LOCAL_SPANS_DIR(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, local_spans_dir=value))
-
-    @property
-    def _CLEANUP_MARKER(self):
-        return self.context.paths.cleanup_marker
-    @_CLEANUP_MARKER.setter
-    def _CLEANUP_MARKER(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, cleanup_marker=value))
-
-    @property
-    def _DELIVERY_HEALTH_PATH(self):
-        return self.context.paths.delivery_health_path
-    @_DELIVERY_HEALTH_PATH.setter
-    def _DELIVERY_HEALTH_PATH(self, value):
-        self.context = replace(self.context, paths=replace(self.context.paths, delivery_health_path=value))
-
-    @property
-    def _CLI_HOOK_SOURCE(self):
-        return self.context.invocation.source
-    @_CLI_HOOK_SOURCE.setter
-    def _CLI_HOOK_SOURCE(self, value):
-        self.context = replace(self.context, invocation=replace(self.context.invocation, source=value))
-
-    @property
-    def _CLI_HOOK_EVENT(self):
-        return self.context.invocation.event
-    @_CLI_HOOK_EVENT.setter
-    def _CLI_HOOK_EVENT(self, value):
-        self.context = replace(self.context, invocation=replace(self.context.invocation, event=value))
-
-    @property
-    def _CLI_REGISTRATION_SCOPE(self):
-        return self.context.invocation.registration_scope
-    @_CLI_REGISTRATION_SCOPE.setter
-    def _CLI_REGISTRATION_SCOPE(self, value):
-        self.context = replace(self.context, invocation=replace(self.context.invocation, registration_scope=value))
-
-    @property
     def _CAPTURE_POLICY(self):
         return self.context.settings.capture_policy
     @_CAPTURE_POLICY.setter
@@ -322,9 +245,6 @@ class RuntimeApplication:
     @property
     def _ATTACH_OS_ATTRIBUTES_PER_SPAN(self):
         return self.getenv('IDE_HOOK_ATTACH_OS_PER_SPAN') == '1'
-    @property
-    def _CONFIG_DEFAULT(self):
-        return os.path.join(self._HOOK_DIR, 'otel_config.json')
 
     def diagnostics(self, invocation=None):
         from .diagnostics import build_snapshot
@@ -471,7 +391,7 @@ class RuntimeApplication:
         level = _runtime._resolve_log_level()
         log_path = _runtime.getenv(
             "IDE_OTEL_LOG_FILE",
-            os.path.join(_runtime._HOOK_DIR, "otel_hook.log"),
+            os.path.join(_runtime.context.paths.hook_dir, "otel_hook.log"),
         )
         try:
             os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -548,9 +468,9 @@ class RuntimeApplication:
 
     def _load_config(self) -> dict:
         _runtime = self
-        path = _runtime.getenv("IDE_OTEL_CONFIG", _runtime._CONFIG_DEFAULT)
+        path = _runtime.getenv("IDE_OTEL_CONFIG", os.path.join(_runtime.context.paths.hook_dir, "otel_config.json"))
         if not os.path.isabs(path):
-            path = os.path.join(_runtime._HOOK_DIR, path)
+            path = os.path.join(_runtime.context.paths.hook_dir, path)
         if not os.path.exists(path):
             example = _runtime._find_example_config()
             if example:
@@ -572,7 +492,7 @@ class RuntimeApplication:
         if not isinstance(shared_options, dict):
             raise ValueError("claude configuration must be an object")
         sources = {}
-        if shared_options.get("shared_config") is True and _runtime._CLI_HOOK_SOURCE == "claude":
+        if shared_options.get("shared_config") is True and _runtime.context.invocation.source == "claude":
             shared, sources = shared_claude_settings(managed_only=export_enforced(mdm))
             # Explicit hook settings override imported defaults. Enforced MDM settings
             # use only the shared source and administrator values, never local JSON.
@@ -623,10 +543,8 @@ class RuntimeApplication:
 
         _runtime.context = replace(_runtime.context, settings=replace(_runtime.context.settings,
             environment=_runtime.environment, text_preview_max_chars=preview_limit(_runtime.environment)))
-        policy_dir = os.path.join(_runtime._STATE_DIR, "capture", _runtime._CAPTURE_POLICY.fingerprint)
-        _runtime._SESSION_DIR = os.path.join(policy_dir, "sessions")
-        _runtime._BATCH_DIR = os.path.join(policy_dir, "batches")
-        _runtime._LOCK_DIR = os.path.join(policy_dir, "locks")
+        _runtime.context = replace(_runtime.context,
+            paths=_runtime.context.paths.for_policy(_runtime._CAPTURE_POLICY))
 
 
     def _load_delivery_health(self) -> dict:
@@ -851,7 +769,7 @@ class RuntimeApplication:
         """
         _runtime = self
         # Level 1: explicit source flag stamped into hook command by setup_*.
-        cli_source = _normalize_ide_name(_runtime._CLI_HOOK_SOURCE)
+        cli_source = _normalize_ide_name(_runtime.context.invocation.source)
         if cli_source:
             return cli_source
 
@@ -1029,7 +947,7 @@ class RuntimeApplication:
 
     def _cursor_subagent_bindings(self):
         _runtime = self
-        return CursorSubagentBindings(os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'cursor-subagents'),
+        return CursorSubagentBindings(os.path.join(os.path.dirname(_runtime.context.paths.session_dir), 'cursor-subagents'),
                                       ttl_seconds=_runtime._state_ttl_seconds())
 
 
@@ -1038,7 +956,7 @@ class RuntimeApplication:
         _runtime = self
         if not session_ctx or session_ctx.get('ide') != 'cursor':
             return session_ctx
-        with _runtime._acquire_lock(os.path.join(_runtime._LOCK_DIR, 'cursor-subagents.lock')):
+        with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'cursor-subagents.lock')):
             bindings = _runtime._cursor_subagent_bindings()
             binding = bindings.read(session_key, _runtime.clock.time_ns())
             if not binding:
@@ -1116,7 +1034,7 @@ class RuntimeApplication:
                   'completed_at_ns': result['completed_at_ns']
                   if result.get('status') == 'success' and result.get('background') is False else None,
                   'background': result['background'], 'status': result['status']}
-        with _runtime._acquire_lock(os.path.join(_runtime._LOCK_DIR, 'cursor-subagents.lock')):
+        with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'cursor-subagents.lock')):
             registered = _runtime._cursor_subagent_bindings().register(record, _runtime.clock.time_ns())
         if registered:
             _runtime._apply_cursor_subagent_binding(result['session_id'], _runtime._load_session_context(result['session_id']))
@@ -1132,7 +1050,7 @@ class RuntimeApplication:
             if not isinstance(result, dict) or invocation.get('cursor_child_delivered'):
                 continue
             child_key = result.get('session_id')
-            with _runtime._acquire_lock(os.path.join(_runtime._LOCK_DIR, 'cursor-subagents.lock')):
+            with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'cursor-subagents.lock')):
                 binding = _runtime._cursor_subagent_bindings().read(child_key, _runtime.clock.time_ns())
             if (not binding or binding['parent_session_id'] != session_key
                     or binding['parent_session_span_id'] != session_ctx.get('session_span_id')
@@ -1443,7 +1361,7 @@ class RuntimeApplication:
                     if record['span_id'] in attempted:
                         record['attempts'] = record.get('attempts', 0) + 1
                     if record.get('attempts', 0) >= _runtime._CAPTURE_POLICY.max_export_attempts:
-                        _runtime._atomic_write_json(os.path.join(_runtime._BATCH_DIR, record['span_id'] + '.quarantine.json'), {
+                        _runtime._atomic_write_json(os.path.join(_runtime.context.paths.batch_dir, record['span_id'] + '.quarantine.json'), {
                             'record': record, 'trace_id': latest['trace_id'],
                             'policy_id': _runtime._CAPTURE_POLICY.fingerprint, 'reason': 'export_attempts_exhausted',
                         })
@@ -2069,7 +1987,7 @@ class RuntimeApplication:
             data = _normalize_input_data({key: value for key, value in raw_input.items() if not key.startswith('_')}
                                          if isinstance(raw_input, dict) else {})
             ide = _runtime._detect_ide(data)
-            event = _runtime._event_adapter_for(ide).canonical_event_name(_get_event_name(data, override=_runtime._CLI_HOOK_EVENT))
+            event = _runtime._event_adapter_for(ide).canonical_event_name(_get_event_name(data, override=_runtime.context.invocation.event))
             _runtime._emit_stdout_response(event, ide, data)
             return 0
         _runtime._configure_logging()
@@ -2079,10 +1997,10 @@ class RuntimeApplication:
             input_data = {}
         observed_time_ns = _runtime.clock.time_ns()
         original_data = data = _normalize_input_data(input_data)
-        raw_event = _get_event_name(data, override=_runtime._CLI_HOOK_EVENT)
+        raw_event = _get_event_name(data, override=_runtime.context.invocation.event)
         ide = _runtime._detect_ide(data)
         from otel_hooks.managed import should_skip
-        if should_skip(ide, _runtime._CLI_REGISTRATION_SCOPE, raw_event):
+        if should_skip(ide, _runtime.context.invocation.registration_scope, raw_event):
             event = _runtime._event_adapter_for(ide).canonical_event_name(raw_event)
             _runtime._emit_stdout_response(event, ide, data)
             return 0
@@ -2094,8 +2012,8 @@ class RuntimeApplication:
         input_unchanged = parser_input == input_data
         data = _normalize_input_data(parser_input)
         if ide == 'copilot':
-            with _runtime._acquire_lock(os.path.join(_runtime._LOCK_DIR, 'session_ownership.lock')):
-                data = NativeSessionOwners(os.path.join(os.path.dirname(_runtime._SESSION_DIR), 'owners')).resolve(
+            with _runtime._acquire_lock(os.path.join(_runtime.context.paths.lock_dir, 'session_ownership.lock')):
+                data = NativeSessionOwners(os.path.join(os.path.dirname(_runtime.context.paths.session_dir), 'owners')).resolve(
                     ide, _runtime._event_adapter_for(ide).canonical_event_name(raw_event), data,
                 )
         short_hook = ide == "codex" and raw_event in {"SessionEnd", "Interrupt"}
