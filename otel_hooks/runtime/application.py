@@ -1665,7 +1665,7 @@ class RuntimeApplication:
         native_links = self._event_span_links(data, session_ctx) if links is None else links
         exported_links = tuple(SpanLink(f'{link.context.trace_id:032x}', f'{link.context.span_id:016x}',
                                        dict(link.attributes or {}), int(link.context.trace_flags),
-                                       link.context.trace_state.to_header()) for link in native_links)
+                                       link.context.trace_state.to_header(), link.context.is_remote) for link in native_links)
         optional = {}
         if not scope_only and data.get('_hook_log_body') is not None:
             optional = {'event_name': event_name, 'log_body': data['_hook_log_body'],

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from otel_hooks.capture import CapturePolicy
-from otel_hooks.runtime.emission import ExportSnapshot, SpanRecord, TelemetryRuntime
+from otel_hooks.runtime.emission import ExportSnapshot, SpanLink, SpanRecord, TelemetryRuntime
 from otel_hooks.timing import PersistedIdGenerator
 
 
@@ -84,6 +84,36 @@ def test_snapshot_scope_uses_package_version_unless_explicit(tmp_path, requested
     assert service.emit(snapshot).traces_accepted
     span, = exporter.get_finished_spans()
     assert (span.instrumentation_scope.name, span.instrumentation_scope.version) == ('ide-hooks', expected)
+    service.shutdown()
+
+
+def test_snapshot_preserves_remote_parent_and_link_sampling_facts(tmp_path):
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    observed = {}
+    class InspectSampler(Sampler):
+        def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
+            parent = trace.get_current_span(parent_context).get_span_context()
+            observed[name] = (parent.is_remote, tuple(link.context.is_remote for link in links or ()))
+            return SamplingResult(Decision.RECORD_AND_SAMPLE)
+        def get_description(self):
+            return 'inspect-parent'
+
+    service = runtime(tmp_path)
+    service.load()
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator(), sampler=InspectSampler())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    service.trace.set_tracer_provider(provider)
+    parent = SpanRecord('parent', '1' * 32, '2' * 16, 1, 3, parent_span_id='3' * 16,
+                        links=(SpanLink('4' * 32, '5' * 16, is_remote=True),))
+    child = SpanRecord('child', '1' * 32, '6' * 16, 2, 3, parent_span_id='2' * 16)
+    assert service.emit(ExportSnapshot((child, parent))).traces_accepted
+    assert observed == {'parent': (True, (True,)), 'child': (False, ())}
     service.shutdown()
 
 

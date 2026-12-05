@@ -111,6 +111,7 @@ class SpanLink:
     attributes: Mapping = field(default_factory=dict)
     trace_flags: int = 1
     tracestate: str | None = None
+    is_remote: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'attributes', _freeze(self.attributes))
@@ -783,7 +784,7 @@ class TelemetryRuntime:
         if not span_id:
             return self.sdk.Context()
         state = self.sdk.TraceState.from_header([tracestate]) if tracestate else self.sdk.TraceState()
-        context = self.sdk.SpanContext(int(trace_id, 16), int(span_id, 16), False,
+        context = self.sdk.SpanContext(int(trace_id, 16), int(span_id, 16), True,
                                        self.sdk.TraceFlags(flags), state)
         return self.sdk.trace.set_span_in_context(self.sdk.NonRecordingSpan(context))
 
@@ -822,7 +823,7 @@ class TelemetryRuntime:
             else:
                 parent = self._context(record.parent_trace_id or record.trace_id, record.parent_span_id,
                                        record.trace_flags, record.tracestate)
-            links = [self.sdk.Link(self.sdk.SpanContext(int(link.trace_id, 16), int(link.span_id, 16), False,
+            links = [self.sdk.Link(self.sdk.SpanContext(int(link.trace_id, 16), int(link.span_id, 16), link.is_remote,
                             self.sdk.TraceFlags(link.trace_flags),
                             self.sdk.TraceState.from_header([link.tracestate]) if link.tracestate else self.sdk.TraceState()),
                                   dict(link.attributes)) for link in record.links]
