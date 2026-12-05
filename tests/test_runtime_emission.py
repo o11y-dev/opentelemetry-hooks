@@ -310,3 +310,26 @@ def test_raising_log_bridge_cannot_abort_trace_emission(tmp_path):
     assert receipt.traces_accepted and not receipt.logs_accepted
     assert len(traces.get_finished_spans()) == 1
     service.shutdown()
+
+
+def test_missing_optional_log_bridge_keeps_successful_traces(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from otel_hooks.runtime import emission
+
+    def unavailable():
+        raise ImportError('optional bridge absent')
+    monkeypatch.setattr(emission, 'get_logging_handler', unavailable)
+    service = runtime(tmp_path, logs=True)
+    service.load()
+    traces = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(SimpleSpanProcessor(traces))
+    service.trace.set_tracer_provider(provider)
+    receipt = service.emit(ExportSnapshot((SpanRecord('callback', '1' * 32, '2' * 16, 1, 2,
+        event_name='Stop', log_body={'result': 'done'}),)))
+    assert receipt.traces_accepted and not receipt.logs_accepted
+    assert len(traces.get_finished_spans()) == 1
+    assert service.logger_provider is None and service.log_handler is None
+    service.shutdown()

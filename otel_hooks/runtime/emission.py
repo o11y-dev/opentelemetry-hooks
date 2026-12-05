@@ -434,6 +434,7 @@ class TelemetryRuntime:
         if self.logger_provider is not None:
             return True
         try:
+            get_logging_handler()  # Resolve the optional bridge before allocating workers/exporters.
             from opentelemetry.sdk._logs import LoggerProvider
             from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, SimpleLogRecordProcessor
             protocol = self.environment.get('OTEL_EXPORTER_OTLP_PROTOCOL', 'grpc').lower()
