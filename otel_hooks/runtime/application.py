@@ -785,7 +785,7 @@ class RuntimeApplication:
             user_identity=_safe_bool(_runtime.getenv('IDE_OTEL_CAPTURE_USER_IDENTITY', 'false')),
         )
         # Keep old queues separate so stricter policy never replays old content.
-        # Local span paths stay stable for Reflect's existing watcher.
+        # Local span paths stay stable for existing file consumers.
 
         _runtime.context = replace(_runtime.context, settings=replace(_runtime.context.settings,
             environment=_runtime.environment, text_preview_max_chars=preview_limit(_runtime.environment)))
