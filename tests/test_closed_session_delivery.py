@@ -1,6 +1,6 @@
 """Accepted-root callback delivery must isolate unrelated or invalid records."""
 from tests.runtime_support import use_log_handler
-from tests.runtime_support import set_trace_delivery, use_trace_provider
+from tests.runtime_support import set_trace_delivery, use_trace_provider, use_tracer
 import json
 import logging
 from pathlib import Path
@@ -121,6 +121,7 @@ def test_late_callback_retried_by_another_session_reaches_its_own_file(runtime, 
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     use_trace_provider(hook, provider)
+    use_tracer(hook, provider.get_tracer('closed-session-file-delivery'))
     monkeypatch.setattr(hook.trace, 'get_tracer_provider', lambda: provider)
     current_path = Path(hook._local_span_path('another-session'))
     hook._enable_file_exporter(str(current_path), expected_session_key='another-session')

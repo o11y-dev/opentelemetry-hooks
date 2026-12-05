@@ -35,7 +35,9 @@ def runtime(tmp_path, monkeypatch):
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     use_trace_provider(hook, provider)
-    yield provider.get_tracer('ide-hooks', '3'), exporter
+    tracer = provider.get_tracer('ide-hooks', '3')
+    use_tracer(hook, tracer)
+    yield tracer, exporter
     provider.shutdown()
 
 
@@ -108,7 +110,9 @@ def test_streaming_sampling_and_enrichment_share_session_model(runtime, monkeypa
             sampled.append(dict(attributes or {}))
             return original.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
 
-    monkeypatch.setattr(tracer, 'sampler', Sampler())
+    observed = Sampler()
+    monkeypatch.setattr(tracer, 'sampler', observed)
+    monkeypatch.setattr(hook.telemetry.tracer_provider, 'sampler', observed)
     assert hook._emit_streaming_event(tracer, 's', 'UserPromptSubmit', {
         'session_id': 's', '_hook_event_time_ns': 10, '_hook_observed_time_ns': 10}, 'claude', 'g')
     assert sampled[0]['gen_ai.provider.name'] == 'anthropic'
@@ -418,7 +422,9 @@ def test_emitted_operations_follow_pinned_registry_and_terminal_status(runtime, 
             created.append((name, dict(attributes or {})))
             return original_sampler.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
 
-    monkeypatch.setattr(tracer, 'sampler', ObservedSampler())
+    observed = ObservedSampler()
+    monkeypatch.setattr(tracer, 'sampler', observed)
+    monkeypatch.setattr(hook.telemetry.tracer_provider, 'sampler', observed)
     context = hook._create_session_context('s', {'session_id': 's', 'conversation_id': 'conversation'}, 'claude')
     terminal = ('PostToolUseFailure', {'error': 'fixture failure', 'error_type': 'tool_error',
                                      'tool_output': {'should_not_be_a_result': True}}) if failure else (
@@ -814,18 +820,18 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
     import importlib.metadata
     import opentelemetry._logs as api_logs
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
-    from opentelemetry.exporter.otlp.proto.http import _log_exporter
     from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
 
     exporter = InMemoryLogRecordExporter()
     providers = []
-    monkeypatch.setattr(_log_exporter, 'OTLPLogExporter', lambda **kwargs: exporter)
     monkeypatch.setattr(api_logs, 'set_logger_provider', providers.append)
     monkeypatch.setattr(hook, '_OTEL_LOG_HANDLER', None)
     monkeypatch.setattr(hook, '_EXPORT_DEADLINE', None)
     monkeypatch.setattr(hook, '_DELIVERY_HEALTH_PATH', str(tmp_path / 'delivery.json'))
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf')
     monkeypatch.setenv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://collector.example.test/v1/traces')
+    monkeypatch.setattr(hook.telemetry, '_exporter', lambda signal, _protocol:
+                        hook.telemetry.decorate_exporter(exporter, signal))
     assert hook._init_sdk_logger_provider({}, True) is True
     assert providers == []  # Initializing an application must not set the SDK global provider.
     owned_provider = hook._logger_provider

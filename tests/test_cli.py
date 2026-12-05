@@ -107,8 +107,8 @@ class TestDoctor:
         _write(str(config), {"hooks": {"SessionStart": [{"command": "otel-hook --claude"}]}})
         monkeypatch.setattr(
             hook_cli,
-            "_agent_config_paths",
-            lambda _global, _cwd: {agent: str(config) for agent in hook_cli._SUPPORTED_AGENTS},
+            "registration_path",
+            lambda _agent, _context: str(config),
         )
         monkeypatch.setattr(otel_hook, "_detect_ide", lambda _data: "claude")
         monkeypatch.setattr(

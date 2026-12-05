@@ -1,5 +1,5 @@
 """Meaningful tests for otel_hook.py — focused on core logic, not too many."""
-from tests.runtime_support import set_trace_delivery, use_trace_provider, use_tracer
+from tests.runtime_support import set_trace_delivery, use_emitter, use_trace_provider, use_tracer
 
 import contextlib
 import hashlib
@@ -1219,11 +1219,24 @@ class _RecordingSpan:
 class _RecordingTracer:
     def __init__(self):
         self.spans = []
+        use_emitter(otel_hook, self.emit)
 
     def start_span(self, name, **_kwargs):
         span = _RecordingSpan(name)
         self.spans.append(span)
         return span
+
+    def emit(self, snapshot, budget):
+        from otel_hooks.runtime.emission import DeliveryReceipt
+
+        assert otel_hook._load_otel_modules()
+        for record in snapshot.records:
+            span = self.start_span(record.name)
+            span.attrs.update(record.attributes)
+            if record.error:
+                span.set_status(otel_hook.Status(otel_hook.StatusCode.ERROR))
+            span.end(end_time=record.end_time_ns)
+        return DeliveryReceipt(tuple(record.span_id for record in snapshot.records), True, True)
 
 
 @pytest.fixture
@@ -2159,19 +2172,14 @@ class TestFlushStaleSessions:
         old_mtime = time.time() - 100_000
         os.utime(str(sess_file), (old_mtime, old_mtime))
 
-        tracer = mock.MagicMock()
-        mock_span = mock.MagicMock()
-        tracer.start_span.return_value = mock_span
-        mock_span.__enter__ = mock.MagicMock(return_value=mock_span)
-        mock_span.__exit__ = mock.MagicMock(return_value=False)
+        tracer = _RecordingTracer()
 
         with override(otel_hook, "_SESSION_DIR", str(session_dir)):
             with mock.patch.object(otel_hook, "_force_flush_provider"):
                 otel_hook._flush_stale_sessions(tracer)
 
         # Session span should have been emitted
-        tracer.start_span.assert_called_once()
-        assert tracer.start_span.call_args[0][0] == "o11y.client.session"
+        assert [span.name for span in tracer.spans] == ["o11y.client.session"]
         # File should be removed
         assert not sess_file.exists()
 

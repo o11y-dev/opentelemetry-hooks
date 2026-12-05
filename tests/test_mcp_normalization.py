@@ -15,7 +15,7 @@ def mcp_runtime(monkeypatch):
     monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy(mode="full"))
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
     monkeypatch.setattr(enrichment, "_collect_event_enrichment_attributes", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(enrichment, "_detect_client_version", lambda *_args: None)
+    monkeypatch.setattr(enrichment, "_detect_client_version", lambda *_args, **_kwargs: None)
     logger = Mock()
     use_log_handler(hook, logger)
     return logger

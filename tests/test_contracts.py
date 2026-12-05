@@ -396,15 +396,15 @@ def test_doctor_reports_enabled_log_exporter_failure(monkeypatch, isolated_state
     monkeypatch.setenv("IDE_OTEL_ENABLE_LOGS", "true")
     monkeypatch.setattr(
         hook_cli,
-        "_agent_config_paths",
-        lambda _global, _cwd: {agent: "/fixture" for agent in hook_cli._SUPPORTED_AGENTS},
+        "registration_path",
+        lambda _agent, _context: "/fixture",
     )
     monkeypatch.setattr(hook_cli, "_registered_hook_events", lambda _agent, _path: ["Stop"])
     monkeypatch.setattr(otel_hook, "_detect_ide", lambda _data: "codex")
     otel_hook._record_delivery_health("traces", True)
     otel_hook._record_delivery_health("logs", False)
 
-    report, exit_code = hook_cli._doctor_report(otel_hook, ("codex",), True, ".")
+    report, exit_code = hook_cli._doctor_report(otel_hook.diagnostics(), ("codex",), True, ".")
     assert exit_code == 1
     assert report["exporter"]["status"] == "failing_recent"
     assert {failure["signal"] for failure in report["recent_delivery_failures"]} == {"logs"}

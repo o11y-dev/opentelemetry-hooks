@@ -541,7 +541,9 @@ def test_sessionless_sampling_receives_known_identity(runtime, monkeypatch, batc
         def should_sample(self, parent_context, trace_id, name, kind=None, attributes=None, links=None, trace_state=None):
             created.append(dict(attributes or {}))
             return sampler.should_sample(parent_context, trace_id, name, kind, attributes, links, trace_state)
-    monkeypatch.setattr(tracer, 'sampler', Sampler())
+    observed = Sampler()
+    monkeypatch.setattr(tracer, 'sampler', observed)
+    monkeypatch.setattr(hook.telemetry.tracer_provider, 'sampler', observed)
     monkeypatch.setattr(hook, '_load_input', lambda: {'hook_event_name': 'PreToolUse', 'model': 'gpt-4o'})
     assert hook.main() == 0
     assert created[0]['gen_ai.request.model'] == 'gpt-4o'

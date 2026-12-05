@@ -35,6 +35,7 @@ class _TestTransport:
         self.service = None
         self.trace_delivery = None
         self.signal_results = {}
+        self.emitter = None
 
     def create(self, settings, paths, budget, health_sink=None, **kwargs):
         previous = self.service
@@ -61,7 +62,7 @@ class _TestTransport:
         service._flush_signal = flush
 
         def deliver(snapshot, execution_budget=None):
-            receipt = emit(snapshot, execution_budget)
+            receipt = (self.emitter or emit)(snapshot, execution_budget)
             if receipt.initialized and self.trace_delivery is not None:
                 accepted = self.trace_delivery(authoritative_signal='traces')
                 receipt = replace(receipt, traces_accepted=receipt.traces_accepted and accepted)
@@ -98,6 +99,11 @@ def use_tracer(application, tracer):
     transport.tracer = tracer
     if transport.service is not None:
         transport.service.trace.get_tracer = lambda *_args, **_kwargs: tracer
+
+
+def use_emitter(application, emitter):
+    """Capture immutable snapshots with a fixture-owned delivery implementation."""
+    _transport(application).emitter = emitter
 
 
 def use_log_handler(application, handler, provider=None):
