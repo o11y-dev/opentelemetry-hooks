@@ -41,6 +41,7 @@ def test_resource_encoding_is_resolved_before_explicit_provider_attributes(tmp_p
         attributes = current.telemetry.tracer_provider.resource.attributes
         assert attributes['team'] == 'platform,infra'
         assert attributes['tag'] == 'a+b'
+        assert isinstance(attributes.get('service.instance.id'), str)
     finally:
         current.telemetry.shutdown()
 

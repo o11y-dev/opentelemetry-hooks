@@ -361,6 +361,13 @@ class TelemetryRuntime:
         # resolved configured resource fields into this instance's attributes.
         defaults = {'telemetry.sdk.language': 'python', 'telemetry.sdk.name': 'opentelemetry',
                     'telemetry.sdk.version': version('opentelemetry-sdk')}
+        # The SDK's default instance detector is process-scoped and does not
+        # consult environment settings. Keep its stable identity without running
+        # environment-based detectors against another application's settings.
+        from opentelemetry.sdk import resources
+        detector = getattr(resources, 'ServiceInstanceIdResourceDetector', None)
+        if detector is not None:
+            defaults.update(detector().detect().attributes)
         configured = {}
         for pair in self.environment.get('OTEL_RESOURCE_ATTRIBUTES', '').split(','):
             if '=' in pair:
