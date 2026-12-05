@@ -81,7 +81,8 @@ def test_recovery_without_a_second_start_retains_both_tool_operations(
 
     accepted = {span_key(span): span for span in exporter.get_finished_spans()}
     assert attempted.keys() <= accepted.keys()
-    assert all(identity(accepted[key]) == value for key, value in attempted.items())
+    for key, value in attempted.items():
+        assert identity(accepted[key]) == value
     tools = {span.attributes['gen_ai.tool.call.id']: span
              for span in accepted.values() if span.attributes.get('o11y.span.role') == 'tool'}
     assert set(tools) == {'first-tool', 'second-tool'}

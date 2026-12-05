@@ -135,6 +135,7 @@ class SpanRecord:
     log_body: object = field(default=_MISSING, repr=False)
     log_attributes: Mapping = field(default_factory=dict)
     standalone_file: str | None = None
+    parent_is_remote: bool | None = None
 
     def __post_init__(self):
         object.__setattr__(self, 'attributes', _freeze(self.attributes))
@@ -780,11 +781,11 @@ class TelemetryRuntime:
             self.failures.add('logs')
             self.record_health('logs', False, error)
 
-    def _context(self, trace_id, span_id, flags=1, tracestate=None):
+    def _context(self, trace_id, span_id, flags=1, tracestate=None, *, is_remote=True):
         if not span_id:
             return self.sdk.Context()
         state = self.sdk.TraceState.from_header([tracestate]) if tracestate else self.sdk.TraceState()
-        context = self.sdk.SpanContext(int(trace_id, 16), int(span_id, 16), True,
+        context = self.sdk.SpanContext(int(trace_id, 16), int(span_id, 16), is_remote,
                                        self.sdk.TraceFlags(flags), state)
         return self.sdk.trace.set_span_in_context(self.sdk.NonRecordingSpan(context))
 
@@ -819,10 +820,15 @@ class TelemetryRuntime:
             parent_key = (int(record.parent_trace_id or record.trace_id, 16), int(record.parent_span_id, 16)) if record.parent_span_id else None
             if parent_key in records:
                 parent_span = start(records[parent_key])
-                parent = self.sdk.trace.set_span_in_context(self.sdk.NonRecordingSpan(parent_span.get_span_context()))
+                parent_facts = parent_span.get_span_context()
+                remote = False if record.parent_is_remote is None else record.parent_is_remote
+                parent = self.sdk.trace.set_span_in_context(self.sdk.NonRecordingSpan(self.sdk.SpanContext(
+                    parent_facts.trace_id, parent_facts.span_id, remote,
+                    parent_facts.trace_flags, parent_facts.trace_state)))
             else:
                 parent = self._context(record.parent_trace_id or record.trace_id, record.parent_span_id,
-                                       record.trace_flags, record.tracestate)
+                                       record.trace_flags, record.tracestate,
+                                       is_remote=record.parent_is_remote is not False)
             links = [self.sdk.Link(self.sdk.SpanContext(int(link.trace_id, 16), int(link.span_id, 16), link.is_remote,
                             self.sdk.TraceFlags(link.trace_flags),
                             self.sdk.TraceState.from_header([link.tracestate]) if link.tracestate else self.sdk.TraceState()),

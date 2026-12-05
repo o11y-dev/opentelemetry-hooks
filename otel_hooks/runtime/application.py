@@ -1646,7 +1646,7 @@ class RuntimeApplication:
                              event_name, data, ide, role='callback', session_ctx=None, batch_model=None,
                              parent_span_id=None, parent_trace_id=None, trace_flags=1, tracestate=None,
                              before_attributes=None, after_attributes=None, scope_only=False,
-                             standalone_file=None, links=None):
+                             standalone_file=None, links=None, parent_is_remote=None):
         """Prepare a committed export record without creating an SDK span or log."""
         provider = self.telemetry.tracer_provider
         limit = getattr(getattr(provider, '_span_limits', None), 'max_span_attributes', 128)
@@ -1673,6 +1673,7 @@ class RuntimeApplication:
         record = SpanRecord(name, trace_id, span_id, start_time_ns, end_time_ns,
             parent_span_id=parent_span_id, parent_trace_id=parent_trace_id,
             attributes=view.attributes, links=exported_links, trace_flags=flags, tracestate=tracestate,
+            parent_is_remote=parent_is_remote,
             error=view.error, standalone_file=standalone_file, **optional)
         return record, view
 
@@ -1719,7 +1720,7 @@ class RuntimeApplication:
                 parent_span_id=record['parent_span_id'], trace_flags=current.get('trace_flags', '01'),
                 tracestate=current.get('tracestate'), event_name=record['event'], data=record['data'], ide=ide,
                 role=role, session_ctx=current, before_attributes=timing, after_attributes=final,
-                scope_only=record.get('scope_only', False))
+                scope_only=record.get('scope_only', False), parent_is_remote=True)
             prepared.append((record, snapshot, view))
         receipt = self.telemetry.emit(ExportSnapshot(tuple(item[1] for item in prepared)), self.context.budget)
         attempted = set(receipt.attempted_span_ids)
