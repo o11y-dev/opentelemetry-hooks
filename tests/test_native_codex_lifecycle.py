@@ -1,4 +1,5 @@
 """SDK contracts for Codex agent launches and branch-local callbacks."""
+from tests.runtime_support import set_trace_delivery
 import hashlib
 import json
 
@@ -84,13 +85,13 @@ def test_codex_child_prompts_keep_nested_launch_parent_and_root_generation(
     if mode == 'metadata_only':
         assert 'PRIVATE_TASK_TEXT' not in '\n'.join(path.read_text() for path in root.rglob('*.json*'))
     if retry_child:
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     _send(send, 'SubagentStop', 100, agent='leaf', turn='leaf-turn')
     if retry_child:
         before_exports = [span for span in by_role(exporter, 'subagent')
                           if span.attributes['o11y.client.agent_id'] == 'leaf']
         before = before_exports[-1]
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {'_replay_only': True}, 'codex', None)
         after_exports = [span for span in by_role(exporter, 'subagent')
                          if span.attributes['o11y.client.agent_id'] == 'leaf']

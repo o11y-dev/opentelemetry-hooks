@@ -1,4 +1,6 @@
 """Accepted-root callback delivery must isolate unrelated or invalid records."""
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
 import logging
 from pathlib import Path
@@ -32,7 +34,7 @@ def event_logs(runtime, monkeypatch):
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=True, logs_enabled=True))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, provider)
     yield exporter
     provider.shutdown()
 
@@ -118,6 +120,7 @@ def test_late_callback_retried_by_another_session_reaches_its_own_file(runtime, 
     monkeypatch.setattr(hook, '_FILE_EXPORTER_PATHS', set())
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
+    use_trace_provider(hook, provider)
     monkeypatch.setattr(hook.trace, 'get_tracer_provider', lambda: provider)
     current_path = Path(hook._local_span_path('another-session'))
     hook._enable_file_exporter(str(current_path), expected_session_key='another-session')
@@ -157,10 +160,10 @@ def test_deferred_callback_append_after_root_snapshot_survives_ack(runtime, even
     assert observe('SessionStart', 10) == 0
     assert observe('BeforeAgent', 20) == 0
     assert observe('AfterAgent', 30) == 0
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert observe('SessionEnd', 40) == 0
     original = sdk_contracts.by_role(exporter, 'session')[-1]
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
 
     before_append = threading.Event()
     snapshot_frozen = threading.Event()

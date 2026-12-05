@@ -1,4 +1,6 @@
 """SDK regressions for Gemini invocation correlation and session closure."""
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery
 import pytest
 
 from tests.runtime_support import app as hook
@@ -130,12 +132,12 @@ def test_idless_gemini_invocation_identity_survives_export_retry(runtime, monkey
     send('BeforeAgent', 1)
     send('BeforeTool', 3, tool_name='run_shell_command', tool_input=arguments)
     send('BeforeModel', 5)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('AfterTool', 9, tool_name='run_shell_command', tool_input=arguments)
     send('AfterAgent', 11)
     before_exports = by_role(exporter, 'tool')
     before = before_exports[-1]
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('SessionEnd', 12)
     after_exports = by_role(exporter, 'tool')
     assert len(after_exports) > len(before_exports)
@@ -165,7 +167,7 @@ def native_gemini_logs(runtime, monkeypatch):
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=True, logs_enabled=True))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, provider)
     yield exporter
     provider.shutdown()
 
@@ -231,11 +233,11 @@ def test_gemini_failed_root_replay_does_not_replace_later_end_observations(
     send('SessionStart', 10, event_id=None)
     send('BeforeAgent', 20, event_id=None)
     send('AfterAgent', 30, event_id=None)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('SessionEnd', 40, event_id=None, reason='exit')
     first = by_role(exporter, 'session')[-1]
     first_export_count = len(by_role(exporter, 'session'))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('SessionEnd', 50, event_id=None, reason='exit')
     send('SessionEnd', 60, event_id=None, reason='exit')
 
@@ -403,14 +405,14 @@ def test_failed_gemini_late_end_replays_exact_observation_without_reexporting_ro
     send('AfterAgent', 30, event_id=None)
     send('SessionEnd', 40, event_id=None, reason='exit')
     session = by_role(exporter, 'session')[0]
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('SessionEnd', 50, event_id=None, reason='exit', note='API_KEY=late-secret')
     first_exports = [span for span in _gemini_end_callbacks(exporter) if span.start_time == 50]
     assert len(first_exports) == 1
     first_log = next(record for record in _gemini_end_logs(native_gemini_logs)
                      if record.body['timestamp_ns'] == 50)
     assert all('late-secret' not in path.read_text() for path in root.rglob('*.json*'))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('SessionEnd', 60, event_id=None, reason='exit')
 
     replayed = [span for span in _gemini_end_callbacks(exporter) if span.start_time == 50]

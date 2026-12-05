@@ -1,4 +1,6 @@
 """Native Cursor identities must remain independent across state domains."""
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery
 
 import json
 import logging
@@ -39,10 +41,10 @@ def test_equal_native_session_and_generation_ids_preserve_delivery(
             output='fixture', duration=0.01)
     failed_start = len(exporter.get_finished_spans())
     if not batch_on_stop:
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe('postToolUse', 60, tool_name='Shell', tool_use_id='native-call',
             tool_input={'command': 'printf fixture'}, tool_output='fixture', duration=0.01)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe('stop', 70)
 
     generations = sdk_contracts.by_role(exporter, 'generation')
@@ -59,7 +61,7 @@ def test_equal_native_session_and_generation_ids_preserve_delivery(
     }
     retry_start = len(exporter.get_finished_spans())
 
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     observe('sessionEnd', 80, reason='completed', final_status='success')
     retried = {
         span.context.span_id: (span.context.trace_id, span.parent, span.start_time, span.end_time, span.name)
@@ -144,7 +146,7 @@ def event_logs(runtime, monkeypatch):
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, provider)
     yield exporter
     provider.shutdown()
 

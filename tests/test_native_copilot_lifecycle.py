@@ -1,4 +1,6 @@
 """Copilot callback ownership and durable lifecycle contracts through the SDK."""
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery
 import json
 import logging
 from pathlib import Path
@@ -40,7 +42,7 @@ def copilot(runtime, monkeypatch, capsys):
     logger = logging.Logger('copilot-lifecycle', level=logging.DEBUG)
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, provider)
     observed = []
 
     def send(event, timestamp, session=ROOT, **fields):
@@ -268,16 +270,15 @@ def test_resume_after_failed_finalization_keeps_new_events_and_retry_identity(
     send('postToolUse', 40, **tool_fields('original-call'),
          toolResult={'resultType': 'success', 'textResultForLlm': 'original result'})
     if failure_stage == 'generation':
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('agentStop', 50, stopReason='end_turn')
     if failure_stage == 'session':
-        monkeypatch.setattr(hook, '_force_flush_provider',
-                            lambda **kwargs: not by_role(copilot.spans, 'session'))
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: not by_role(copilot.spans, 'session'))
     send('sessionEnd', 60, reason='complete')
     original = by_role(copilot.spans, 'generation')[0]
     original_root = by_role(copilot.spans, 'session')[0] if failure_stage == 'session' else None
     assert hook._load_session_context(ROOT)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('sessionStart', 70, source='resume')
     send('userPromptSubmitted', 80, prompt='resumed generation')
     send('preToolUse', 90, **tool_fields('resumed-call', 'printf "resumed generation\\n"'))

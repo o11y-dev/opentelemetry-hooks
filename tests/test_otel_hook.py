@@ -1,4 +1,5 @@
 """Meaningful tests for otel_hook.py — focused on core logic, not too many."""
+from tests.runtime_support import set_trace_delivery
 
 import contextlib
 import hashlib
@@ -1237,7 +1238,7 @@ def isolated_hook_state(monkeypatch, tmp_path):
     monkeypatch.setattr(otel_hook, "_session_trace_context", lambda _ctx: None)
     monkeypatch.setattr(otel_hook, "_span_context", lambda _span: contextlib.nullcontext())
     monkeypatch.setattr(otel_hook, "_log_with_span", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(otel_hook, "_force_flush_provider", lambda *_args, **_kwargs: True)
+    set_trace_delivery(monkeypatch, otel_hook, lambda *_args, **_kwargs: True)
     monkeypatch.setenv("IDE_OTEL_BATCH_ON_STOP", "true")
     return state_dir
 
@@ -1312,7 +1313,7 @@ class TestCrossAgentBatchLifecycle:
             calls.append(kwargs)
             return kwargs.get("authoritative_signal") == "traces"
 
-        monkeypatch.setattr(otel_hook, "_force_flush_provider", force_flush)
+        set_trace_delivery(monkeypatch, otel_hook, force_flush)
         tracer = _RecordingTracer()
         ctx = otel_hook._load_session_context(session_id)
         assert otel_hook._flush_generation(
@@ -2360,7 +2361,7 @@ class TestMainFlow:
         monkeypatch.setattr(otel_hook, "_flush_stale_sessions", lambda tracer: None)
         monkeypatch.setattr(otel_hook, "_queue_standalone_observation", lambda *args: None)
         monkeypatch.setattr(otel_hook, "_drain_closed_session_observations", lambda *args: None)
-        monkeypatch.setattr(otel_hook, "_force_flush_provider", lambda **kw: None)
+        set_trace_delivery(monkeypatch, otel_hook, lambda **kw: None)
         mock_span_cm = mock.MagicMock()
         mock_span_cm.__enter__ = mock.MagicMock(return_value=mock_span_cm)
         mock_span_cm.__exit__ = mock.MagicMock(return_value=False)

@@ -1,4 +1,7 @@
 """Semantic-convention acceptance checks against SDK spans and decoded OTLP."""
+from tests.runtime_support import use_tracer
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
 import logging
 from pathlib import Path
@@ -26,11 +29,12 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', False)
     monkeypatch.setenv('IDE_OTEL_MASK_PROMPTS', 'false')
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
     exporter = InMemorySpanExporter()
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
+    use_trace_provider(hook, provider)
     yield provider.get_tracer('ide-hooks', '3'), exporter
     provider.shutdown()
 
@@ -122,7 +126,7 @@ def test_async_child_keeps_original_scope_after_root_stop_through_runtime(runtim
     monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
-    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    use_tracer(hook, tracer)
     monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
     events = [('UserPromptSubmit', 10, {}), ('SubagentStart', 20, {'agent_id': 'child'}),
               ('Stop', 30, {}), ('PreToolUse', 40, {'agent_id': 'child', 'tool_name': 'read', 'tool_use_id': 'call'}),
@@ -179,13 +183,13 @@ def test_batch_deferred_scope_retry_uses_stable_id_and_session_end_closes_missin
     assert hook._flush_generation(tracer, 'g', context, 'claude')
     assert not [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     saved = hook._load_session_context('s')['stream_scopes'][0]['span_id']
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert not hook._finalize_session(tracer, 's', context, 'claude')
     first = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     assert len(first) == 1
     assert first[0].context.span_id == int(saved, 16)
     assert first[0].attributes['o11y.timing.basis'] == 'timeout'
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     assert hook._finalize_session(tracer, 's', context, 'claude')
     retried = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'subagent']
     assert len(retried) == 2
@@ -219,12 +223,12 @@ def test_failed_generation_retry_does_not_duplicate_deferred_child(runtime, monk
                                      ('Stop', 30, {})]:
         hook._append_batch_event('g', event, {'session_id': 's', '_hook_event_time_ns': timestamp,
                                              '_hook_observed_time_ns': timestamp, **fields})
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert not hook._flush_generation(tracer, 'g', context, 'claude')
     pending = hook._load_session_context('s')['stream_scopes']
     assert len(pending) == 1
     saved = pending[0]['span_id']
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     assert hook._flush_generation(tracer, 'g', hook._load_session_context('s'), 'claude')
     assert len(hook._load_session_context('s')['stream_scopes']) == 1
     assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {
@@ -244,7 +248,7 @@ def test_explicit_session_end_uses_observed_time_and_session_end_reason(runtime,
     monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
-    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    use_tracer(hook, tracer)
     monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
     monkeypatch.setattr(hook, '_load_input', lambda: {
         'hook_event_name': 'SessionEnd', 'session_id': 's', 'timestamp_ns': 60})
@@ -525,11 +529,11 @@ def test_buffered_retry_preserves_export_ids_times_and_session_parent(runtime, m
                              ('PostToolUse', 200, {'tool_use_id': 'call'}), ('Stop', 300, {})]:
         hook._append_batch_event('s-g', event, {'session_id': 's', '_hook_event_time_ns': ts,
                                               '_hook_observed_time_ns': ts + 10, **extra})
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert not hook._flush_generation(tracer, 's-g', context, 'claude')
     first = exporter.get_finished_spans()
     exporter.clear()
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     assert hook._flush_generation(tracer, 's-g', context, 'claude')
     second = exporter.get_finished_spans()
     assert [(s.context.span_id, s.start_time, s.end_time) for s in first] == [
@@ -569,13 +573,13 @@ def test_streaming_parallel_async_scopes_and_retry(runtime, monkeypatch):
     assert by_role['subagent'].end_time == 70
     assert by_role['generation'].end_time == 40
     assert by_role['tool'].parent.span_id == by_role['subagent'].context.span_id
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert not hook._emit_streaming_event(tracer, 's', 'Notification', {'session_id': 's',
                                          '_hook_observed_time_ns': 80}, 'claude', None)
     queued = hook._load_session_context('s')['stream_outbox']
     assert queued
     saved = queued[0]['span_id']
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     hook._emit_streaming_event(tracer, 's', 'Notification', {'session_id': 's',
                                '_hook_observed_time_ns': 90}, 'claude', None)
     assert sum(f'{s.context.span_id:016x}' == saved for s in exporter.get_finished_spans()) == 2
@@ -596,7 +600,7 @@ def test_decoded_otlp_log_body_type_timestamp_status_and_native_context(runtime,
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     logger = logging.Logger('callback-test')
     logger.addHandler(Handler(logger_provider=provider))
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, provider)
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
     with tracer.start_as_current_span('failure') as span:
         hook._populate_span(span, 'PostToolUseFailure', {'_hook_log_body': {'unicode': 'é', 'zero': 0, 'null': None},
@@ -691,7 +695,7 @@ def test_log_bridge_preserves_original_nanosecond_times(runtime, monkeypatch):
     logger = logging.Logger('precise-time')
     logger.addHandler(Handler(logger_provider=provider))
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, provider)
     hook._emit_event_log('Stop', {'_hook_log_body': {}, '_hook_event_time_ns': 1_771_234_567_891_234_567,
                                 '_hook_observed_time_ns': 1_771_234_568_000_000_001})
     record = exporter.get_finished_logs()[0].log_record
@@ -829,7 +833,7 @@ def test_real_sdk_log_initializer_preserves_scope_body_and_nanoseconds(runtime, 
     owned_provider = hook._logger_provider
     logger = logging.Logger('real-bridge', level=logging.INFO)
     logger.addHandler(hook._OTEL_LOG_HANDLER)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, owned_provider)
     body = {'zero': 0, 'nullable': None, 'flag': False, 'nested': {'items': [1, 'é', True]}}
     event_time, observed_time = 1_771_234_567_891_234_567, 1_771_234_568_000_000_001
     tracer, _ = runtime
@@ -884,7 +888,7 @@ def test_retry_budget_quarantines_records_with_original_identity(runtime, monkey
     context = hook._create_session_context('s', {'session_id': 's'}, 'claude')
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(max_export_attempts=2))
     hook._append_batch_event('g', 'Stop', {'session_id': 's', '_hook_observed_time_ns': 100})
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert not hook._flush_generation(tracer, 'g', context, 'claude')
     first_ids = [s.context.span_id for s in exporter.get_finished_spans()]
     assert not hook._flush_generation(tracer, 'g', context, 'claude')

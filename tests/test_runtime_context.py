@@ -86,6 +86,7 @@ def test_injected_runtime_exports_a_session_with_instance_provider(tmp_path, mon
     from otel_hooks.timing import PersistedIdGenerator
 
     current = application(tmp_path, 'session')
+    current._apply_config_env(current._load_config())
     assert current._load_otel_modules()
     exporter = InMemorySpanExporter()
     provider = TracerProvider(id_generator=PersistedIdGenerator())

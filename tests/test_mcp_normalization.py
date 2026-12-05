@@ -1,4 +1,5 @@
 """MCP identity stays canonical across parsing, correlation, and emission."""
+from tests.runtime_support import use_log_handler
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -16,7 +17,7 @@ def mcp_runtime(monkeypatch):
     monkeypatch.setattr(enrichment, "_collect_event_enrichment_attributes", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(enrichment, "_detect_client_version", lambda *_args: None)
     logger = Mock()
-    monkeypatch.setattr(hook, "_get_otel_logger", lambda _name: logger)
+    use_log_handler(hook, logger)
     return logger
 
 

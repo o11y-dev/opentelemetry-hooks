@@ -1,4 +1,5 @@
 """Capture contract: preserve provider evidence without bypassing privacy policy."""
+from tests.runtime_support import use_log_handler
 import json
 import os
 import subprocess
@@ -134,7 +135,7 @@ def test_policy_change_isolates_old_queue_but_preserves_reflect_directory(isolat
 def test_primary_log_body_and_trace_correlation_without_legacy_fanout(monkeypatch):
     logger = Mock()
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
-    monkeypatch.setattr(hook, "_get_otel_logger", lambda name: logger)
+    use_log_handler(hook, logger)
     body = {"toolInput": {"command": "echo hello"}, "unknown": [None, True, 42]}
     hook._emit_event_log("PreToolUse", {"_hook_attributes": {}, "_hook_log_body": body, "session_id": "s"})
     record = logger.handle.call_args.args[0]
@@ -233,7 +234,7 @@ def test_sdk_exports_raw_json_body_with_active_span_context(monkeypatch):
     logger = logging.Logger("capture-test", level=logging.INFO)
     logger.addHandler(handler)
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", True)
-    monkeypatch.setattr(hook, "_get_otel_logger", lambda name: logger)
+    use_log_handler(hook, logger, logs)
     provider = TracerProvider()
     body = {"camelCase": {"numbers": [1, 2], "null": None, "boolean": True}}
     with provider.get_tracer("test").start_as_current_span("hook") as span:
@@ -434,7 +435,7 @@ def test_shell_mcp_and_conversation_evidence_stays_on_spans(
         data["_hook_log_body"] = captured
     logger, span = Mock(), Mock()
     monkeypatch.setattr(hook, "_LOGS_INITIALIZED", logs_enabled)
-    monkeypatch.setattr(hook, "_get_otel_logger", lambda name: logger)
+    use_log_handler(hook, logger if logs_enabled else None)
     hook._populate_span(span, event, data, provider)
     attrs = {call.args[0]: call.args[1] for call in span.set_attribute.call_args_list}
     assert expected.items() <= attrs.items()

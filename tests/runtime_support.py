@@ -1,8 +1,10 @@
 """Injected application used by runtime unit tests instead of facade globals."""
 from pathlib import Path
 from contextlib import contextmanager
+from dataclasses import replace
 
 from otel_hooks.runtime.application import RuntimeApplication
+from otel_hooks.runtime.emission import TelemetryRuntime
 
 
 SOURCE_FILE = str(Path(__file__).resolve().parents[1] / 'otel_hook.py')
@@ -19,3 +21,100 @@ def override(application, name, value):
         yield value
     finally:
         setattr(application, name, original)
+
+
+class _TestTransport:
+    """Own injected SDK collectors independently of an application's settings."""
+
+    def __init__(self, application):
+        self.application = application
+        self.traces = None
+        self.tracer = None
+        self.logs = None
+        self.handler = None
+        self.service = None
+        self.trace_delivery = None
+        self.signal_results = {}
+
+    def create(self, settings, paths, budget, health_sink=None, **kwargs):
+        previous = self.service
+        service = TelemetryRuntime(settings, paths, budget, health_sink, **kwargs)
+        service.load()
+        service.tracer_provider = self.traces
+        if self.tracer is not None:
+            service.trace.get_tracer = lambda *_args, **_kwargs: self.tracer
+        service.logger_provider = self.logs
+        service.log_handler = self.handler
+        if previous is not None:
+            service.file_exporter_paths = previous.file_exporter_paths
+            service.standalone_identity = previous.standalone_identity
+        # SDK collector lifetimes belong to the fixture, which closes them.
+        service.shutdown = lambda: None
+        emit = service.emit
+        flush_signal = service._flush_signal
+
+        def flush(provider, signal, timeout_millis, execution_budget=None):
+            if signal in self.signal_results:
+                return self.signal_results[signal]
+            return flush_signal(provider, signal, timeout_millis, execution_budget)
+
+        service._flush_signal = flush
+
+        def deliver(snapshot, execution_budget=None):
+            receipt = emit(snapshot, execution_budget)
+            if receipt.initialized and self.trace_delivery is not None:
+                accepted = self.trace_delivery(authoritative_signal='traces')
+                receipt = replace(receipt, traces_accepted=receipt.traces_accepted and accepted)
+            return receipt
+
+        service.emit = deliver
+        self.service = service
+        return service
+
+
+def _transport(application):
+    current = getattr(application, '_test_transport', None)
+    if current is None:
+        current = _TestTransport(application)
+        application._test_transport = current
+        application.telemetry_factory = current.create
+        application._telemetry = None
+    return current
+
+
+def use_trace_provider(application, provider):
+    """Install an externally owned in-memory provider through the factory seam."""
+    transport = _transport(application)
+    transport.traces = provider
+    if '_local_spans_enabled' not in vars(application):
+        application._local_spans_enabled = lambda: False
+    if transport.service is not None:
+        transport.service.tracer_provider = provider
+
+
+def use_tracer(application, tracer):
+    """Supply the fixture's tracer to each newly configured transport instance."""
+    transport = _transport(application)
+    transport.tracer = tracer
+    if transport.service is not None:
+        transport.service.trace.get_tracer = lambda *_args, **_kwargs: tracer
+
+
+def use_log_handler(application, handler, provider=None):
+    """Keep a fixture-owned log collector available across settings changes."""
+    transport = _transport(application)
+    transport.logs, transport.handler = provider, handler
+    if transport.service is not None:
+        transport.service.logger_provider = provider
+        transport.service.log_handler = handler
+
+
+def set_trace_delivery(monkeypatch, application, callback):
+    """Control acknowledgment after either a snapshot or a batch SDK flush."""
+    _transport(application).trace_delivery = callback
+    monkeypatch.setattr(application, '_force_flush_provider', callback)
+
+
+def set_signal_delivery(application, **results):
+    """Specify independent SDK signal outcomes for acknowledgment contracts."""
+    _transport(application).signal_results.update(results)

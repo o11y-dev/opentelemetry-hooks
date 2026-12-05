@@ -1,4 +1,5 @@
 """Resolved Cursor model identities survive selection labels and delivery retries."""
+from tests.runtime_support import set_trace_delivery
 
 import json
 
@@ -143,7 +144,7 @@ def test_cursor_new_model_and_retry_retain_native_evidence(runtime, monkeypatch,
     send('preToolUse', 40, model='default', tool_name='Read', tool_use_id='read-call')
     send('postToolUse', 50, model='default', tool_name='Read', tool_use_id='read-call')
     assert hook._load_session_context('s')['last_known_model'] == next_model
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     failed_start = len(exporter.get_finished_spans())
     send('stop', 60, model='default')
     failed = exporter.get_finished_spans()[failed_start:]
@@ -152,7 +153,7 @@ def test_cursor_new_model_and_retry_retain_native_evidence(runtime, monkeypatch,
                                     dict(span.attributes)) for span in failed}
     assert sdk_contracts.by_role(exporter, 'generation')[-1].attributes['gen_ai.request.model'] == next_model
     retry_start = len(exporter.get_finished_spans())
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('sessionEnd', 70, model='default')
     retried = {span.context.span_id: (span.context.trace_id, span.parent, span.start_time, span.end_time,
                                      dict(span.attributes))

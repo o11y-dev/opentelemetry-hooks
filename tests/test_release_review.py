@@ -1,4 +1,7 @@
 """Real SDK regressions from the final 0.16.0 release review."""
+from tests.runtime_support import use_tracer
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import hashlib
 import json
 import os
@@ -31,12 +34,13 @@ def runtime(tmp_path, monkeypatch):
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
         monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         exporter = InMemorySpanExporter()
         provider = TracerProvider(id_generator=PersistedIdGenerator())
         provider.add_span_processor(SimpleSpanProcessor(exporter))
+        use_trace_provider(hook, provider)
         tracer = provider.get_tracer('release-review')
-        monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+        use_tracer(hook, tracer)
 
         def send(event, timestamp, **fields):
             payload = {'session_id': 's', 'hook_event_name': event, 'timestamp_ns': timestamp,
@@ -93,14 +97,14 @@ def test_streaming_generation_identity_and_key_survive_export_retry(runtime, mon
     tracer, exporter, send, _ = runtime
     monkeypatch.setattr(hook, '_batch_enabled', lambda: False)
     send('UserPromptSubmit', 10)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('Stop', 20)
     before = by_role(exporter, 'generation')[-1]
     queued = hook._load_session_context('s')['stream_outbox']
     generation = next(record for record in queued if record['role'] == 'generation')
     assert generation['generation_key'] == 's_gen_1'
     assert 'generation_id' not in generation['data']
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     assert hook._emit_streaming_event(tracer, 's', 'Stop', {'_replay_only': True}, 'claude', None)
     after = by_role(exporter, 'generation')[-1]
     assert after.context == before.context
@@ -171,14 +175,14 @@ def test_native_claude_message_identity_survives_batch_retry(runtime, monkeypatc
     send('UserPromptSubmit', 5)
     send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
          turn_id='turn', message_id='message', final=True, delta='DONE')
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('Stop', 20)
     before = next(span for span in by_role(exporter, 'callback') if span.name.endswith('.MessageDisplay'))
     queued = next(entry['data'] for entry in hook._load_batch_events('s_gen_1')
                   if entry['event'] == 'MessageDisplay')
     assert queued['_hook_observed_agent_engine'] == 'claude'
     assert 'transcript_path' not in queued
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     assert hook._flush_generation(tracer, 's_gen_1', hook._load_session_context('s'), 'claude')
     after = [span for span in by_role(exporter, 'callback') if span.name.endswith('.MessageDisplay')][-1]
     assert after.attributes['o11y.client.name'] == 'claude'
@@ -197,7 +201,7 @@ def test_native_claude_message_identity_survives_streaming_retry(runtime, monkey
     # the first observed generation callback and contributes a shared turn_id.
     send('MessageDisplay', 10, transcript_path='/private/claude/session.jsonl',
          turn_id='turn', message_id='message', final=True, delta='DONE')
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('Stop', 20)
     before = by_role(exporter, 'generation')[-1]
     assert before.attributes['o11y.client.name'] == 'claude'
@@ -206,7 +210,7 @@ def test_native_claude_message_identity_survives_streaming_retry(runtime, monkey
     assert queued['data']['_hook_observed_agent_engine'] == 'claude'
     assert 'transcript_path' not in queued['data']
     generation_key = queued['generation_key']
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     assert hook._emit_streaming_event(tracer, 's', 'Stop', {'_replay_only': True}, 'claude', None)
     after = by_role(exporter, 'generation')[-1]
     assert after.attributes['o11y.client.name'] == 'claude'
@@ -229,7 +233,7 @@ def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkey
         pass
 
     _, exporter, send, root = runtime
-    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=masked))
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode='full', mask=masked, logs_enabled=True))
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     log_exporter = InMemoryLogRecordExporter()
     log_provider = LoggerProvider()
@@ -238,7 +242,7 @@ def test_native_blocked_command_is_masked_in_nested_sdk_surfaces(runtime, monkey
     handler = Handler(logger_provider=log_provider)
     logger.addHandler(handler)
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, log_provider)
     secret = 'canary-fake-value'
     command = f'API_KEY={secret} printf "native-canary-ok\\n"'
     response = '<tool_use_error>Blocked: sleep 35 followed by: ' + command + '</tool_use_error>'
@@ -304,12 +308,12 @@ def test_native_claude_nested_launch_retains_parent_and_generation(runtime, monk
     send('PreToolUse', 60, agent_id='child', tool_name='Bash', tool_use_id='bash')
     send('PostToolUse', 70, agent_id='child', tool_name='Bash', tool_use_id='bash')
     if retry_child:
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('SubagentStop', 80, agent_id='child', agent_type='fork')
     if retry_child:
         before = next(span for span in by_role(exporter, 'subagent')
                       if span.attributes['o11y.client.agent_id'] == 'child')
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         assert hook._emit_streaming_event(tracer, 's', 'SubagentStop', {'_replay_only': True}, 'claude', None)
         after = [span for span in by_role(exporter, 'subagent')
                  if span.attributes['o11y.client.agent_id'] == 'child'][-1]
@@ -434,7 +438,7 @@ def test_snapshot_ack_retains_a_callback_appended_during_export(runtime, monkeyp
         hook._append_batch_event(decision.generation_key, 'Notification', {
             'session_id': 's', '_hook_event_time_ns': 40, '_hook_observed_time_ns': 40})
         return True
-    monkeypatch.setattr(hook, '_force_flush_provider', flush)
+    set_trace_delivery(monkeypatch, hook, flush)
     assert not hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
     assert any(entry['event'] == 'Notification' for entry in hook._load_batch_events(decision.generation_key))
 
@@ -446,7 +450,7 @@ def test_quarantine_retires_source_markers_but_keeps_deferred_scope(runtime, mon
     decision = hook._buffer_generation_end('s', 'Stop', {
         'session_id': 's', '_hook_event_time_ns': 30, '_hook_observed_time_ns': 30}, 'claude')
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(max_export_attempts=1))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     assert not hook._flush_generation(tracer, decision.generation_key, hook._load_session_context('s'), 'claude')
     state = hook._load_session_context('s')
     assert decision.generation_key not in state.get('batch_scope_sources', {})

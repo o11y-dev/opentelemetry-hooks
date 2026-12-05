@@ -2,6 +2,9 @@
 
 Contract: https://antigravity.google/docs/hooks
 """
+from tests.runtime_support import use_tracer
+from tests.runtime_support import use_log_handler
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import hashlib
 import json
 import logging
@@ -153,12 +156,13 @@ def native_runtime(tmp_path, monkeypatch):
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
         monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         exporter = InMemorySpanExporter()
         provider = TracerProvider(id_generator=PersistedIdGenerator())
         provider.add_span_processor(SimpleSpanProcessor(exporter))
+        use_trace_provider(hook, provider)
         tracer = provider.get_tracer('native-antigravity-contract')
-        monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+        use_tracer(hook, tracer)
 
         def send(event, timestamp, **fields):
             raw = native_payload(event, timestamp_ns=timestamp, **fields)
@@ -184,12 +188,12 @@ def test_native_sdk_generation_tools_privacy_and_retry(native_runtime, monkeypat
     send('PostInvocation', 50, invocationNum=0, initialNumSteps=0)
     send('PreInvocation', 60, invocationNum=1, initialNumSteps=2)
     send('PostInvocation', 70, invocationNum=1, initialNumSteps=2)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('Stop', 80, executionNum=0, terminationReason='NO_TOOL_CALL', fullyIdle=True, continuationActive=False)
     generations = [s for s in exporter.get_finished_spans() if s.attributes.get('o11y.span.role') == 'generation']
     assert len(generations) == 1
     before = generations[0]
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     state = hook._load_session_context('native-conversation')
     if batch:
         assert hook._flush_generation(tracer, 'native-conversation_gen_1', state, 'antigravity')
@@ -272,7 +276,7 @@ def test_native_sdk_log_masking_and_exclusions_precede_persistence(native_runtim
         pass
 
     _, exporter, send, root = native_runtime
-    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode=mode, mask=mask, exclude=exclude))
+    monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mode=mode, mask=mask, exclude=exclude, logs_enabled=True))
     log_exporter = InMemoryLogRecordExporter()
     log_provider = LoggerProvider()
     log_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
@@ -281,7 +285,7 @@ def test_native_sdk_log_masking_and_exclusions_precede_persistence(native_runtim
     logger.addHandler(handler)
     monkeypatch.setenv('IDE_OTEL_ENABLE_LOGS', 'true')
     monkeypatch.setattr(hook, '_LOGS_INITIALIZED', True)
-    monkeypatch.setattr(hook, '_get_otel_logger', lambda name: logger)
+    use_log_handler(hook, logger, log_provider)
     command = 'API_KEY=private-value printf ok'
     args = {'CommandLine': command}
     try:

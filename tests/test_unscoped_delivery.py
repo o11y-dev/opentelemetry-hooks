@@ -1,4 +1,6 @@
 """Sessionless callbacks retain their own identity until trace acknowledgment."""
+from tests.runtime_support import use_tracer, set_signal_delivery
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
 import os
 import time
@@ -95,13 +97,13 @@ def test_initialization_failure_keeps_callback_for_a_later_scoped_hook(runtime, 
 def test_failed_trace_retry_keeps_identity_model_and_observation_times(runtime, monkeypatch, batch, known):
     tracer, exporter, send, _ = runtime
     monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe(monkeypatch, **({'model_id': 'synthetic-model-a'} if known else {}))
     original, = callbacks(exporter)
     path, = pending()
     record = json.loads(path.read_text())
     assert record['attempts'] == 1
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     monkeypatch.setenv('CLAUDE_MODEL', 'synthetic-model-b')
     send('SessionEnd', 100, model='synthetic-model-b')
     copies = [span for span in callbacks(exporter) if span.context == original.context]
@@ -137,7 +139,7 @@ def test_masked_typed_logs_and_payload_facts_survive_standalone_retry(runtime, e
     tracer, exporter, _, directory = runtime
     monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', replace(hook._CAPTURE_POLICY, exclude=('prompt',)))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe(monkeypatch, prompt='excluded synthetic prompt', message='API_KEY=synthetic-secret',
             model_id='synthetic-model-a', details={'count': 7, 'enabled': True})
     path, = pending()
@@ -148,7 +150,7 @@ def test_masked_typed_logs_and_payload_facts_survive_standalone_retry(runtime, e
     assert record['data']['_hook_model_identity']['model'] == 'synthetic-model-a'
     assert record['data']['_hook_model_exported'] is True
     original, = callbacks(exporter)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     hook._drain_closed_session_observations(tracer, 'cursor')
     copies = callbacks(exporter)
     assert len(copies) == 2 and copies[0].context == copies[1].context
@@ -165,8 +167,8 @@ def test_masked_typed_logs_and_payload_facts_survive_standalone_retry(runtime, e
 
 def test_trace_ack_does_not_replay_when_only_optional_logs_fail(runtime, event_logs, monkeypatch):
     tracer, exporter, _, _ = runtime
-    monkeypatch.setattr(hook, '_force_flush_provider', _REAL_FORCE_FLUSH)
-    monkeypatch.setattr(hook, '_flush_signal', lambda provider, signal, timeout: signal == 'traces')
+    set_trace_delivery(monkeypatch, hook, _REAL_FORCE_FLUSH)
+    set_signal_delivery(hook, traces=True, logs=False)
     observe(monkeypatch)
     assert not pending()
     hook._drain_closed_session_observations(tracer, 'cursor')
@@ -186,7 +188,7 @@ def test_repeated_identical_callbacks_have_distinct_observation_ids(runtime, mon
 def test_standalone_exhaustion_uses_existing_policy_quarantine(runtime, monkeypatch):
     tracer, exporter, _, _ = runtime
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', replace(hook._CAPTURE_POLICY, max_export_attempts=2))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe(monkeypatch)
     original, = callbacks(exporter)
     hook._drain_closed_session_observations(tracer, 'cursor')
@@ -215,25 +217,25 @@ def test_acknowledgment_does_not_remove_a_concurrent_standalone_append(runtime, 
         })
         return True
 
-    monkeypatch.setattr(hook, '_force_flush_provider', append_during_flush)
+    set_trace_delivery(monkeypatch, hook, append_during_flush)
     hook._drain_closed_session_observations(tracer, 'cursor')
     retained, = pending()
     assert retained != first and not first.exists()
     assert len(callbacks(exporter)) == 1
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     hook._drain_closed_session_observations(tracer, 'cursor')
     assert not pending() and len(callbacks(exporter)) == 2
 
 
 def test_pending_callback_is_isolated_from_a_different_capture_policy(runtime, monkeypatch):
     tracer, exporter, _, directory = runtime
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe(monkeypatch)
     first, = pending()
     original = first.read_bytes()
     for name, folder in (('_SESSION_DIR', 'sessions'), ('_BATCH_DIR', 'batches'), ('_LOCK_DIR', 'locks')):
         monkeypatch.setattr(hook, name, str(directory / 'another-policy' / folder))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     hook._drain_closed_session_observations(tracer, 'cursor')
     assert first.read_bytes() == original and len(callbacks(exporter)) == 1
 
@@ -246,14 +248,15 @@ def test_standalone_local_file_is_isolated_when_a_scoped_callback_retries_it(
     _, exporter, send, _ = runtime
     provider = TracerProvider(id_generator=PersistedIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
+    use_trace_provider(hook, provider)
     tracer = provider.get_tracer('standalone-local-file')
-    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    use_tracer(hook, tracer)
     monkeypatch.setattr(hook.trace, 'get_tracer_provider', lambda: provider)
     monkeypatch.setattr(hook, '_FILE_EXPORTER_PATHS', set())
     monkeypatch.setattr(hook, '_local_spans_enabled', lambda: True)
     if upstream:
         monkeypatch.setenv('TRACEPARENT', '00-' + '1' * 32 + '-' + '2' * 16 + '-01')
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     try:
         if native_session:
             # Explicit native evidence survives even when no lifecycle owner
@@ -263,7 +266,7 @@ def test_standalone_local_file_is_isolated_when_a_scoped_callback_retries_it(
             observe(monkeypatch)
         original, = callbacks(exporter)
         assert hook._STANDALONE_FILE_IDENTITY.get() is None
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         send('SessionEnd', 100)
         assert hook._STANDALONE_FILE_IDENTITY.get() is None
         standalone_rows = [json.loads(line) for line in Path(hook._local_span_path(None)).read_text().splitlines()]

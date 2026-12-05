@@ -1,4 +1,5 @@
 """Provider contract, privacy, lifecycle, and diagnostics regressions."""
+from tests.runtime_support import use_log_handler
 
 import hashlib
 import json
@@ -127,14 +128,14 @@ def test_conversation_content_uses_explicit_policy(monkeypatch, mode):
 
 def test_hook_logs_require_enabled_logging_and_a_captured_body(monkeypatch):
     logger = mock.MagicMock()
-    monkeypatch.setattr(otel_hook, "_get_otel_logger", lambda _name: logger)
+    use_log_handler(otel_hook, None)
     monkeypatch.setattr(otel_hook, "_inject_trace_context", lambda attrs: ("1", "2"))
     monkeypatch.setattr(otel_hook, "_LOGS_INITIALIZED", False)
     body = {"session_id": "session-1", "error": "synthetic failure"}
     data = {"_hook_log_body": body}
     otel_hook._emit_event_log("ErrorOccurred", data)
     logger.handle.assert_not_called()
-    monkeypatch.setattr(otel_hook, "_LOGS_INITIALIZED", True)
+    use_log_handler(otel_hook, logger)
     otel_hook._emit_event_log("ErrorOccurred", {})
     logger.handle.assert_not_called()
     otel_hook._emit_event_log("ErrorOccurred", data)

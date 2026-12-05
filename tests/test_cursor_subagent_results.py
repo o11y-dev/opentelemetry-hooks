@@ -1,4 +1,6 @@
 """Exact native delegation results connect child sessions without fabricated hooks."""
+from tests.runtime_support import use_tracer
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
 
 import pytest
@@ -120,8 +122,9 @@ def test_binding_uses_actual_sdk_launch_context(runtime, monkeypatch, sample_lau
 
     provider = TracerProvider(id_generator=PersistedIdGenerator(), sampler=LaunchSampler())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
+    use_trace_provider(hook, provider)
     tracer = provider.get_tracer('synthetic-launch-context')
-    monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+    use_tracer(hook, tracer)
     try:
         send('root', 'sessionStart', 10, traceparent=f'00-{"a" * 32}-{"b" * 16}-01',
              tracestate='synthetic=retained')
@@ -311,12 +314,12 @@ def test_child_failed_export_retries_with_the_same_parent_identity_and_time(runt
         attempts += 1
         return attempts == 1
 
-    monkeypatch.setattr(hook, '_force_flush_provider', fail_child)
+    set_trace_delivery(monkeypatch, hook, fail_child)
     send('root', 'sessionEnd', 50)
     originals = [span for span in exporter.get_finished_spans()
                  if span.attributes.get('o11y.client.session_id') == 'child']
     assert originals and hook._load_session_context('child') is not None
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('root', 'sessionEnd', 60)
     for original in originals:
         copies = [span for span in exporter.get_finished_spans() if span.context == original.context]

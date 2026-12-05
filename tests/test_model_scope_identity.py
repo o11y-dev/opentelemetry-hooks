@@ -1,4 +1,5 @@
 """Observed model identity belongs to its operation and survives delivery retries."""
+from tests.runtime_support import set_trace_delivery
 
 import json
 
@@ -79,7 +80,7 @@ def test_tool_retry_preserves_identity_provider_basis_and_times(runtime, monkeyp
     tracer, exporter, send, _ = cursor(runtime, monkeypatch, batch)
     send('afterAgentThought', 10, generation_id='thought-a', model_id=MODEL_A, provider_name='synthetic-vendor-a')
     send('preToolUse', 20, tool_name='Read', tool_use_id='retry', model='default')
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('postToolUse', 30, tool_name='Read', tool_use_id='retry', model='default')
     if batch:
         assert not hook._flush_generation(tracer, 's', hook._load_session_context('s'), 'cursor')
@@ -87,7 +88,7 @@ def test_tool_retry_preserves_identity_provider_basis_and_times(runtime, monkeyp
     assert original.attributes['gen_ai.request.model'] == MODEL_A
     assert original.attributes['gen_ai.provider.name'] == 'synthetic-vendor-a'
     assert original.attributes['o11y.model.basis'] == 'session'
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('afterAgentThought', 40, generation_id='thought-b', model_id=MODEL_B, provider_name='synthetic-vendor-b')
     send('sessionEnd', 50, model='default')
     copies = [span for span in sdk_contracts.by_role(exporter, 'tool') if span.context == original.context]
@@ -148,12 +149,12 @@ def test_generation_waits_for_native_model_and_freezes_on_first_export(runtime, 
     monkeypatch.setattr(hook, '_batch_enabled', lambda: batch)
     send('BeforeAgent', 10, prompt='synthetic prompt')
     send('BeforeModel', 20, model=MODEL_A)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     send('AfterAgent', 30)
     original = sdk_contracts.by_role(exporter, 'generation')[-1]
     assert original.attributes['gen_ai.request.model'] == MODEL_A
     hook._update_session_context('s', lambda state: hook.enrichment.remember_model_observation(state, {'model': MODEL_B}))
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     if batch:
         assert hook._flush_generation(tracer, 's_gen_1', hook._load_session_context('s'), 'gemini')
     else:
@@ -272,7 +273,7 @@ def test_late_native_terminal_cannot_relabel_an_already_attempted_tool_or_genera
     if known:
         send('afterAgentThought', 10, generation_id='thought-a', model_id=MODEL_A, provider_name='synthetic-vendor-a')
     send('preToolUse', 20, tool_name='Read', tool_use_id='late', model='default')
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     if batch:
         assert not hook._flush_generation(tracer, 's', hook._load_session_context('s'), 'cursor')
     else:
@@ -284,7 +285,7 @@ def test_late_native_terminal_cannot_relabel_an_already_attempted_tool_or_genera
     assert any(span.attributes.get('o11y.span.role') == 'generation' for span in attempted)
     expected = MODEL_A if known else None
     assert all(span.attributes.get('gen_ai.request.model') == expected for span in attempted)
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
     send('postToolUse', 40, tool_name='Read', tool_use_id='late', model_id=MODEL_B,
          provider_name='synthetic-vendor-b', response_model=MODEL_B)
     send('sessionEnd', 50, model='default')

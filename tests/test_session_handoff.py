@@ -1,4 +1,6 @@
 """Session finalization must not acknowledge observations from a newer execution."""
+from tests.runtime_support import use_tracer
+from tests.runtime_support import set_trace_delivery, use_trace_provider
 import json
 import os
 from pathlib import Path
@@ -32,12 +34,13 @@ def test_accepted_old_root_preserves_new_execution(tmp_path, monkeypatch, provid
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
         monkeypatch.setattr(hook, '_init_tracing', lambda *args, **kwargs: True)
         monkeypatch.setattr(hook, '_flush_stale_sessions', lambda tracer: None)
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         exporter = InMemorySpanExporter()
         sdk = TracerProvider(id_generator=PersistedIdGenerator())
         sdk.add_span_processor(SimpleSpanProcessor(exporter))
+        use_trace_provider(hook, sdk)
         tracer = sdk.get_tracer('session-handoff')
-        monkeypatch.setattr(hook.trace, 'get_tracer', lambda *args, **kwargs: tracer)
+        use_tracer(hook, tracer)
 
         def send(event, timestamp, **fields):
             payload = {'session_id': 'native-session', 'hook_event_name': event,
@@ -126,13 +129,14 @@ def test_root_timing_distinguishes_observed_end_from_idle_maintenance(tmp_path, 
             monkeypatch.setattr(hook, name, str(tmp_path / name))
         monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy())
         monkeypatch.setattr(hook, '_resolve_repository_context', lambda data, **kwargs: {})
-        monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+        set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         monkeypatch.setattr(hook, '_local_spans_enabled', lambda: False)
         monkeypatch.setattr(hook, '_state_ttl_seconds', lambda: 1)
         monkeypatch.setattr(hook.time, 'time_ns', lambda: 100)
         exporter = InMemorySpanExporter()
         sdk = TracerProvider(id_generator=PersistedIdGenerator())
         sdk.add_span_processor(SimpleSpanProcessor(exporter))
+        use_trace_provider(hook, sdk)
         tracer = sdk.get_tracer('session-root-timing')
         start = {'session_id': 's', '_hook_event_time_ns': 10, '_hook_observed_time_ns': 10, '_hook_event_id': 'start'}
         hook._observe_session_start('s', start, 'antigravity')

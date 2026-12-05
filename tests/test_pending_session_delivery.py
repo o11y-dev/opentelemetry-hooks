@@ -1,4 +1,5 @@
 """Ended owners retry before later callbacks establish a fresh execution."""
+from tests.runtime_support import set_trace_delivery
 import json
 import os
 import time
@@ -52,7 +53,7 @@ def test_recovery_without_a_second_start_retains_both_tool_operations(
         monkeypatch.setattr(hook, '_load_input', lambda: data)
         assert hook.main() == 0
 
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: False)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: False)
     observe('workspaceOpen', 5, scoped=False)
     observe('sessionStart', 10)
     model_a = {'model_id': 'synthetic-model-a'} if known_model else {}
@@ -66,7 +67,7 @@ def test_recovery_without_a_second_start_retains_both_tool_operations(
     attempted = {span_key(span): identity(span) for span in exporter.get_finished_spans()}
     assert attempted
     exporter.clear()
-    monkeypatch.setattr(hook, '_force_flush_provider', lambda **kwargs: True)
+    set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
 
     # The next invocation exposes workspace/tool callbacks without a new
     # session-start or prompt boundary. Maintenance must first retire the end
