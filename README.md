@@ -95,6 +95,12 @@ existing installation.
 | `selected_content` | Metadata plus explicitly included field paths |
 | `full` | All callback fields, except explicit exclusions |
 
+With Cursor's **Auto** selection, hooks capture the resolved model in
+`gen_ai.request.model` when Cursor exposes its concrete model ID. This works in
+`metadata_only` mode with logs disabled. Availability depends on Cursor's exposed
+model metadata; routing labels such as `Auto` and `default` do not identify the
+served model.
+
 Spans contain canonical attributes and recursively extracted `hook.*`
 attributes. Generated names use lowercase snake case. Values stay typed;
 objects become dotted paths. **The full hook JSON is never a span attribute.**
