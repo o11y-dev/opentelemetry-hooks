@@ -186,10 +186,14 @@ def test_enforcement_and_shared_settings_survive_skip_flag(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("value", ["true", None, 1])
 def test_invalid_enforcement_fails_closed(value):
+    environment = {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://local.example"}
+    before = dict(os.environ)
     with pytest.raises(ValueError):
-        config.enforce_export_environment({"enforce_export": value})
+        config.enforced_export_environment({"enforce_export": value}, environment)
     with pytest.raises(ValueError):
-        config.enforce_export_environment({"enforce_export": True})
+        config.enforced_export_environment({"enforce_export": True}, environment)
+    assert environment == {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://local.example"}
+    assert dict(os.environ) == before
 
 
 def test_registry_machine_policy_overrides_and_decodes_structured_values(monkeypatch):

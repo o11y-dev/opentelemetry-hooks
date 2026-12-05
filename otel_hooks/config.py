@@ -66,22 +66,6 @@ def export_enforced(managed: dict) -> bool:
     return value
 
 
-def enforce_export_environment(managed: dict) -> None:
-    """Clear alternate per-signal destinations/auth before applying trusted values."""
-    if not export_enforced(managed):
-        return
-    endpoint = managed.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-    protocol = managed.get("OTEL_EXPORTER_OTLP_PROTOCOL")
-    if not isinstance(endpoint, str) or not endpoint or protocol not in {"grpc", "http/protobuf"}:
-        raise ValueError("enforced export requires a managed endpoint and grpc or http/protobuf protocol")
-    for key in list(os.environ):
-        if key.startswith("OTEL_EXPORTER_OTLP"):
-            del os.environ[key]
-    for key, value in managed.items():
-        if key.startswith("OTEL_EXPORTER_OTLP"):
-            os.environ[key] = _coerce_env_value(key, value)
-
-
 def enforced_export_environment(managed: dict, environment: dict) -> dict:
     """Resolve managed export settings without mutating process configuration."""
     result = dict(environment)
@@ -246,16 +230,3 @@ def _parse_resource_attributes(value: str) -> dict:
         if k.strip():
             attrs[k.strip()] = urllib.parse.unquote(v.strip())
     return attrs
-
-
-def _parse_otlp_headers(value: str) -> dict:
-    headers = {}
-    for pair in (value or "").split(","):
-        pair = pair.strip()
-        if "=" not in pair:
-            continue
-        key, val = pair.split("=", 1)
-        key = key.strip()
-        if key:
-            headers[key] = urllib.parse.unquote(val.strip())
-    return headers

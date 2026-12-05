@@ -68,17 +68,17 @@ def reference(batch):
      [(30, 'matching_callback', False), (20, 'observation', False), (30, 'observation', False)]),
 ])
 def test_boundaries_preserve_first_matching_terminal_and_branch_order(batch, want):
-    assert timing.boundaries(batch) == want
+    assert timing.batch_timing(batch)[0] == want
     assert [timing.matching_terminal(batch, i) for i in range(len(batch))] == reference(batch)[1]
 
 
 def test_retry_rebuilds_after_appends_and_changed_records():
     batch = [entry('PreToolUse', 10, tool_use_id='x')]
-    assert timing.boundaries(batch) == [(10, 'observation', True)]
+    assert timing.batch_timing(batch)[0] == [(10, 'observation', True)]
     batch.append(entry('PostToolUse', 40, tool_use_id='x'))
-    assert timing.boundaries(batch) == [(40, 'matching_callback', False), (40, 'observation', False)]
+    assert timing.batch_timing(batch)[0] == [(40, 'matching_callback', False), (40, 'observation', False)]
     batch[1]['data']['session_id'] = 'another-session'
-    assert timing.boundaries(batch) == [(10, 'observation', True), (40, 'observation', False)]
+    assert timing.batch_timing(batch)[0] == [(10, 'observation', True), (40, 'observation', False)]
 
 
 def test_index_is_scoped_to_the_loaded_snapshot():
@@ -95,7 +95,7 @@ def test_index_is_scoped_to_the_loaded_snapshot():
 @pytest.mark.parametrize('identity', [['x'], {'id': 'x'}, float('nan')])
 def test_nonstandard_identity_values_keep_scan_behavior(identity):
     batch = [entry('PreToolUse', 10, tool_use_id=identity), entry('PostToolUse', 20, tool_use_id=identity)]
-    assert timing.boundaries(batch) == reference(batch)[0]
+    assert timing.batch_timing(batch)[0] == reference(batch)[0]
 
 
 def test_seeded_batches_match_original_intervals():
@@ -129,7 +129,7 @@ def test_branch_lookups_grow_linearly_for_a_large_batch(monkeypatch):
         return original(data)
 
     monkeypatch.setattr(timing, 'branch', counted_branch)
-    actual = timing.boundaries(batch)
+    actual = timing.batch_timing(batch)[0]
     assert actual[0] == (1, 'matching_callback', False)
     assert actual[-1] == (511, 'observation', False)
     assert calls <= len(batch) * 3

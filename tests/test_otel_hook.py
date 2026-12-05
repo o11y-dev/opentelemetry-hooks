@@ -16,7 +16,7 @@ import pytest
 
 import importlib.metadata
 from otel_hooks.capture import CapturePolicy
-from otel_hooks.config import _MDM_DOMAIN, _coerce_env_value, _load_mdm_config_macos, _load_mdm_config_windows, _parse_otlp_headers, _parse_resource_attributes
+from otel_hooks.config import _MDM_DOMAIN, _coerce_env_value, _load_mdm_config_macos, _load_mdm_config_windows, _parse_resource_attributes
 from otel_hooks.identity import _get_event_name
 from otel_hooks.parsers.common import _generation_key_from_data, _normalize_input_data, _normalize_mcp_event_data, _parse_encoded_mcp_tool_name, _safe_bool, _session_key
 from otel_hooks.payloads import first_present, hash_text, stringify
@@ -593,13 +593,6 @@ class TestConfigParsing:
     def test_parse_resource_attributes_empty(self):
         assert _parse_resource_attributes("") == {}
         assert _parse_resource_attributes(None) == {}
-
-    def test_parse_otlp_headers(self):
-        result = _parse_otlp_headers("authorization=Bearer%20token123")
-        assert result == {"authorization": "Bearer token123"}
-
-    def test_parse_otlp_headers_empty(self):
-        assert _parse_otlp_headers("") == {}
 
     def test_coerce_env_value_dict_headers(self):
         result = _coerce_env_value(

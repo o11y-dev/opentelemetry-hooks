@@ -43,11 +43,6 @@ def branch(data):
 _PAIRS = CALLBACK_PAIRS
 
 
-def boundaries(batch):
-    """Keep observed timestamps; infer intervals only inside the same branch."""
-    return batch_timing(batch)[0]
-
-
 def batch_timing(batch):
     """Index one batch snapshot; never cache identities across flushes or retries.
 

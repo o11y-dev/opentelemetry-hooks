@@ -20,7 +20,7 @@ from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.streaming import plan
 from otel_hooks.telemetry import usage_attributes
-from otel_hooks.timing import PersistedIdGenerator, boundaries
+from otel_hooks.timing import PersistedIdGenerator, batch_timing
 
 from otel_hooks.lifecycle import BufferedEventDecision
 from otel_hooks.parsers.claude import ClaudeEventAdapter
@@ -526,7 +526,7 @@ def test_parallel_boundaries_and_final_callback():
                  ('PostToolUse', 40, 'a', {'tool_use_id': 't'}),
                  ('Stop', 50, 'b', {}),
              ]]
-    assert boundaries(batch) == [(40, 'matching_callback', False), (50, 'next_callback', False),
+    assert batch_timing(batch)[0] == [(40, 'matching_callback', False), (50, 'next_callback', False),
                                   (40, 'next_callback', False), (40, 'observation', False),
                                   (50, 'observation', False)]
 
