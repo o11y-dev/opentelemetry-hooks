@@ -12,16 +12,16 @@ import sys
 import time
 import urllib.parse
 from dataclasses import replace
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from typing import Optional
 from otel_hooks import bootstrap, enrichment
 from otel_hooks.session_ownership import NativeSessionOwners
 from otel_hooks.cursor_subagents import CursorSubagentBindings
 from otel_hooks.streaming import plan as plan_streaming, defer_batch_scopes
-from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
+from otel_hooks.semconv import operation_attributes
 from otel_hooks.timing import (
-    export_identity, new_span_id, batch_timing, branch as event_branch,
-    boundaries as boundaries, matching_terminal as matching_terminal,
+    export_identity, new_span_id, boundaries as boundaries, matching_terminal as matching_terminal,
 )
 from otel_hooks.lifecycle import (
     BufferedEventDecision, enrich_buffered_event,
@@ -118,7 +118,6 @@ from otel_hooks.serialization import (
     _span_to_dict as _span_to_dict,
 )
 from enrichment_connectors import (
-    aggregate_generation_memory,
     merge_memory_summaries,
     normalize_memory_summary,
 )
@@ -128,6 +127,7 @@ from ..identity import ClientIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
+from .batching import BatchPlanningServices, allocate_identity, build_generation_plan, accepted_trace_ids
 from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
 from .context import (HookInvocation, RuntimeContext, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
@@ -2104,227 +2104,87 @@ class RuntimeApplication:
 
 
     def _flush_generation_unlocked(self, tracer, gen_key: str, session_ctx: Optional[dict], ide: str, flush: bool = True) -> bool:
-        """Flush buffered generation events as a subtree under the session trace."""
-        _runtime = self
-        batch = _runtime._snapshot_generation(gen_key, session_ctx)
-        consumed = {_runtime._batch_record_key(entry) for entry in batch}
+        """Plan a generation snapshot and retire only trace-accepted journal records."""
+        batch = self._snapshot_generation(gen_key, session_ctx)
+        consumed = {self._batch_record_key(entry) for entry in batch}
         if not batch:
-            return _runtime._ack_batch_snapshot(gen_key, consumed)
-
+            return self._ack_batch_snapshot(gen_key, consumed)
         for entry in batch:
-            entry["data"] = enrich_buffered_event(
-                entry.get("data") or {},
-                session_ctx,
-            )
-
-        identity_path = _runtime._batch_path(gen_key) + '.identity.json'
-        try:
-            with open(identity_path, encoding='utf-8') as fh:
-                identity = json.load(fh)
-        except FileNotFoundError:
-            identity = {'span_id': new_span_id(), 'trace_id': (session_ctx or {}).get('trace_id') or _runtime.new_uuid().hex,
-                        'callbacks': {}}
-        for entry in batch:
-            key = entry.get('span_id') or (entry.get('data') or {}).get('_hook_event_id')
-            if key is None:
-                key = str(batch.index(entry))
-            entry['span_id'] = identity['callbacks'].setdefault(key, entry.get('span_id') or new_span_id())
-        _runtime._atomic_write_json(identity_path, identity)
+            entry['data'] = enrich_buffered_event(entry.get('data') or {}, session_ctx)
+        identity = allocate_identity(batch, self.store.load_export_identity(gen_key), session_ctx,
+            span_id_factory=new_span_id, trace_id_factory=lambda: self.new_uuid().hex)
+        self.store.save_export_identity(gen_key, identity)
         if session_ctx is not None:
             session_ctx['identity_committed'] = True
             owner = _session_key(batch[0].get('data') or {})
             if owner:
-                _runtime._update_session_context(owner, lambda latest: latest.__setitem__('identity_committed', True))
-        intervals, terminals = batch_timing(batch)
-        first_ts = batch[0].get("timestamp_ns") or _runtime.clock.time_ns()
-        last_ts = batch[-1].get("timestamp_ns") or _runtime.clock.time_ns()
-        generation_timing = identity.setdefault('generation_timing', {'start': first_ts, 'end': last_ts})
-
-        # Use session trace context if available, so this generation shares the trace_id
-        parent_ctx = _runtime._session_trace_context(session_ctx)
-
-        # Scan batch for model (Fix B)
-        batch_model = next(
-            (_first_present(e["data"], ("request_model", "model", "model_name"))
-             for e in batch
-             if _first_present(e["data"], ("request_model", "model", "model_name"))),
-            None
-        )
-        repo_root = (session_ctx or {}).get("repo_root")
-        memory_summary = aggregate_generation_memory(batch, repo_root=repo_root)
-        first_event_data = batch[0].get("data") if batch else {}
-        # A prompt may precede native BeforeModel evidence. Resolve generation
-        # identity at first export, then persist it with the stable export IDs.
-        generation_data = {key: value for key, value in first_event_data.items()
-                           if key != '_hook_model_identity' or batch[0].get('event') not in _GENERATION_START_EVENTS}
-        generation_identity = identity.setdefault('model_identity', _runtime.models.freeze(generation_data, session_ctx, batch_model)['_hook_model_identity'])
-        generation_data['_hook_model_identity'] = generation_identity
-        generation_data['_hook_model_exported'] = True
-        model_identities = identity.setdefault('model_identities', {})
-        scope_timings = identity.setdefault('scope_timings', {})
-        deferred_ids = set(((session_ctx or {}).get('batch_scope_sources') or {}).get(gen_key, []))
-        for idx, terminal in enumerate(terminals):
-            start_identity = (batch[idx].get('data') or {}).get('_hook_model_identity')
-            if terminal and start_identity is not None and scope_role(batch[idx].get('event')) in {'tool', 'subagent'}:
-                terminal['data'] = {**terminal['data'], '_hook_model_identity': start_identity}
-        for idx, entry in enumerate(batch):
-            evt, evt_data = entry.get('event') or 'unknown', entry.get('data') or {}
-            role = 'callback' if evt_data.get('_mcp_correlated_evidence') or evt_data.get('_hook_tool_alias') else scope_role(evt)
-            terminal = terminals[idx] if role in {'tool', 'subagent'} else None
-            scope_data = completed_data(evt_data, terminal['data'], terminal['event']) if terminal else evt_data
-            if (entry['span_id'] in deferred_ids or session_ctx and not terminal
-                    and (evt_data.get('agent_id') or evt_data.get('subagent_id')) and role in {'tool', 'subagent'}):
-                continue  # Unemitted scopes may still receive direct terminal facts.
-            snapshot = model_identities.setdefault(entry['span_id'], _runtime.models.freeze(scope_data, session_ctx, batch_model)['_hook_model_identity'])
-            entry['export_data'] = {**scope_data, '_hook_model_identity': snapshot, '_hook_model_exported': True}
-            end, basis, missing = intervals[idx]
-            if session_ctx and session_ctx.get('finalizing') and role in {'tool', 'subagent'} and not terminal:
-                end, basis, missing = session_ctx.get('end_time_ns') or last_ts, session_ctx.get('end_reason', 'timeout'), True
-            scope_timings.setdefault(entry['span_id'], {'start': entry.get('timestamp_ns') or _runtime.clock.time_ns(),
-                                                       'end': end, 'basis': basis, 'missing': missing})
-        _runtime._atomic_write_json(identity_path, identity)
-
-        span_kind = _runtime.SpanKind.INTERNAL if _runtime.SpanKind is not None else None
-        with export_identity(identity['trace_id'], identity['span_id']):
-            gen_span = tracer.start_span(
-                operation_span_name('generation', 'UserPromptSubmit', first_event_data), kind=span_kind,
-                attributes=_runtime._initial_span_attributes('generation', 'UserPromptSubmit', generation_data, batch_model, session_ctx=session_ctx),
-                context=parent_ctx, start_time=generation_timing['start'],
-            )
-        gen_ctx = _runtime.trace.set_span_in_context(gen_span)
-        agent_parents = {item['agent_id']: item['start_span_id']
-                         for item in (session_ctx or {}).get('agent_invocations', [])
-                         if item.get('agent_id') and item.get('start_span_id')}
-        tool_parents = {(item.get('agent_id'), item['tool_use_id']): item['start_span_id']
-                        for item in (session_ctx or {}).get('tool_invocations', [])
-                        if item.get('tool_use_id') and item.get('start_span_id')}
-        parent_contexts = {item['start_span_id']: _runtime._make_trace_context(
-            identity['trace_id'], item['start_span_id'],
-            item.get('start_trace_flags', (session_ctx or {}).get('trace_flags', '01')),
-            item.get('start_tracestate', (session_ctx or {}).get('tracestate')),
-        ) for item in [*(session_ctx or {}).get('tool_invocations', []), *(session_ctx or {}).get('agent_invocations', [])]
-            if item.get('start_span_id')}
-        deferred = []
-        with _runtime._span_context(gen_span):
-            gen_span.set_attribute("o11y.span.role", "generation")
-            gen_span.set_attribute("o11y.client.generation_id", gen_key)
-            _set_if_present(
-                gen_span,
-                "o11y.client.session_id",
-                _session_key(first_event_data) or (session_ctx or {}).get("session_id"),
-            )
-            gen_span.set_attribute("o11y.client.event.count", len(batch))
-            _set_if_present(gen_span, "o11y.client.agent_id", (session_ctx or {}).get("root_agent_id"))
-            _set_if_present(gen_span, "gen_ai.conversation.id", first_event_data.get('conversation_id') or
-                            (session_ctx or {}).get('conversation_id') or _session_key(first_event_data) or (session_ctx or {}).get("session_id"))
-            _apply_memory_summary_attrs(gen_span, "o11y.client.memory", memory_summary)
-            _set_client_identity_attributes(gen_span, ide, data=first_event_data, session_ctx=session_ctx, identity_resolver=self.identity)
-            _apply_enrichment_attributes(gen_span, first_event_data, session_ctx=session_ctx)
-            _runtime._log_with_span(_runtime._LOGGER, logging.INFO, gen_span, "Generation span: gen_key=%s events=%d", gen_key, len(batch))
-
-            for idx, entry in enumerate(batch):
-                evt = entry.get("event") or "unknown"
-                evt_data = entry.get("data") or {}
-                ts = entry.get("timestamp_ns") or _runtime.clock.time_ns()
-                next_ts, timing_basis, missing_end = intervals[idx]
-
-                callback_parent = gen_ctx
-                agent_id = evt_data.get('agent_id') or evt_data.get('subagent_id')
-                tool_id = evt_data.get('tool_use_id') or evt_data.get('tool_call_id') or evt_data.get('call_id')
-                parent_id = agent_parents.get(agent_id) if evt != 'SubagentStart' else agent_parents.get(evt_data.get('parent_agent_id'))
-                if tool_id and (evt in {'PostToolUse', 'PostToolUseFailure', 'AfterMCPExecution', 'AfterShellExecution'}
-                                or evt_data.get('_hook_tool_alias')):
-                    parent_id = tool_parents.get((agent_id, tool_id)) or parent_id
-                if parent_id:
-                    callback_parent = parent_contexts.get(parent_id) or _runtime._make_trace_context(
-                        identity['trace_id'], parent_id, (session_ctx or {}).get('trace_flags', '01'),
-                        (session_ctx or {}).get('tracestate'),
-                    )
-                if evt == 'SubagentStart' and agent_id:
-                    agent_parents[agent_id] = entry['span_id']
-                if evt in {'PreToolUse', 'BeforeMCPExecution', 'BeforeShellExecution'} and tool_id and not evt_data.get('_hook_tool_alias'):
-                    tool_parents[(agent_id, tool_id)] = entry['span_id']
-                role = ('callback' if evt_data.get('_mcp_correlated_evidence') or evt_data.get('_hook_tool_alias') else scope_role(evt))
-                if entry['span_id'] in deferred_ids:
-                    continue
-                if (session_ctx and not terminals[idx]
-                        and agent_id and role in {'subagent', 'tool'}):
-                    deferred.append({'name': operation_span_name(role, evt, evt_data), 'role': role,
-                                     'event': evt, 'span_id': entry['span_id'], 'trace_id': identity['trace_id'],
-                                     'parent_span_id': parent_id or identity['span_id'], 'start': ts, 'data': evt_data,
-                                     'invocation': tool_id, 'generation_key': gen_key, 'batch_scope': True, 'batch_delivery': True})
-                    continue
-                timing = scope_timings[entry['span_id']]
-                ts, next_ts, timing_basis, missing_end = timing['start'], timing['end'], timing['basis'], timing['missing']
-                scope_data = entry['export_data']
-                with export_identity(identity['trace_id'], entry['span_id']):
-                    span = tracer.start_span(
-                        operation_span_name(role, evt, evt_data), kind=span_kind,
-                        attributes=_runtime._initial_span_attributes(role, evt, scope_data, batch_model, session_ctx=session_ctx),
-                        context=callback_parent, start_time=ts,
-                        links=_runtime._event_span_links(evt_data, session_ctx),
-                    )
-                span.set_attribute('o11y.timing.basis', timing_basis)
-                parent_contexts[entry['span_id']] = _runtime.trace.set_span_in_context(span)
-                span.set_attribute('o11y.timing.inferred', timing_basis != 'matching_callback')
-                if missing_end:
-                    span.set_attribute('o11y.timing.missing_end', True)
-                with _runtime._span_context(span):
-                    _runtime._populate_span(span, evt, scope_data, ide, session_ctx=session_ctx, batch_model=batch_model, span_role=role)
-                    _runtime._remember_agent_span_context(
-                        _session_key(evt_data),
-                        session_ctx,
-                        evt,
-                        evt_data,
-                        span,
-                    )
-                span.set_attribute('o11y.span.role', role)
-                span.end(end_time=next_ts)
-                if role == 'tool':
-                    _runtime._register_cursor_subagent_result(session_ctx, scope_data, span)
-
-            terminal = next((entry for entry in reversed(batch) if entry.get('event') in {'Stop', 'StopFailure', 'Interrupt'}
-                             and not (entry.get('data') or {}).get('_hook_generation_pending')
-                             and event_branch(entry.get('data') or {}) == event_branch(first_event_data)), None)
-            if terminal:
-                _runtime._apply_operation_status(gen_span, terminal['event'], terminal['data'])
-            gen_span.end(end_time=generation_timing['end'])
-
-        owner = _session_key(first_event_data) or (session_ctx or {}).get('session_id')
-        if owner:
-            _runtime._update_session_context(owner, lambda latest: _runtime._install_batch_handoff(latest, gen_key, deferred, last_ts, identity))
-        success = not flush or _runtime._force_flush_provider(authoritative_signal="traces")
+                self._update_session_context(owner, lambda latest: latest.__setitem__('identity_committed', True))
+        limit = getattr(getattr(self.telemetry.tracer_provider, '_span_limits', None), 'max_span_attributes', 128)
+        services = BatchPlanningServices(self.models, self._prepare_span_record, self._initial_span_attributes,
+            self._apply_operation_status, self._CAPTURE_POLICY,
+            limit if type(limit) is int and limit >= 0 else 128,
+            identity_resolver=getattr(self, 'identity', None))
+        plan = build_generation_plan(batch, session_ctx, gen_key, identity, services, now_ns=self.clock.time_ns, ide=ide)
+        self.store.save_export_identity(gen_key, identity)
+        # Handoff metadata is durable before emission can block on delivery. Records
+        # arriving during export can therefore retain the committed generation owner.
+        if plan.owner:
+            self._update_session_context(plan.owner, lambda latest: self._install_batch_handoff(
+                latest, gen_key, plan.deferred, plan.last_timestamp_ns, identity))
+        accepted = set(identity.get('accepted_span_ids', ()))
+        pending = tuple(record for record in plan.records if record.span_id not in accepted)
+        attempted = set()
+        if pending:
+            receipt = self.telemetry.emit(ExportSnapshot(pending), self.context.budget)
+            attempted.update(receipt.attempted_span_ids)
+            accepted.update(accepted_trace_ids(receipt))
+            contexts = identity.setdefault('span_contexts', {})
+            for span_id, facts in getattr(receipt, 'span_contexts', {}).items():
+                contexts[span_id] = {'trace_id': facts.trace_id, 'span_id': facts.span_id,
+                                     'trace_flags': int(facts.trace_flags), 'tracestate': facts.tracestate}
+        identity['accepted_span_ids'] = sorted(accepted)
+        self.store.save_export_identity(gen_key, identity)
+        # Callback ownership uses actual SDK sampling facts, including on a retry
+        # whose earlier accepted spans are intentionally absent from this snapshot.
+        contexts = SimpleNamespace(span_contexts={key: SimpleNamespace(**value)
+            for key, value in identity.get('span_contexts', {}).items()})
+        for relation in plan.relationships:
+            span_id = f'{relation.view.context.span_id:016x}'
+            if span_id not in attempted | accepted:
+                continue
+            view = self._emitted_span_view(relation.view, contexts)
+            self._remember_agent_span_context(_session_key(relation.data), session_ctx,
+                                              relation.event_name, relation.data, view)
+            if relation.role == 'tool':
+                self._register_cursor_subagent_result(session_ctx, relation.data, view)
+        generation_view = self._emitted_span_view(plan.generation_view, contexts)
+        self._log_with_span(self._LOGGER, logging.INFO, generation_view,
+                            'Generation span: gen_key=%s events=%d', gen_key, len(batch))
+        success = {record.span_id for record in plan.records}.issubset(accepted)
         if success:
             if session_ctx is not None:
-                session_memory = session_ctx.setdefault("memory", {})
-                merge_memory_summaries(session_memory, memory_summary, repo_root=repo_root)
-            if not _runtime._ack_batch_snapshot(gen_key, consumed):
+                merge_memory_summaries(session_ctx.setdefault('memory', {}), plan.memory, repo_root=plan.repo_root)
+            if not self._ack_batch_snapshot(gen_key, consumed):
                 return False
-            if owner:
-                _runtime._update_session_context(owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
-            try:
-                os.remove(identity_path)
-            except FileNotFoundError:
-                pass
-        else:
+            if plan.owner:
+                self._update_session_context(plan.owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
+            self.store.clear_export_identity(gen_key)
+        elif attempted:
             identity['attempts'] = identity.get('attempts', 0) + 1
-            if identity['attempts'] >= _runtime._CAPTURE_POLICY.max_export_attempts:
-                _runtime._atomic_write_json(identity_path + '.quarantine.json', {
-                    'identity': identity, 'events': batch, 'session_context': session_ctx,
-                    'policy_id': _runtime._CAPTURE_POLICY.fingerprint, 'reason': 'export_attempts_exhausted',
-                })
-                retired = _runtime._ack_batch_snapshot(gen_key, consumed, retire=True)
-                if owner:
-                    _runtime._update_session_context(owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
+            if identity['attempts'] >= self._CAPTURE_POLICY.max_export_attempts:
+                self.store.quarantine_generation(gen_key, identity, batch, session_ctx, self._CAPTURE_POLICY.fingerprint)
+                retired = self._ack_batch_snapshot(gen_key, consumed, retire=True)
+                if plan.owner:
+                    self._update_session_context(plan.owner, lambda latest: latest.get('batch_scope_sources', {}).pop(gen_key, None))
                 if retired:
-                    os.remove(identity_path)
+                    self.store.clear_export_identity(gen_key)
                 else:
                     identity['attempts'] = 0
-                    _runtime._atomic_write_json(identity_path, identity)
-                _runtime._LOGGER.error('Generation export attempts exhausted; policy-filtered records quarantined')
+                    self.store.save_export_identity(gen_key, identity)
+                self._LOGGER.error('Generation export attempts exhausted; policy-filtered records quarantined')
             else:
-                _runtime._atomic_write_json(identity_path, identity)
-        _runtime._LOGGER.info("Flushed generation %s (%d events)", gen_key, len(batch))
+                self.store.save_export_identity(gen_key, identity)
+        self._LOGGER.info('Flushed generation %s (%d events)', gen_key, len(batch))
         return success
 
 
