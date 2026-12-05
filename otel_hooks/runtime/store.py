@@ -22,6 +22,7 @@ from ..parsers.base import ProviderEventAdapter
 from ..parsers.common import _session_key
 from ..timing import new_span_id
 from ..persistence import atomic_replace
+from ..payloads import hash_text
 
 
 @dataclass(slots=True)
@@ -284,6 +285,36 @@ class FileSessionStore:
             json.dump(payload, stream, indent=2)
             stream.write('\n')
         atomic_replace(path, write, cleanup=False)
+
+    def load_delivery_health(self) -> dict:
+        path = getattr(self.paths, 'delivery_health_path', Path(self.paths.state_dir) / 'delivery_health.json')
+        try:
+            with open(path, encoding='utf-8') as stream:
+                value = json.load(stream)
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError, RecursionError):
+            return {}
+
+    def record_delivery_health(self, signal, success, *, endpoint=None, error=None):
+        path = getattr(self.paths, 'delivery_health_path', Path(self.paths.state_dir) / 'delivery_health.json')
+        try:
+            with self.acquire_lock(Path(self.paths.lock_dir) / 'delivery_health.lock', domain='health'):
+                health = self.load_delivery_health()
+                health.update(schema_version=1, updated_at_ns=self.clock.time_ns())
+                record = health.setdefault('signals', {}).setdefault(signal, {})
+                record['last_success_at_ns' if success else 'last_failure_at_ns'] = self.clock.time_ns()
+                record['endpoint'] = endpoint
+                if success:
+                    record.pop('last_error', None)
+                elif error is not None:
+                    text = str(error)
+                    record['last_error'] = {'type': type(error).__name__, 'message_length': len(text),
+                                            'message_sha256': hash_text(text)}
+                else:
+                    record['last_error'] = {'type': 'ExportFailure'}
+                self.atomic_write_json(path, health)
+        except (OSError, TimeoutError, TypeError, AttributeError):
+            pass
 
     def load_session(self, session_key: str | None) -> dict | None:
         if not session_key:
@@ -584,10 +615,11 @@ class FileSessionStore:
         return self.transact_session(session_key, freeze).value
 
     def load_root_snapshot(self, session_key: str, filename: str,
-                           expected: ExecutionSignature | tuple) -> RootExportSnapshot:
+                           expected: ExecutionSignature | tuple | None = None) -> RootExportSnapshot:
         with (Path(self.paths.batch_dir) / filename).open(encoding='utf-8') as stream:
             snapshot = json.load(stream)
-        return RootExportSnapshot(session_key, filename, ExecutionSignature(*expected),
+        signature = execution_signature(snapshot['context']) if expected is None else ExecutionSignature(*expected)
+        return RootExportSnapshot(session_key, filename, signature,
                                   snapshot['context'], tuple(snapshot['events']))
 
     def ack_root(self, snapshot: RootExportSnapshot) -> AckResult:

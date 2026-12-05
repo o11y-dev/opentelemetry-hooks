@@ -814,44 +814,12 @@ class RuntimeApplication:
 
 
     def _load_delivery_health(self) -> dict:
-        _runtime = self
-        try:
-            with open(_runtime._DELIVERY_HEALTH_PATH, "r", encoding="utf-8") as fh:
-                value = json.load(fh)
-                return value if isinstance(value, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+        return self.store.load_delivery_health()
 
 
     def _record_delivery_health(self, signal: str, success: bool, error: Optional[BaseException] = None) -> None:
-        """Persist bounded, sanitized exporter health for ``otel-hook doctor``."""
-        _runtime = self
-        try:
-            with _runtime._acquire_lock(os.path.join(_runtime._LOCK_DIR, "delivery_health.lock")):
-                health = _runtime._load_delivery_health()
-                health["schema_version"] = 1
-                health["updated_at_ns"] = _runtime.clock.time_ns()
-                signals = health.setdefault("signals", {})
-                record = signals.setdefault(signal, {})
-                key = "last_success_at_ns" if success else "last_failure_at_ns"
-                record[key] = _runtime.clock.time_ns()
-                record["endpoint"] = _runtime._sanitized_exporter_endpoint(
-                    _runtime._derive_logs_endpoint() if signal == "logs" else _runtime.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-                )
-                if success:
-                    record.pop("last_error", None)
-                elif error is not None:
-                    error_text = str(error)
-                    record["last_error"] = {
-                        "type": type(error).__name__,
-                        "message_length": len(error_text),
-                        "message_sha256": _hash_text(error_text),
-                    }
-                else:
-                    record["last_error"] = {"type": "ExportFailure"}
-                _runtime._atomic_write_json(_runtime._DELIVERY_HEALTH_PATH, health)
-        except (OSError, TimeoutError):
-            pass
+        endpoint = self._derive_logs_endpoint() if signal == 'logs' else self.getenv('OTEL_EXPORTER_OTLP_ENDPOINT')
+        self.store.record_delivery_health(signal, success, endpoint=self._sanitized_exporter_endpoint(endpoint), error=error)
 
 
     def _hook_distro_attributes(self) -> dict:
@@ -2371,18 +2339,14 @@ class RuntimeApplication:
 
 
     def _drain_prior_session_exports(self, tracer, session_key, session_ctx, ide, flush):
-        _runtime = self
         for filename in list(session_ctx.get('pending_session_exports', [])):
-            path = os.path.join(_runtime._BATCH_DIR, filename)
-            with open(path, encoding='utf-8') as stream:
-                snapshot = json.load(stream)
-            if not _runtime._flush_session(tracer, session_key, snapshot['context'], ide, flush=flush,
-                                  session_events=snapshot['events']):
+            snapshot = self.store.load_root_snapshot(session_key, filename)
+            if not self._flush_session(tracer, session_key, snapshot.context, ide, flush=flush,
+                                       session_events=list(snapshot.events)):
+                return False
+            if not self.store.ack_root(snapshot):
                 return False
             session_ctx['pending_session_exports'].remove(filename)
-            _runtime._update_session_context(session_key, lambda latest: latest.__setitem__(
-                'pending_session_exports', [item for item in latest.get('pending_session_exports', []) if item != filename]))
-            os.remove(path)
         return True
 
 
