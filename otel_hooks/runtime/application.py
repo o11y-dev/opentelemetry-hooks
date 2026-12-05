@@ -1,6 +1,5 @@
 """Per-invocation hook application with explicit configuration ownership."""
 import contextlib
-import contextvars
 import importlib
 import importlib.util
 import importlib.metadata
@@ -10,7 +9,6 @@ import os
 import random
 import re
 import sys
-import threading
 import time
 import urllib.parse
 from dataclasses import replace
@@ -22,7 +20,7 @@ from otel_hooks.cursor_subagents import CursorSubagentBindings
 from otel_hooks.streaming import plan as plan_streaming, defer_batch_scopes
 from otel_hooks.semconv import completed_data, operation_attributes, scope_role, span_name as operation_span_name
 from otel_hooks.timing import (
-    PersistedIdGenerator, export_identity, new_span_id, batch_timing, branch as event_branch,
+    export_identity, new_span_id, batch_timing, branch as event_branch,
     boundaries as boundaries, matching_terminal as matching_terminal,
 )
 from otel_hooks.lifecycle import (
@@ -128,6 +126,8 @@ from enrichment_connectors import (
 from ..model_identity import ModelIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
+from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
+from .records import SpanAttributeCollector, CommittedIdentity, _TraceState, hook_log_attributes
 from .context import (HookInvocation, RuntimeContext, RuntimeSnapshot, default_source_file, preview_limit)
 from .responses import (GovernanceResponse, HookResponseAdapter, CursorHookResponseAdapter, CodexHookResponseAdapter, GeminiHookResponseAdapter, AntigravityHookResponseAdapter)
 from ..config import enforced_export_environment
@@ -143,21 +143,6 @@ class SpanExportResult:
     SUCCESS = 0
     FAILURE = 1
 
-class TraceApi:
-    """Application-local provider ownership with SDK context operations."""
-    def __init__(self, runtime):
-        self.runtime = runtime
-        self.provider = None
-    def set_tracer_provider(self, provider):
-        self.provider = provider
-    def get_tracer_provider(self):
-        return self.provider
-    def get_tracer(self, name, version=None):
-        return self.provider.get_tracer(name, version) if self.provider is not None else None
-    def get_current_span(self):
-        return self.runtime._REAL_TRACE.get_current_span() if self.runtime._REAL_TRACE is not None else None
-    def set_span_in_context(self, span):
-        return self.runtime._REAL_TRACE.set_span_in_context(span) if self.runtime._REAL_TRACE is not None else None
 
 class _TraceContextFilter(logging.Filter):
     def __init__(self, runtime):
@@ -171,88 +156,8 @@ class _TraceContextFilter(logging.Filter):
         return True
 
 
-class _DiagnosticExporter:
-    """Transparent exporter decorator that records delivery success/failure."""
-
-    def __init__(self, runtime, delegate, signal: str) -> None:
-        self.runtime = runtime
-        _runtime = self.runtime
-        self._delegate = delegate
-        self._signal = signal
-
-    def export(self, items):
-        _runtime = self.runtime
-        try:
-            result = self._delegate.export(items)
-            success = result == _runtime.SpanExportResult.SUCCESS or getattr(result, "name", "") == "SUCCESS"
-            if not success:
-                _runtime._EXPORT_FAILURES.add(self._signal)
-            _runtime._record_delivery_health(self._signal, success)
-            return result
-        except Exception as exc:
-            _runtime._EXPORT_FAILURES.add(self._signal)
-            _runtime._record_delivery_health(self._signal, False, exc)
-            raise
-
-    def shutdown(self, *args, **kwargs):
-        _runtime = self.runtime
-        return self._delegate.shutdown(*args, **kwargs)
-
-    def force_flush(self, *args, **kwargs):
-        _runtime = self.runtime
-        try:
-            result = self._delegate.force_flush(*args, **kwargs)
-            _runtime._record_delivery_health(self._signal, result is not False)
-            return result
-        except Exception as exc:
-            _runtime._record_delivery_health(self._signal, False, exc)
-            raise
 
 
-class _FileSpanExporter:
-    """OTel SpanExporter that appends spans as JSONL to a file."""
-
-    def __init__(self, runtime, path: str, expected_session_key: Optional[str] = None, *, standalone_only: bool = False) -> None:
-        self.runtime = runtime
-        _runtime = self.runtime
-        self._path = path
-        self._expected_session_key = expected_session_key
-        self._standalone_only = standalone_only
-        lock_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(path))
-        self._lock_path = os.path.join(_runtime._LOCK_DIR, f"file_exporter_{lock_name}.lock")
-
-    def export(self, spans):
-        _runtime = self.runtime
-        try:
-            dir_path = os.path.dirname(self._path)
-            if dir_path:
-                os.makedirs(dir_path, exist_ok=True)
-            with _runtime._acquire_lock(self._lock_path):
-                with open(self._path, "a", encoding="utf-8") as fh:
-                    for span in spans:
-                        standalone = _runtime._STANDALONE_FILE_IDENTITY.get()
-                        if self._standalone_only and standalone != (
-                                self._path, span.context.trace_id, span.context.span_id):
-                            continue
-                        if self._expected_session_key is not None:
-                            if standalone and standalone[1:] == (span.context.trace_id, span.context.span_id):
-                                continue
-                            attributes = dict(span.attributes or {})
-                            if attributes.get("o11y.client.session_id") != self._expected_session_key:
-                                continue
-                        fh.write(json.dumps(_span_to_dict(span), ensure_ascii=True, default=str) + "\n")
-            return _runtime.SpanExportResult.SUCCESS
-        except OSError as exc:
-            _runtime._LOGGER.debug("file span exporter write failed: %s", exc)
-            return _runtime.SpanExportResult.FAILURE
-
-    def shutdown(self) -> None:
-        _runtime = self.runtime
-        pass
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        _runtime = self.runtime
-        return True
 
 
 class RuntimeApplication:
@@ -262,33 +167,118 @@ class RuntimeApplication:
         self.context = context or RuntimeContext.create(self.source_file, environment, clock=clock)
         self.environment = dict(self.context.settings.environment)
         self.clock = self.context.clock
-        self.telemetry_factory = telemetry_factory
+        self.telemetry_factory = telemetry_factory or TelemetryRuntime
         self._resolve_repository_context = _resolve_repository_context
         self._collect_repository_attributes = _collect_repository_attributes
         self._get_os_info = _get_os_info
         self._VENV_DIR = bootstrap.select_bootstrap_venv_dir(self._HOOK_DIR)
         self._SETUP_LOCK = os.path.join(self._HOOK_DIR, '.state', f'setup-py{sys.version_info.major}.{sys.version_info.minor}.lock')
         self._RUNTIME_HAS_OTEL_DEPENDENCIES = None
-        self.trace = TraceApi(self)
-        self._OTEL_MODULES_LOADED = False
-        self._REAL_TRACE = None
-        for name in ('NonRecordingSpan', 'Link', 'SpanContext', 'SpanKind', 'Status', 'StatusCode', 'TraceFlags', 'TraceState', 'use_span'):
-            setattr(self, name, None)
-        self.SpanExportResult = SpanExportResult
+        self._telemetry = None
+        self._telemetry_settings = None
+        self._telemetry_paths = None
+        self._event_loggers = {}
         self._ORJSON = importlib.import_module('orjson') if importlib.util.find_spec('orjson') is not None else None
-        self._TRACING_INITIALIZED = False
-        self._LOGS_INITIALIZED = False
-        self._EXPORT_FAILURES = set()
-        self._FILE_EXPORTER_PATHS = set()
-        self._STANDALONE_FILE_IDENTITY = contextvars.ContextVar('standalone_file_identity', default=None)
-        self._CONSOLE_EXPORTER_REGISTERED = False
-        self._OTEL_LOG_HANDLER = None
-        self._logger_provider = None
         self._LOGGER = logging.Logger('otel_hook')
         def local():
             return self._local_spans_enabled() if self._local_spans_configured() else None
         self._DEFAULT_HOOK_RESPONSE_ADAPTER = HookResponseAdapter(local)
         self._HOOK_RESPONSE_ADAPTERS = {'cursor': CursorHookResponseAdapter(local), 'codex': CodexHookResponseAdapter(local), 'gemini': GeminiHookResponseAdapter(local), 'antigravity': AntigravityHookResponseAdapter(local)}
+
+    @property
+    def telemetry(self):
+        settings, paths = self.context.settings, self.context.paths
+        current = self._telemetry
+        if current is not None and (self._telemetry_settings is not settings or self._telemetry_paths is not paths):
+            if self._telemetry_settings != settings or self._telemetry_paths != paths:
+                if current.tracer_provider is not None or current.logger_provider is not None:
+                    current.shutdown()
+                    current = None
+                else:
+                    current.settings, current.paths = settings, paths
+                    current.environment = dict(settings.environment)
+                    current.policy = settings.capture_policy
+        if current is None:
+            current = self.telemetry_factory(settings, paths, self.context.budget,
+                self._record_delivery_health, clock=self.clock, lock_provider=self._acquire_lock)
+            self._telemetry = current
+        self._telemetry_settings, self._telemetry_paths = settings, paths
+        current.budget = self.context.budget
+        return current
+
+    @property
+    def trace(self):
+        return self.telemetry.trace
+    @trace.setter
+    def trace(self, value):
+        self.telemetry.trace = value
+
+    @property
+    def _OTEL_MODULES_LOADED(self):
+        return self.telemetry.loaded
+    @_OTEL_MODULES_LOADED.setter
+    def _OTEL_MODULES_LOADED(self, value):
+        self.telemetry.loaded = value
+
+    @property
+    def _REAL_TRACE(self):
+        return getattr(self.telemetry.sdk, 'trace', None)
+    @_REAL_TRACE.setter
+    def _REAL_TRACE(self, value):
+        self.telemetry.sdk.trace = value
+
+    @property
+    def _TRACING_INITIALIZED(self):
+        return getattr(self.telemetry, 'tracing_initialized', self.telemetry.tracer_provider is not None)
+    @_TRACING_INITIALIZED.setter
+    def _TRACING_INITIALIZED(self, value):
+        self.telemetry.tracing_initialized = value
+
+    @property
+    def _LOGS_INITIALIZED(self):
+        return getattr(self.telemetry, 'logs_initialized', self.telemetry.log_handler is not None)
+    @_LOGS_INITIALIZED.setter
+    def _LOGS_INITIALIZED(self, value):
+        self.telemetry.logs_initialized = value
+
+    @property
+    def _EXPORT_FAILURES(self):
+        return self.telemetry.failures
+    @_EXPORT_FAILURES.setter
+    def _EXPORT_FAILURES(self, value):
+        self.telemetry.failures = value
+
+    @property
+    def _FILE_EXPORTER_PATHS(self):
+        return self.telemetry.file_exporter_paths
+    @_FILE_EXPORTER_PATHS.setter
+    def _FILE_EXPORTER_PATHS(self, value):
+        self.telemetry.file_exporter_paths = value
+
+    @property
+    def _STANDALONE_FILE_IDENTITY(self):
+        return self.telemetry.standalone_identity
+
+    @property
+    def _CONSOLE_EXPORTER_REGISTERED(self):
+        return self.telemetry.console_exporter_registered
+    @_CONSOLE_EXPORTER_REGISTERED.setter
+    def _CONSOLE_EXPORTER_REGISTERED(self, value):
+        self.telemetry.console_exporter_registered = value
+
+    @property
+    def _OTEL_LOG_HANDLER(self):
+        return self.telemetry.log_handler
+    @_OTEL_LOG_HANDLER.setter
+    def _OTEL_LOG_HANDLER(self, value):
+        self.telemetry.log_handler = value
+
+    @property
+    def _logger_provider(self):
+        return self.telemetry.logger_provider
+    @_logger_provider.setter
+    def _logger_provider(self, value):
+        self.telemetry.logger_provider = value
 
     def getenv(self, name, default=None):
         return self.environment.get(name, default)
@@ -296,6 +286,8 @@ class RuntimeApplication:
     def __getattr__(self, name):
         # Stateless compatibility exports are readable on an injected runtime;
         # configuration and SDK state are never copied from a facade module.
+        if name in {'NonRecordingSpan', 'Link', 'SpanContext', 'SpanKind', 'Status', 'StatusCode', 'TraceFlags', 'TraceState', 'use_span', 'SpanExportResult'}:
+            return getattr(self.telemetry.sdk, name, SpanExportResult if name == 'SpanExportResult' else None)
         if not name.startswith('__') and name in globals():
             return globals()[name]
         raise AttributeError(name)
@@ -369,9 +361,9 @@ class RuntimeApplication:
     def _TraceContextFilter(self):
         return _TraceContextFilter(self)
     def _DiagnosticExporter(self, *args, **kwargs):
-        return _DiagnosticExporter(self, *args, **kwargs)
+        return self.telemetry.decorate_exporter(*args, **kwargs)
     def _FileSpanExporter(self, *args, **kwargs):
-        return _FileSpanExporter(self, *args, **kwargs)
+        return FileSpanExporter(self.telemetry, *args, **kwargs)
 
     @property
     def _HOOK_DIR(self):
@@ -492,37 +484,7 @@ class RuntimeApplication:
             counts, self._POLICY_SOURCES, self.context.invocation.source)
 
     def _load_otel_modules(self) -> bool:
-        """Load OpenTelemetry modules lazily; return False when unavailable."""
-        _runtime = self
-
-
-
-
-        if _runtime._OTEL_MODULES_LOADED:
-            return True
-
-        otel_spec = importlib.util.find_spec("opentelemetry")
-        if otel_spec is None:
-            return False
-        sdk_spec = importlib.util.find_spec("opentelemetry.sdk.trace.export")
-        if sdk_spec is None:
-            return False
-        otel_api = importlib.import_module("opentelemetry")
-        _runtime._REAL_TRACE = otel_api.trace
-        otel_trace = importlib.import_module("opentelemetry.trace")
-        _runtime.NonRecordingSpan = otel_trace.NonRecordingSpan
-        _runtime.Link = otel_trace.Link
-        _runtime.SpanContext = otel_trace.SpanContext
-        _runtime.SpanKind = otel_trace.SpanKind
-        _runtime.Status = otel_trace.Status
-        _runtime.StatusCode = otel_trace.StatusCode
-        _runtime.TraceFlags = otel_trace.TraceFlags
-        _runtime.TraceState = otel_trace.TraceState
-        _runtime.use_span = otel_trace.use_span
-        sdk_export = importlib.import_module("opentelemetry.sdk.trace.export")
-        _runtime.SpanExportResult = sdk_export.SpanExportResult
-        _runtime._OTEL_MODULES_LOADED = True
-        return True
+        return self.telemetry.load()
 
 
     def _load_input(self) -> dict:
@@ -667,7 +629,6 @@ class RuntimeApplication:
             _runtime._LOGGER.addHandler(handler)
             _runtime._LOGGER.setLevel(level)
             _runtime._LOGGER.propagate = False
-            _runtime._attach_otel_sdk_logging(handler, level)
         except Exception:
             pass
 
@@ -692,19 +653,7 @@ class RuntimeApplication:
 
 
     def _attach_otel_sdk_logging(self, handler: logging.Handler, level: int) -> None:
-        """Route OTel SDK/exporter logs into the hook log file."""
-        _runtime = self
-        for name in (
-            "opentelemetry",
-            "opentelemetry.sdk",
-            "opentelemetry.exporter",
-            "opentelemetry.exporter.otlp",
-        ):
-            logger = logging.getLogger(name)
-            logger.setLevel(level)
-            if handler not in logger.handlers:
-                logger.addHandler(handler)
-            logger.propagate = False
+        """SDK providers own their handlers; application loggers remain isolated."""
 
 
     @contextlib.contextmanager
@@ -912,63 +861,7 @@ class RuntimeApplication:
 
 
     def _init_sdk_tracer_provider(self, resource_attrs: dict, disable_batch: bool) -> bool:
-        """Configure the OTel SDK TracerProvider with OTLP exporter.
-
-        When no OTLP endpoint is configured and local spans are enabled,
-        creates a bare TracerProvider (no OTLP exporter) so the file exporter
-        can be attached later without wasted network calls.
-        """
-        _runtime = self
-        if not _runtime._load_otel_modules():
-            _runtime._LOGGER.error("opentelemetry-sdk not importable")
-            return False
-
-        try:
-            from opentelemetry.sdk.resources import Resource
-            from opentelemetry.sdk.trace import TracerProvider as SDKTracerProvider
-            from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
-        except ImportError as exc:
-            _runtime._LOGGER.error("opentelemetry-sdk not importable: %s", exc)
-            return False
-
-        protocol = (_runtime.getenv("OTEL_EXPORTER_OTLP_PROTOCOL") or "grpc").lower()
-        endpoint = _runtime.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-        headers = _parse_otlp_headers(_runtime.getenv("OTEL_EXPORTER_OTLP_HEADERS", ""))
-
-        if not endpoint and _runtime._local_spans_enabled():
-            sdk_provider = SDKTracerProvider(resource=Resource.create(resource_attrs), id_generator=PersistedIdGenerator(), shutdown_on_exit=_runtime._EXPORT_DEADLINE is None)
-            _runtime.trace.set_tracer_provider(sdk_provider)
-            _runtime._LOGGER.info("SDK TracerProvider ready (file-only mode, no OTLP endpoint)")
-            return True
-
-        exporter = None
-        if protocol == "grpc":
-            try:
-                from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
-                insecure = _safe_bool(_runtime.getenv("OTEL_EXPORTER_OTLP_INSECURE", "true"))
-                exporter = OTLPSpanExporter(endpoint=endpoint, headers=headers, insecure=insecure)
-            except ImportError as exc:
-                _runtime._LOGGER.warning("gRPC exporter unavailable: %s — falling back to http/protobuf", exc)
-                protocol = "http/protobuf"
-
-        if exporter is None:
-            try:
-                from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-                exporter = OTLPSpanExporter(endpoint=endpoint, headers=headers)
-            except ImportError as exc:
-                _runtime._LOGGER.error("No OTLP exporter available: %s", exc)
-                return False
-
-        exporter = _runtime._DiagnosticExporter(exporter, "traces")
-
-        sdk_provider = SDKTracerProvider(resource=Resource.create(resource_attrs), id_generator=PersistedIdGenerator(), shutdown_on_exit=_runtime._EXPORT_DEADLINE is None)
-        if disable_batch and _runtime._EXPORT_DEADLINE is None:
-            sdk_provider.add_span_processor(SimpleSpanProcessor(exporter))
-        else:
-            sdk_provider.add_span_processor(BatchSpanProcessor(exporter))
-        _runtime.trace.set_tracer_provider(sdk_provider)
-        _runtime._LOGGER.info("SDK TracerProvider ready (protocol=%s endpoint=%s)", protocol, endpoint)
-        return True
+        return self.telemetry.initialize(resource_attrs, disable_batch)
 
 
     def _derive_logs_endpoint(self) -> Optional[str]:
@@ -990,174 +883,27 @@ class RuntimeApplication:
 
 
     def _init_sdk_logger_provider(self, resource_attrs: dict, disable_batch: bool) -> bool:
-        """Configure the OTel SDK LoggerProvider with OTLP log exporter."""
-        _runtime = self
-
-        try:
-            from opentelemetry.sdk._logs import LoggerProvider
-            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, SimpleLogRecordProcessor
-            from opentelemetry.sdk.resources import Resource
-            from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
-            LoggingHandler = get_logging_handler()
-        except ImportError as exc:
-            _runtime._LOGGER.warning("OTel log export unavailable; install opentelemetry-hooks[logs] (%s)", type(exc).__name__)
-            return False
-
-        protocol = (_runtime.getenv("OTEL_EXPORTER_OTLP_PROTOCOL") or "grpc").lower()
-        endpoint = _runtime._derive_logs_endpoint()
-        headers = _parse_otlp_headers(_runtime.getenv("OTEL_EXPORTER_OTLP_HEADERS", ""))
-
-        exporter = None
-        if protocol == "grpc":
-            try:
-                from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
-                insecure = _safe_bool(_runtime.getenv("OTEL_EXPORTER_OTLP_INSECURE", "true"))
-                kwargs = {"headers": headers, "insecure": insecure}
-                if endpoint:
-                    kwargs["endpoint"] = endpoint
-                exporter = OTLPLogExporter(**kwargs)
-            except ImportError as exc:
-                _runtime._LOGGER.warning("gRPC log exporter unavailable: %s — falling back to http/protobuf", exc)
-                protocol = "http/protobuf"
-
-        if exporter is None:
-            try:
-                from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-                kwargs = {"headers": headers}
-                if endpoint:
-                    kwargs["endpoint"] = endpoint
-                exporter = OTLPLogExporter(**kwargs)
-            except ImportError as exc:
-                _runtime._LOGGER.error("No OTLP log exporter available: %s", exc)
-                return False
-
-        exporter = _runtime._DiagnosticExporter(exporter, "logs")
-
-        resource = Resource.create(resource_attrs)
-        logger_provider = LoggerProvider(resource=resource, shutdown_on_exit=_runtime._EXPORT_DEADLINE is None)
-        if disable_batch and _runtime._EXPORT_DEADLINE is None:
-            logger_provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
-        else:
-            logger_provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
-        _runtime._logger_provider = logger_provider
-
-        # Retain original observation/event times, including sub-microsecond precision.
-        class CallbackLoggingHandler(CallbackLogTimeMixin, LoggingHandler):
-            def emit(self, record):
-                logger_provider.get_logger(record.name, version=_runtime._hook_distro_attributes().get('telemetry.distro.version')).emit(self._translate(record))
-
-        _runtime._OTEL_LOG_HANDLER = CallbackLoggingHandler(level=logging.DEBUG, logger_provider=logger_provider)
-        _runtime._LOGS_INITIALIZED = True
-        _runtime._LOGGER.info("SDK LoggerProvider ready (protocol=%s endpoint=%s)", protocol, endpoint)
-        return True
+        return self.telemetry.initialize_logs(resource_attrs, disable_batch)
 
 
     def _enable_console_exporter(self) -> None:
-        _runtime = self
-
-        if _runtime._CONSOLE_EXPORTER_REGISTERED:
-            return
-        try:
-            from opentelemetry.sdk.trace import TracerProvider
-            from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
-        except ImportError as exc:
-            _runtime._LOGGER.warning("Console exporter unavailable: %s", exc)
-            return
-        provider = _runtime.trace.get_tracer_provider()
-        if isinstance(provider, TracerProvider):
-            provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
-            _runtime._CONSOLE_EXPORTER_REGISTERED = True
+        self.telemetry.enable_console()
 
 
     def _enable_console_log_exporter(self) -> None:
-        """Add a console exporter to the LoggerProvider for debugging."""
-        _runtime = self
-        try:
-            from opentelemetry.sdk._logs import LoggerProvider as SDKLoggerProvider
-            from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
-            # Use the non-deprecated name if available (OTel SDK >= 1.39)
-            try:
-                from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter as ConsoleExporter
-            except ImportError:
-                from opentelemetry.sdk._logs.export import ConsoleLogExporter as ConsoleExporter
-        except ImportError:
-            return
-        provider = _runtime._logger_provider
-        if isinstance(provider, SDKLoggerProvider):
-            provider.add_log_record_processor(SimpleLogRecordProcessor(ConsoleExporter()))
+        self.telemetry.enable_console_logs()
 
 
     def _enable_file_exporter(self, path: str, expected_session_key: Optional[str] = None, *, standalone_only: bool = False) -> None:
-        """Add a file span exporter to the TracerProvider for local span persistence."""
-        _runtime = self
-        if path in _runtime._FILE_EXPORTER_PATHS:
-            return
-        try:
-            from opentelemetry.sdk.trace import TracerProvider
-            from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-        except ImportError as exc:
-            _runtime._LOGGER.warning("File exporter unavailable: %s", exc)
-            return
-        provider = _runtime.trace.get_tracer_provider()
-        if isinstance(provider, TracerProvider):
-            provider.add_span_processor(
-                SimpleSpanProcessor(
-                    _runtime._FileSpanExporter(path, expected_session_key=expected_session_key, standalone_only=standalone_only),
-                )
-            )
-            _runtime._FILE_EXPORTER_PATHS.add(path)
+        self.telemetry.enable_file(path, expected_session_key, standalone_only=standalone_only)
 
 
     def _flush_signal(self, provider, signal: str, timeout_millis: int) -> bool:
-        """Bound SDK flush waits for short hooks, including SDKs ignoring timeout."""
-        _runtime = self
-        result = [False]
-
-        def flush() -> None:
-            try:
-                result[0] = not hasattr(provider, "force_flush") or provider.force_flush(
-                    timeout_millis=timeout_millis,
-                ) is not False
-            except Exception as exc:
-                _runtime._LOGGER.warning("%s force_flush failed: %s", signal, exc)
-
-        if _runtime._EXPORT_DEADLINE is None:
-            flush()
-        else:
-            remaining = min(timeout_millis / 1000, _runtime._EXPORT_DEADLINE - _runtime.clock.monotonic())
-            if remaining <= 0:
-                return False
-            worker = threading.Thread(target=flush, daemon=True)
-            worker.start()
-            worker.join(remaining)
-            if worker.is_alive():
-                return False
-        # SDK flush success only means the queue drained, not that export succeeded.
-        return result[0] and signal not in _runtime._EXPORT_FAILURES
+        return self.telemetry._flush_signal(provider, signal, timeout_millis, self.context.budget)
 
 
-    def _force_flush_provider(self,
-        timeout_millis: int = 500,
-        *,
-        authoritative_signal: Optional[str] = None,
-    ) -> bool:
-        """Flush the SDK TracerProvider and LoggerProvider to push pending data.
-
-        Short Codex hooks enforce the timeout independently of SDK behavior.
-        Batch lifecycle callers use traces as the
-        authoritative signal so a best-effort log failure cannot replay spans that
-        were already exported successfully.
-        """
-        _runtime = self
-        trace_success = _runtime._flush_signal(_runtime.trace.get_tracer_provider(), "traces", timeout_millis)
-        log_success = True
-        if _runtime._LOGS_INITIALIZED:
-            log_success = _runtime._flush_signal(_runtime._logger_provider, "logs", timeout_millis)
-        if authoritative_signal == "traces":
-            return trace_success
-        if authoritative_signal == "logs":
-            return log_success
-        return trace_success and log_success
+    def _force_flush_provider(self, timeout_millis: int = 500, *, authoritative_signal: Optional[str] = None) -> bool:
+        return self.telemetry.flush(timeout_millis, authoritative_signal=authoritative_signal, budget=self.context.budget)
 
 
     def _init_tracing(self,
@@ -1173,9 +919,6 @@ class RuntimeApplication:
             _runtime._LOGGER.error("opentelemetry-sdk not installed; tracing disabled.")
             return False
 
-        service_name = _runtime.getenv("IDE_OTEL_SERVICE_NAME")
-        if service_name and not _runtime.getenv("OTEL_SERVICE_NAME"):
-            _runtime.environment["OTEL_SERVICE_NAME"] = service_name
 
         app_name = _runtime.getenv("IDE_OTEL_APP_NAME") or _runtime.getenv("OTEL_SERVICE_NAME") or "ide-agent"
         resolved_client_name = client_name or ide
@@ -1198,7 +941,6 @@ class RuntimeApplication:
             resource_attrs.setdefault(attr_key, attr_val)
 
         resource_attrs_str = ",".join(f"{k}={v}" for k, v in resource_attrs.items())
-        _runtime.environment["OTEL_RESOURCE_ATTRIBUTES"] = resource_attrs_str
         _runtime._LOGGER.debug("Set OTEL_RESOURCE_ATTRIBUTES: %s", resource_attrs_str)
 
         disable_batch = _safe_bool(_runtime.getenv("IDE_OTEL_DISABLE_BATCH", ""))
@@ -1260,12 +1002,10 @@ class RuntimeApplication:
 
 
     def _get_otel_logger(self, name: str) -> logging.Logger:
-        """Get or create a Python logger with the OTel log bridge handler attached."""
-        _runtime = self
-        logger = logging.getLogger(f"otel_hook.{name}")
-        logger.propagate = False
-        if _runtime._OTEL_LOG_HANDLER is not None and _runtime._OTEL_LOG_HANDLER not in logger.handlers:
-            logger.addHandler(_runtime._OTEL_LOG_HANDLER)
+        """Return a runtime-owned logger without registering shared handlers."""
+        logger = self._event_loggers.setdefault(name, logging.Logger('otel_hook.' + name))
+        if self.telemetry.log_handler is not None and self.telemetry.log_handler not in logger.handlers:
+            logger.addHandler(self.telemetry.log_handler)
             logger.setLevel(logging.DEBUG)
         return logger
 
@@ -1298,42 +1038,7 @@ class RuntimeApplication:
 
 
     def _emit_event_log(self, event_name: str, data: dict) -> None:
-        """Export one policy-filtered JSON body under the active hook span."""
-        _runtime = self
-        body = data.get("_hook_log_body")
-        if not _runtime._LOGS_INITIALIZED or body is None:
-            return
-        attrs = {
-            "o11y.client.hook.event": event_name,
-            "o11y.client.telemetry_source": _TELEMETRY_SOURCE,
-        }
-        for source, target in (("_hook_event_id", "hook.event_id"), ("session_id", "session_id"),
-                               ("conversation_id", "conversation_id"), ("turn_id", "turn_id"),
-                               ("generation_id", "generation_id")):
-            if data.get(source) is not None:
-                attrs[f"o11y.client.{target}"] = data[source]
-        _runtime._inject_trace_context(attrs)
-        if data.get('_hook_provider_adapter'):
-            attrs['o11y.client.hook.provider_adapter'] = data['_hook_provider_adapter']
-        invocation = data.get('tool_use_id') or data.get('tool_call_id') or data.get('call_id')
-        if invocation is not None:
-            attrs['gen_ai.tool.call.id'] = invocation
-        for key in ('event', 'observed'):
-            value = data.get('_hook_' + ('event_time_ns' if key == 'event' else 'observed_time_ns'))
-            if type(value) is int:
-                attrs['o11y.time.' + key + '_ns'] = value
-        attrs['o11y.client.hook_schema_version'] = _HOOK_SCHEMA_VERSION
-        attrs['o11y.capture.mode'] = _runtime._CAPTURE_POLICY.mode
-        attrs['o11y.capture.policy_id'] = _runtime._CAPTURE_POLICY.fingerprint
-        for key in ('tool_use_id', 'tool_call_id', 'agent_id'):
-            if data.get(key) is not None:
-                attrs['o11y.client.' + key] = data[key]
-        record = logging.LogRecord('otel_hook.hooks', logging.ERROR if _runtime._operation_failed(event_name, data) else logging.INFO,
-                                   '', 0, body, (), None)
-        if data.get('_hook_event_time_ns') is not None:
-            record.created = data['_hook_event_time_ns'] / 1e9
-        record.__dict__.update(attrs)
-        _runtime._get_otel_logger('hooks').handle(record)
+        self.telemetry.emit_log(event_name, data)
 
 
     def _detect_ide_from_process_tree(self) -> Optional[str]:
@@ -1964,6 +1669,53 @@ class RuntimeApplication:
         return self._transition_callback(session_key, event_name, data, ide, RoutingPolicy.STREAM, expected_context)
 
 
+    def _prepare_span_record(self, *, name, trace_id, span_id, start_time_ns, end_time_ns,
+                             event_name, data, ide, role='callback', session_ctx=None, batch_model=None,
+                             parent_span_id=None, parent_trace_id=None, trace_flags=1, tracestate=None,
+                             before_attributes=None, after_attributes=None, scope_only=False,
+                             standalone_file=None, links=None):
+        """Prepare a committed export record without creating an SDK span or log."""
+        provider = self.telemetry.tracer_provider
+        limit = getattr(getattr(provider, '_span_limits', None), 'max_span_attributes', 128)
+        limit = limit if type(limit) is int and limit >= 0 else 128
+        flags = int(trace_flags, 16) if isinstance(trace_flags, str) else int(trace_flags)
+        view = SpanAttributeCollector(trace_id, span_id, trace_flags=flags,
+                                       tracestate=tracestate, attribute_limit=limit)
+        view.set_attributes(self._initial_span_attributes(role, event_name, data, batch_model, session_ctx=session_ctx))
+        view.set_attributes(before_attributes or {})
+        enrichment.populate_span(view, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model,
+            capture_policy=self._CAPTURE_POLICY, attach_os_attributes=self._ATTACH_OS_ATTRIBUTES_PER_SPAN,
+            span_role=role, preview_limit=self.context.settings.text_preview_max_chars,
+            configured_model=self.models.configured_model)
+        self._apply_operation_status(view, event_name, data)
+        view.set_attribute('o11y.span.role', role)
+        view.set_attributes(after_attributes or {})
+        if end_time_ns < start_time_ns:
+            view.set_attribute('o11y.timing.end_before_start', True)
+        native_links = self._event_span_links(data, session_ctx) if links is None else links
+        exported_links = tuple(SpanLink(f'{link.context.trace_id:032x}', f'{link.context.span_id:016x}',
+                                       dict(link.attributes or {}), int(link.context.trace_flags),
+                                       link.context.trace_state.to_header()) for link in native_links)
+        optional = {}
+        if not scope_only and data.get('_hook_log_body') is not None:
+            optional = {'event_name': event_name, 'log_body': data['_hook_log_body'],
+                        'log_attributes': hook_log_attributes(event_name, data)}
+        record = SpanRecord(name, trace_id, span_id, start_time_ns, end_time_ns,
+            parent_span_id=parent_span_id, parent_trace_id=parent_trace_id,
+            attributes=view.attributes, links=exported_links, trace_flags=flags, tracestate=tracestate,
+            error=view.error, standalone_file=standalone_file, **optional)
+        return record, view
+
+    @staticmethod
+    def _emitted_span_view(view, receipt):
+        """Use actual sampler context for durable relationships after emission."""
+        contexts = getattr(receipt, 'span_contexts', {})
+        facts = contexts.get(f'{view.context.span_id:016x}')
+        if facts is not None:
+            view.context = CommittedIdentity(int(facts.trace_id, 16), int(facts.span_id, 16),
+                                             facts.trace_flags, _TraceState(facts.tracestate or ''))
+        return view
+
     def _emit_streaming_event(self, tracer, session_key, event_name, data, ide, generation_key, *, expected_execution=None):
         """Persist scope and callback identities before retryable SDK export."""
         _runtime = self
@@ -1983,36 +1735,33 @@ class RuntimeApplication:
         current, records = _runtime._update_session_context(session_key, prepare)
         if not current or records is None:
             return False
+        prepared = []
         for record in records:
             role = record.get('role', 'callback')
-            parent = _runtime._make_trace_context(record['trace_id'], record['parent_span_id'],
-                                         current.get('trace_flags', '01'), current.get('tracestate'))
-            with export_identity(record['trace_id'], record['span_id']):
-                span = tracer.start_span(record['name'], context=parent, start_time=record['start'],
-                                         kind=_runtime.SpanKind.INTERNAL,
-                                         attributes=_runtime._initial_span_attributes(role, record['event'], record['data'], session_ctx=current),
-                                         links=_runtime._event_span_links(record['data'], current))
-            span.set_attribute('o11y.timing.basis', record['basis'])
-            span.set_attribute('o11y.timing.inferred', record['basis'] != 'matching_callback')
+            timing = {'o11y.timing.basis': record['basis'],
+                      'o11y.timing.inferred': record['basis'] != 'matching_callback'}
             if record.get('missing'):
-                span.set_attribute('o11y.timing.missing_end', True)
-            with _runtime._span_context(span):
-                if record.get('scope_only'):
-                    enrichment.populate_span(span, record['event'], record['data'], ide,
-                                             session_ctx=current, capture_policy=_runtime._CAPTURE_POLICY, span_role=role)
-                    _runtime._apply_operation_status(span, record['event'], record['data'])
-                else:
-                    _runtime._populate_span(span, record['event'], record['data'], ide, session_ctx=current, span_role=role)
-                    _runtime._remember_agent_span_context(session_key, current, record['event'], record['data'], span)
-            span.set_attribute('o11y.span.role', role)
-            if role == 'generation' and record.get('generation_key'):
-                span.set_attribute('o11y.client.generation_id', record['generation_key'])
-            if record['end'] < record['start']:
-                span.set_attribute('o11y.timing.end_before_start', True)
-            span.end(end_time=record['end'])
-            if role == 'tool':
-                _runtime._register_cursor_subagent_result(current, record['data'], span)
-        success = _runtime._force_flush_provider(authoritative_signal='traces')
+                timing['o11y.timing.missing_end'] = True
+            final = ({'o11y.client.generation_id': record['generation_key']}
+                     if role == 'generation' and record.get('generation_key') else {})
+            snapshot, view = self._prepare_span_record(name=record['name'], trace_id=record['trace_id'],
+                span_id=record['span_id'], start_time_ns=record['start'], end_time_ns=record['end'],
+                parent_span_id=record['parent_span_id'], trace_flags=current.get('trace_flags', '01'),
+                tracestate=current.get('tracestate'), event_name=record['event'], data=record['data'], ide=ide,
+                role=role, session_ctx=current, before_attributes=timing, after_attributes=final,
+                scope_only=record.get('scope_only', False))
+            prepared.append((record, snapshot, view))
+        receipt = self.telemetry.emit(ExportSnapshot(tuple(item[1] for item in prepared)), self.context.budget)
+        attempted = set(receipt.attempted_span_ids)
+        for record, _snapshot, view in prepared:
+            if record['span_id'] not in attempted:
+                continue
+            view = self._emitted_span_view(view, receipt)
+            if not record.get('scope_only'):
+                self._remember_agent_span_context(session_key, current, record['event'], record['data'], view)
+            if record.get('role') == 'tool':
+                self._register_cursor_subagent_result(current, record['data'], view)
+        success = receipt.traces_accepted
         if success:
             exported = {record['span_id'] for record in records}
             _runtime._update_session_context(session_key, lambda latest: latest.__setitem__(
@@ -2020,7 +1769,6 @@ class RuntimeApplication:
         else:
             def failed(latest):
                 retained = []
-                attempted = {record['span_id'] for record in records}
                 for record in latest.get('stream_outbox', []):
                     if record['span_id'] in attempted:
                         record['attempts'] = record.get('attempts', 0) + 1

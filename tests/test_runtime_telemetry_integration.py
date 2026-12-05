@@ -1,0 +1,112 @@
+"""The application delegates SDK ownership and delivery to its telemetry service."""
+import json
+import os
+from dataclasses import replace
+
+from otel_hooks.runtime.application import RuntimeApplication
+from otel_hooks.runtime.context import HookInvocation
+
+
+def application(tmp_path, **extra):
+    config = tmp_path / 'config.json'
+    config.write_text('{}')
+    current = RuntimeApplication(environment={
+        'IDE_OTEL_HOOK_HOME': str(tmp_path / 'home'), 'IDE_OTEL_CONFIG': str(config),
+        'IDE_OTEL_LOCAL_SPANS': 'true', **extra,
+    })
+    current._apply_config_env(current._load_config())
+    return current
+
+
+def test_application_uses_service_provider_and_preserves_sdk_default(tmp_path):
+    from opentelemetry import trace
+    before = trace.get_tracer_provider()
+    current = application(tmp_path)
+    assert current._init_sdk_tracer_provider({'service.name': 'instance-only'}, True)
+    assert current.trace is current.telemetry.trace
+    assert current.trace.get_tracer_provider() is current.telemetry.tracer_provider
+    assert trace.get_tracer_provider() is before
+    current.telemetry.shutdown()
+
+
+def test_file_delivery_uses_service_owned_exporter_state(tmp_path):
+    current = application(tmp_path)
+    assert current._init_sdk_tracer_provider({'service.name': 'file-only'}, True)
+    path = str(tmp_path / 'spans.jsonl')
+    current._enable_file_exporter(path, expected_session_key='owner')
+    with current.trace.get_tracer('test').start_as_current_span('callback') as span:
+        span.set_attribute('o11y.client.session_id', 'owner')
+    assert current._force_flush_provider(authoritative_signal='traces')
+    assert path in current.telemetry.file_exporter_paths
+    assert len([json.loads(line) for line in open(path)]) == 1
+    current.telemetry.shutdown()
+
+
+def test_service_reconfigured_only_when_effective_settings_change(tmp_path):
+    current = application(tmp_path)
+    original = current.telemetry
+    assert original.initialize({'service.name': 'first'}, True)
+    current._apply_config_env({})
+    assert current.telemetry is original
+    current._apply_config_env({'capture': {'mode': 'full'}})
+    assert current.telemetry is not original
+
+
+def test_tracing_initialization_does_not_change_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv('OTEL_RESOURCE_ATTRIBUTES', raising=False)
+    current = application(tmp_path)
+    before = dict(os.environ)
+    assert current._init_tracing('claude')
+    assert dict(os.environ) == before
+    assert 'OTEL_RESOURCE_ATTRIBUTES' not in current.context.settings.environment
+    current.telemetry.shutdown()
+
+
+def test_streaming_delivery_retries_the_same_committed_snapshot(tmp_path, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from otel_hooks.timing import PersistedIdGenerator
+
+    current = application(tmp_path, IDE_OTEL_BATCH_ON_STOP='false')
+    service = current.telemetry
+    assert service.load()
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(id_generator=PersistedIdGenerator())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    service.trace.set_tracer_provider(provider)
+    snapshots = []
+    accept = [True]
+    emit = service.emit
+
+    def deliver(snapshot, budget=None):
+        snapshots.append(snapshot)
+        receipt = emit(snapshot, budget)
+        return receipt if accept[0] else replace(receipt, traces_accepted=False)
+
+    monkeypatch.setattr(service, 'emit', deliver)
+    monkeypatch.setattr(current, '_configure_logging', lambda: None)
+    monkeypatch.setattr(current, '_cleanup_state', lambda: None)
+    monkeypatch.setattr(current, '_flush_stale_sessions', lambda tracer: None)
+    monkeypatch.setattr(current, '_resolve_repository_context', lambda *a, **kw: {})
+    for event, timestamp in [('SessionStart', 10), ('UserPromptSubmit', 20), ('Stop', 30)]:
+        accept[0] = event != 'Stop'
+        monkeypatch.setattr(current, '_load_input', lambda event=event, timestamp=timestamp: {
+            'hook_event_name': event, 'session_id': 'retry', 'event_id': event,
+            'timestamp_ns': timestamp, 'request_model': 'synthetic-model',
+        })
+        assert current.run(HookInvocation(source='claude')) == 0
+    assert snapshots
+    pending = current._load_session_context('retry')['stream_outbox']
+    assert pending
+    identities = {(record.trace_id, record.span_id, record.start_time_ns, record.end_time_ns)
+                  for record in snapshots[-1].records}
+    accept[0] = True
+    assert current._emit_streaming_event(service.trace.get_tracer('test'), 'retry', 'Stop',
+                                        {'_replay_only': True}, 'claude', None)
+    assert not current._load_session_context('retry')['stream_outbox']
+    assert {(record.trace_id, record.span_id, record.start_time_ns, record.end_time_ns)
+            for record in snapshots[-1].records} == identities
+    assert any(span.attributes.get('gen_ai.request.model') == 'synthetic-model'
+               for span in exporter.get_finished_spans())
+    service.shutdown()
