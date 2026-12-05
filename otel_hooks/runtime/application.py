@@ -113,7 +113,7 @@ from otel_hooks.parsers.opencode import (
 from otel_hooks.parsers import (
     _DEFAULT_EVENT_ADAPTER as _DEFAULT_EVENT_ADAPTER,
     _PROVIDER_EVENT_ADAPTERS as _PROVIDER_EVENT_ADAPTERS,
-    get_parser as _get_parser,
+    _get_parser,
 )
 from otel_hooks.serialization import (
     _JsonFormatter as _JsonFormatter,
@@ -1330,7 +1330,8 @@ class RuntimeApplication:
 
     def _event_adapter_for(self, ide: str) -> ProviderEventAdapter:
         _runtime = self
-        return _get_parser(ide, capture_policy=_runtime._CAPTURE_POLICY)
+        return _get_parser(ide, capture_policy=_runtime._CAPTURE_POLICY,
+                           preview_limit=self.context.settings.text_preview_max_chars)
 
 
     def _apply_operation_status(self, span, event_name: str, data: dict) -> None:
@@ -3556,12 +3557,13 @@ class RuntimeApplication:
             raw_event, {key: value for key, value in original_data.items() if not key.startswith('_')},
             session_ctx=initial_session_ctx,
         )
-        if observed.to_lifecycle_data().get('_hook_generation_pending'):
+        observed_payload = data if observed is canonical_event else observed.to_lifecycle_data()
+        if observed_payload.get('_hook_generation_pending'):
             data['_hook_generation_pending'] = True
-        if observed.to_lifecycle_data().get('_hook_spawned_agent_id'):
-            data['_hook_spawned_agent_id'] = observed.to_lifecycle_data()['_hook_spawned_agent_id']
-        if observed.to_lifecycle_data().get('_hook_cursor_child_result'):
-            data['_hook_cursor_child_result'] = observed.to_lifecycle_data()['_hook_cursor_child_result']
+        if observed_payload.get('_hook_spawned_agent_id'):
+            data['_hook_spawned_agent_id'] = observed_payload['_hook_spawned_agent_id']
+        if observed_payload.get('_hook_cursor_child_result'):
+            data['_hook_cursor_child_result'] = observed_payload['_hook_cursor_child_result']
         if canonical_event.event_id_source != "provider":
             # Content equality is not callback identity. Generate once at observation,
             # then persist it with the record for replay.
@@ -3575,7 +3577,7 @@ class RuntimeApplication:
         else:
             data['_hook_event_time_ns'] = observed_time_ns
         selected_facts = data.get('_payload_facts', {})
-        data['_payload_facts'] = {**selected_facts, **observed.to_lifecycle_data().get('_payload_facts', {})}
+        data['_payload_facts'] = {**selected_facts, **observed_payload.get('_payload_facts', {})}
         if _runtime._CAPTURE_POLICY.content_enabled and (_runtime._CAPTURE_POLICY.exclude or _runtime._CAPTURE_POLICY.mode == 'selected_content'):
             # Compare selection before masking; redaction is a permitted transform,
             # whereas an excluded argument/result must not claim to be complete.
