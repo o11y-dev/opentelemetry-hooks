@@ -12,6 +12,8 @@ import pytest
 from otel_hooks import config, managed
 from otel_hooks.cli import cli
 
+from otel_hooks.capture import CapturePolicy
+
 
 @pytest.fixture
 def registrations(tmp_path, monkeypatch):
@@ -91,7 +93,7 @@ def test_duplicate_callback_returns_passive_response_without_state(registrations
         monkeypatch.setattr(hook, "_configure_logging", lambda: None)
         monkeypatch.setattr(hook, "_CLI_HOOK_SOURCE", "cursor")
         monkeypatch.setattr(hook, "_CLI_REGISTRATION_SCOPE", None)
-        monkeypatch.setattr(hook, "_CAPTURE_POLICY", hook.CapturePolicy())
+        monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
         state = registrations.parent.parent / "state"
         monkeypatch.setattr(hook, "_STATE_DIR", str(state))
         assert hook.main() == 0
@@ -137,7 +139,7 @@ def test_enforced_export_clears_environment_and_local_signal_overrides(monkeypat
     from tests.runtime_support import app as hook
     with patch.dict(os.environ, {}, clear=True):
         monkeypatch.setattr(hook, "_STATE_DIR", str(tmp_path))
-        monkeypatch.setattr(hook, "_CAPTURE_POLICY", hook.CapturePolicy())
+        monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://wrong.example")
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "Authorization=wrong-secret")
         monkeypatch.setenv("IDE_OTEL_ENABLE_LOGS", "true")

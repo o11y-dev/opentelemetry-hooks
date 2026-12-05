@@ -14,6 +14,9 @@ from otel_hooks import enrichment
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.config import environment_settings
 
+from otel_hooks.parsers.cursor import CursorEventAdapter
+from otel_hooks.parsers.opencode import OpenCodeEventAdapter
+
 
 def policy(mode="metadata_only", **kwargs):
     return CapturePolicy.from_config({"capture": {"mode": mode, **kwargs}})
@@ -210,9 +213,9 @@ def test_metadata_filter_precedes_buffer_writes(isolated_runtime, monkeypatch, p
 
 
 def test_cursor_and_opencode_preserve_real_invocation_ids():
-    cursor = hook.CursorEventAdapter().parse("subagentStart", {"subagent_id": "child"})
+    cursor = CursorEventAdapter().parse("subagentStart", {"subagent_id": "child"})
     assert cursor.relationship.agent_id == "child"
-    opencode = hook.OpenCodeEventAdapter().parse("PreToolUse", {"tool_id": "call"})
+    opencode = OpenCodeEventAdapter().parse("PreToolUse", {"tool_id": "call"})
     assert opencode.lifecycle_data["tool_use_id"] == "call"
 
 

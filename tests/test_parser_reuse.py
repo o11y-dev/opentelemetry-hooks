@@ -11,6 +11,8 @@ import pytest
 from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 
+from otel_hooks.parsers.common import _normalize_input_data
+
 
 @pytest.fixture
 def prepare_callback(monkeypatch):
@@ -121,8 +123,8 @@ def test_alias_expansion_cannot_hide_boolean_integer_difference(prepare_callback
                "traceState": 1, "tracestate": True}
     capture = CapturePolicy(mode="full", exclude=("tracestate",))
     # Ordinary dict equality after normalization would incorrectly permit reuse.
-    normalized = hook._normalize_input_data(capture.filter(payload))
-    assert normalized == hook._normalize_input_data(payload)
+    normalized = _normalize_input_data(capture.filter(payload))
+    assert normalized == _normalize_input_data(payload)
     assert type(normalized["tracestate"]) is int
     data, calls = prepare_callback(payload, capture)
     assert calls == 2

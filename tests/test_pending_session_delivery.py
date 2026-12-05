@@ -138,7 +138,7 @@ def test_recent_inspection_and_finalize_attempts_obey_separate_bounds(runtime, m
         loads.append(stream.name)
         return real_load(stream, *args, **kwargs)
 
-    monkeypatch.setattr(hook.json, 'load', record_load)
+    monkeypatch.setattr(json, 'load', record_load)
     monkeypatch.setattr(hook, '_finalize_session', lambda tracer, key, context, ide:
                         attempts.append((key, context.get('finalizing'))) or False)
     _MAINTAIN_SESSIONS(tracer)

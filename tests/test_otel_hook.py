@@ -12,6 +12,15 @@ from unittest import mock
 
 import pytest
 
+import importlib.metadata
+from otel_hooks.capture import CapturePolicy
+from otel_hooks.config import _MDM_DOMAIN, _coerce_env_value, _load_mdm_config_macos, _load_mdm_config_windows, _parse_otlp_headers, _parse_resource_attributes
+from otel_hooks.identity import _get_event_name
+from otel_hooks.parsers.common import _generation_key_from_data, _normalize_input_data, _normalize_mcp_event_data, _parse_encoded_mcp_tool_name, _safe_bool, _session_key
+from otel_hooks.payloads import first_present, hash_text, stringify
+from otel_hooks.redaction import mask_text
+from otel_hooks.runtime.responses import GovernanceResponse
+
 # ---------------------------------------------------------------------------
 # Import the module under test
 # ---------------------------------------------------------------------------
@@ -39,7 +48,7 @@ class TestSafeBool:
         ("off", False), ("", False), ("random", False),
     ])
     def test_safe_bool(self, value, expected):
-        assert otel_hook._safe_bool(value) is expected
+        assert _safe_bool(value) is expected
 
 
 class TestStateLocking:
@@ -58,27 +67,27 @@ class TestStateLocking:
 
 class TestStringify:
     def test_dict(self):
-        assert otel_hook._stringify({"a": 1}) == '{"a": 1}'
+        assert stringify({"a": 1}) == '{"a": 1}'
 
     def test_list(self):
-        assert otel_hook._stringify([1, 2]) == "[1, 2]"
+        assert stringify([1, 2]) == "[1, 2]"
 
     def test_scalar(self):
-        assert otel_hook._stringify(42) == "42"
-        assert otel_hook._stringify("hello") == "hello"
+        assert stringify(42) == "42"
+        assert stringify("hello") == "hello"
 
 
 class TestFirstPresent:
     def test_returns_first_match(self):
         data = {"b": 2, "c": 3}
-        assert otel_hook._first_present(data, ("a", "b", "c")) == 2
+        assert first_present(data, ("a", "b", "c")) == 2
 
     def test_returns_none_when_missing(self):
-        assert otel_hook._first_present({}, ("x", "y")) is None
+        assert first_present({}, ("x", "y")) is None
 
     def test_skips_none_values(self):
         data = {"a": None, "b": "val"}
-        assert otel_hook._first_present(data, ("a", "b")) == "val"
+        assert first_present(data, ("a", "b")) == "val"
 
 
 class TestRuntimeHasOtelDependencies:
@@ -198,7 +207,7 @@ class TestEventNormalization:
 
 class TestNormalizeInputData:
     def test_adds_snake_case_aliases_for_camel_case_payloads(self):
-        data = otel_hook._normalize_input_data({
+        data = _normalize_input_data({
             "sessionId": "sess-1",
             "requestModel": "claude-3-7-sonnet",
             "responseModel": "claude-3-7-sonnet",
@@ -251,15 +260,15 @@ class TestNormalizeInputData:
 
     def test_returns_original_dict_when_no_aliases_are_needed(self):
         data = {"session_id": "sess-1"}
-        assert otel_hook._normalize_input_data(data) is data
+        assert _normalize_input_data(data) is data
 
     def test_normalizes_session_id_when_only_camel_case_exists(self):
-        data = otel_hook._normalize_input_data({"sessionId": "camel-session"})
+        data = _normalize_input_data({"sessionId": "camel-session"})
         assert data["session_id"] == "camel-session"
         assert data["sessionId"] == "camel-session"
 
     def test_keeps_existing_snake_case_values(self):
-        data = otel_hook._normalize_input_data({
+        data = _normalize_input_data({
             "sessionId": "camel-session",
             "session_id": "snake-session",
         })
@@ -268,23 +277,23 @@ class TestNormalizeInputData:
 
 class TestGetEventName:
     def test_hook_event_name(self):
-        assert otel_hook._get_event_name({"hook_event_name": "sessionStart"}) == "sessionStart"
+        assert _get_event_name({"hook_event_name": "sessionStart"}) == "sessionStart"
 
     def test_hook_event_type_after_normalization(self):
-        data = otel_hook._normalize_input_data({"hookEventType": "PreToolUse"})
-        assert otel_hook._get_event_name(data) == "PreToolUse"
+        data = _normalize_input_data({"hookEventType": "PreToolUse"})
+        assert _get_event_name(data) == "PreToolUse"
 
     def test_hook_event_type(self):
-        assert otel_hook._get_event_name({"hook_event_type": "PreToolUse"}) == "PreToolUse"
+        assert _get_event_name({"hook_event_type": "PreToolUse"}) == "PreToolUse"
 
     def test_event_field(self):
-        assert otel_hook._get_event_name({"event": "preToolUse"}) == "preToolUse"
+        assert _get_event_name({"event": "preToolUse"}) == "preToolUse"
 
     def test_prompt_fallback(self):
-        assert otel_hook._get_event_name({"prompt": "hello"}) == "beforeSubmitPrompt"
+        assert _get_event_name({"prompt": "hello"}) == "beforeSubmitPrompt"
 
     def test_empty_fallback(self):
-        assert otel_hook._get_event_name({}) == "stop"
+        assert _get_event_name({}) == "stop"
 
 
 # ── IDE detection ─────────────────────────────────────────────────────────
@@ -512,28 +521,28 @@ class TestOpenCodePluginPayloads:
 
     def test_get_event_name_from_plugin_payload(self):
         payload = {"hook_event_name": "PreToolUse", "source_app": "OpenCode", "session_id": "s1", "tool_name": "bash"}
-        assert otel_hook._get_event_name(payload) == "PreToolUse"
+        assert _get_event_name(payload) == "PreToolUse"
 
     def test_get_event_name_stop_from_session_idle(self):
         payload = {"hook_event_name": "Stop", "source_app": "OpenCode", "session_id": "s1", "status": "idle"}
-        assert otel_hook._get_event_name(payload) == "Stop"
+        assert _get_event_name(payload) == "Stop"
 
     def test_get_event_name_user_prompt_submit(self):
         payload = {"hook_event_name": "UserPromptSubmit", "source_app": "OpenCode", "session_id": "s1", "prompt": "hello"}
-        assert otel_hook._get_event_name(payload) == "UserPromptSubmit"
+        assert _get_event_name(payload) == "UserPromptSubmit"
 
     def test_get_event_name_session_end_error(self):
         payload = {"hook_event_name": "SessionEnd", "source_app": "OpenCode", "session_id": "s1", "status": "error"}
-        assert otel_hook._get_event_name(payload) == "SessionEnd"
+        assert _get_event_name(payload) == "SessionEnd"
 
     def test_get_event_name_after_file_edit(self):
         payload = {"hook_event_name": "AfterFileEdit", "source_app": "OpenCode", "file_path": "/src/main.py"}
-        assert otel_hook._get_event_name(payload) == "AfterFileEdit"
+        assert _get_event_name(payload) == "AfterFileEdit"
 
     def test_get_event_name_post_tool_use_failure(self):
         payload = {"hook_event_name": "PostToolUseFailure", "source_app": "OpenCode",
                    "session_id": "s1", "tool_name": "bash", "exit_code": 1, "error": "exit 1"}
-        assert otel_hook._get_event_name(payload) == "PostToolUseFailure"
+        assert _get_event_name(payload) == "PostToolUseFailure"
 
     # ── source_app takes priority over PascalCase auto-detection ─────────
 
@@ -557,17 +566,17 @@ class TestOpenCodePluginPayloads:
 class TestPrivacy:
     def test_hash_text_deterministic(self):
         expected = hashlib.sha256(b"hello").hexdigest()
-        assert otel_hook._hash_text("hello") == expected
+        assert hash_text("hello") == expected
 
     def test_mask_email(self):
-        assert "[REDACTED_EMAIL]" in otel_hook._mask_text("contact user@example.com please")
+        assert "[REDACTED_EMAIL]" in mask_text("contact user@example.com please")
 
     def test_mask_home_path(self):
-        assert "/Users/[REDACTED]" in otel_hook._mask_text("/Users/johndoe/project")
+        assert "/Users/[REDACTED]" in mask_text("/Users/johndoe/project")
 
     def test_mask_token(self):
         long_token = "A" * 30
-        result = otel_hook._mask_text(f"token: {long_token}")
+        result = mask_text(f"token: {long_token}")
         assert "[REDACTED_TOKEN]" in result
 
 
@@ -576,31 +585,31 @@ class TestPrivacy:
 
 class TestConfigParsing:
     def test_parse_resource_attributes(self):
-        result = otel_hook._parse_resource_attributes("service.name=test,env=prod")
+        result = _parse_resource_attributes("service.name=test,env=prod")
         assert result == {"service.name": "test", "env": "prod"}
 
     def test_parse_resource_attributes_empty(self):
-        assert otel_hook._parse_resource_attributes("") == {}
-        assert otel_hook._parse_resource_attributes(None) == {}
+        assert _parse_resource_attributes("") == {}
+        assert _parse_resource_attributes(None) == {}
 
     def test_parse_otlp_headers(self):
-        result = otel_hook._parse_otlp_headers("authorization=Bearer%20token123")
+        result = _parse_otlp_headers("authorization=Bearer%20token123")
         assert result == {"authorization": "Bearer token123"}
 
     def test_parse_otlp_headers_empty(self):
-        assert otel_hook._parse_otlp_headers("") == {}
+        assert _parse_otlp_headers("") == {}
 
     def test_coerce_env_value_dict_headers(self):
-        result = otel_hook._coerce_env_value(
+        result = _coerce_env_value(
             "OTEL_EXPORTER_OTLP_HEADERS", {"auth": "Bearer tok"}
         )
         assert result == "auth=Bearer tok"
 
     def test_coerce_env_value_bool(self):
-        assert otel_hook._coerce_env_value("key", True) == "True"
+        assert _coerce_env_value("key", True) == "True"
 
     def test_coerce_env_value_none(self):
-        assert otel_hook._coerce_env_value("key", None) == ""
+        assert _coerce_env_value("key", None) == ""
 
 
 # ── MDM configuration ────────────────────────────────────────────────────
@@ -631,7 +640,7 @@ class TestLoadMdmConfigMacOS:
         plist_file = tmp_path / "managed.plist"
         with open(plist_file, "wb") as fh:
             plistlib.dump(plist_data, fh)
-        domain = otel_hook._MDM_DOMAIN
+        domain = _MDM_DOMAIN
         system_path = f"/Library/Managed Preferences/{domain}.plist"
         real_open = open
         def fake_open(p, *a, **kw):
@@ -640,7 +649,7 @@ class TestLoadMdmConfigMacOS:
             return real_open(p, *a, **kw)
         with mock.patch("os.path.exists", side_effect=lambda p: p == system_path):
             with mock.patch("builtins.open", side_effect=fake_open):
-                result = otel_hook._load_mdm_config_macos()
+                result = _load_mdm_config_macos()
         assert result == plist_data
 
     def test_falls_back_to_user_managed_plist(self, tmp_path):
@@ -649,7 +658,7 @@ class TestLoadMdmConfigMacOS:
         plist_file = tmp_path / "user.plist"
         with open(plist_file, "wb") as fh:
             plistlib.dump(plist_data, fh)
-        domain = otel_hook._MDM_DOMAIN
+        domain = _MDM_DOMAIN
         system_path = f"/Library/Managed Preferences/{domain}.plist"
         user_path = os.path.expanduser(f"~/Library/Managed Preferences/{domain}.plist")
         real_open = open
@@ -665,25 +674,25 @@ class TestLoadMdmConfigMacOS:
             return real_open(p, *a, **kw)
         with mock.patch("os.path.exists", side_effect=fake_exists):
             with mock.patch("builtins.open", side_effect=fake_open):
-                result = otel_hook._load_mdm_config_macos()
+                result = _load_mdm_config_macos()
         assert result == plist_data
 
     def test_returns_empty_when_no_plist(self):
         with mock.patch("os.path.exists", return_value=False):
-            assert otel_hook._load_mdm_config_macos() == {}
+            assert _load_mdm_config_macos() == {}
 
     def test_rejects_unreadable_managed_preferences(self):
         with mock.patch("os.path.exists", return_value=True):
             with mock.patch("builtins.open", side_effect=OSError("permission denied")):
                 with pytest.raises(ValueError, match="managed preferences"):
-                    otel_hook._load_mdm_config_macos()
+                    _load_mdm_config_macos()
 
 
 class TestLoadMdmConfigWindows:
     def test_returns_empty_when_no_winreg(self):
         with mock.patch.dict("sys.modules", {"winreg": None}):
             # On non-Windows, winreg import fails; function should return {}
-            result = otel_hook._load_mdm_config_windows()
+            result = _load_mdm_config_windows()
             assert result == {}
 
     def test_reads_registry_values(self):
@@ -702,7 +711,7 @@ class TestLoadMdmConfigWindows:
         fake_winreg.EnumValue.side_effect = enum_side_effect
         with mock.patch.dict("sys.modules", {"winreg": fake_winreg}):
             # Patching sys.modules is sufficient for the local import in _load_mdm_config_windows().
-            result = otel_hook._load_mdm_config_windows()
+            result = _load_mdm_config_windows()
         assert result.get("OTEL_SERVICE_NAME") == "mdm-service"
         assert result.get("IDE_OTEL_CAPTURE_TEXT") == "false"
 
@@ -712,7 +721,7 @@ class TestLoadMdmConfigWindows:
         fake_winreg.HKEY_CURRENT_USER = 0x80000001
         fake_winreg.OpenKey.side_effect = OSError("key not found")
         with mock.patch.dict("sys.modules", {"winreg": fake_winreg}):
-            result = otel_hook._load_mdm_config_windows()
+            result = _load_mdm_config_windows()
         assert result == {}
 
 
@@ -764,28 +773,28 @@ class TestMdmConfigPrecedence:
 
 class TestSessionKey:
     def test_session_id(self):
-        assert otel_hook._session_key({"session_id": "s1"}) == "s1"
+        assert _session_key({"session_id": "s1"}) == "s1"
 
     def test_conversation_id(self):
-        assert otel_hook._session_key({"conversation_id": "c1"}) == "c1"
+        assert _session_key({"conversation_id": "c1"}) == "c1"
 
     def test_prefers_session_id(self):
-        assert otel_hook._session_key({"session_id": "s1", "conversation_id": "c1"}) == "s1"
+        assert _session_key({"session_id": "s1", "conversation_id": "c1"}) == "s1"
 
     def test_none_when_missing(self):
-        assert otel_hook._session_key({}) is None
+        assert _session_key({}) is None
 
     def test_camel_case_alias_after_normalization(self):
-        data = otel_hook._normalize_input_data({"sessionId": "s1"})
-        assert otel_hook._session_key(data) == "s1"
+        data = _normalize_input_data({"sessionId": "s1"})
+        assert _session_key(data) == "s1"
 
 
 class TestGenerationKey:
     def test_from_data(self):
-        assert otel_hook._generation_key_from_data({"generation_id": "g1"}) == "g1"
+        assert _generation_key_from_data({"generation_id": "g1"}) == "g1"
 
     def test_none_when_missing(self):
-        assert otel_hook._generation_key_from_data({}) is None
+        assert _generation_key_from_data({}) is None
 
 
 # ── GenAI operation mapping ───────────────────────────────────────────────
@@ -831,7 +840,7 @@ class TestGenAISemconv:
         }
 
     def test_infers_provider_and_sets_current_attributes(self, monkeypatch):
-        monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", otel_hook.CapturePolicy(mode="full"))
+        monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", CapturePolicy(mode="full"))
         span = mock.MagicMock()
 
         enrichment._apply_genai_semconv(span, "SubagentStart", {
@@ -1258,13 +1267,13 @@ def isolated_hook_state(monkeypatch, tmp_path):
 
 class TestMCPIdentityNormalization:
     def test_encoded_name_parser_preserves_double_underscores_in_tool(self):
-        assert otel_hook._parse_encoded_mcp_tool_name(
+        assert _parse_encoded_mcp_tool_name(
             "mcp__reflect__reflect__context"
         ) == ("reflect", "reflect__context")
 
     @pytest.mark.parametrize("event_name", ["PreToolUse", "PostToolUse", "PostToolUseFailure"])
     def test_encoded_name_is_explicit_on_tool_events(self, event_name):
-        data = otel_hook._normalize_mcp_event_data(
+        data = _normalize_mcp_event_data(
             {"tool_name": "mcp__reflect__reflect_context", "tool_use_id": "tool-1"},
             event_name,
             "claude",
@@ -1276,7 +1285,7 @@ class TestMCPIdentityNormalization:
         assert attrs["o11y.client.tool_use_id"] == "tool-1"
 
     def test_cursor_real_server_field_beats_executable_command(self):
-        data = otel_hook._normalize_mcp_event_data(
+        data = _normalize_mcp_event_data(
             {
                 "mcp_server_name": "reflect",
                 "tool_name": "reflect_context",
@@ -1291,7 +1300,7 @@ class TestMCPIdentityNormalization:
     def test_hook_provenance_uses_distribution_fields_only(self, monkeypatch):
         resolved_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
         monkeypatch.setattr(
-            otel_hook.importlib.metadata,
+            importlib.metadata,
             "version",
             lambda _name: resolved_version,
         )
@@ -2350,7 +2359,7 @@ class TestMainFlow:
             "SessionStart",
             "codex",
             {"session_id": "s1"},
-            governance=otel_hook.GovernanceResponse(
+            governance=GovernanceResponse(
                 system_message="workspace policy loaded",
                 hook_specific_output={
                     "hookEventName": "SessionStart",
@@ -2780,7 +2789,7 @@ class _FakeSpan:
 class TestToolPayloadAttributes:
     def test_large_response_is_bounded_before_buffering(self, monkeypatch):
         monkeypatch.setenv("IDE_OTEL_TEXT_MAX_CHARS", "64")
-        monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", otel_hook.CapturePolicy(mode="full"))
+        monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", CapturePolicy(mode="full"))
         original = {"output": "x" * 10_000}
         event = otel_hook._event_adapter_for("codex").normalize(
             "PostToolUse",
@@ -2794,7 +2803,7 @@ class TestToolPayloadAttributes:
         )
         data = event.to_lifecycle_data()
 
-        original_text = otel_hook._stringify(original)
+        original_text = stringify(original)
         assert data["tool_response"] == original_text[:64]
         assert data["tool_response_length"] == len(original_text)
         assert data["tool_response_sha256"] == hashlib.sha256(original_text.encode()).hexdigest()
@@ -2869,7 +2878,7 @@ class TestEventEnrichmentAttributes:
             "sandbox_policy": "strict",
             "tool_choice": "required",
             "tool_decision": "auto",
-        }, capture_policy=otel_hook.CapturePolicy(user_identity=True))
+        }, capture_policy=CapturePolicy(user_identity=True))
         assert attrs["user.id"] == "user-1"
         assert attrs["user.email"] == "user@example.com"
         assert attrs["o11y.client.permission_mode"] == "acceptEdits"
@@ -2886,7 +2895,7 @@ class TestEventEnrichmentAttributes:
         attrs = enrichment._collect_event_enrichment_attributes({
             "id": "response-123",
             "user": {"id": "user-1", "email": "user@example.com"},
-        }, capture_policy=otel_hook.CapturePolicy(user_identity=True))
+        }, capture_policy=CapturePolicy(user_identity=True))
         assert attrs["user.id"] == "user-1"
         assert attrs["user.email"] == "user@example.com"
 
@@ -2902,7 +2911,7 @@ class TestEventEnrichmentAttributes:
                 "sandbox_mode": "workspace-write",
             },
             session_ctx={"vcs.repository.name": "opentelemetry-hooks"},
-         capture_policy=otel_hook.CapturePolicy(user_identity=True))
+         capture_policy=CapturePolicy(user_identity=True))
         assert span.attrs["user.id"] == "user-1"
         assert span.attrs["o11y.client.permission_mode"] == "acceptEdits"
         assert span.attrs["o11y.client.sandbox.mode"] == "workspace-write"

@@ -15,6 +15,8 @@ from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy
 from otel_hooks.timing import PersistedIdGenerator
 
+import time
+
 
 @pytest.mark.parametrize('provider_name', ['claude', 'cursor', 'windsurf', 'copilot',
                                            'gemini', 'codex', 'opencode', 'antigravity'])
@@ -132,7 +134,7 @@ def test_root_timing_distinguishes_observed_end_from_idle_maintenance(tmp_path, 
         set_trace_delivery(monkeypatch, hook, lambda **kwargs: True)
         monkeypatch.setattr(hook, '_local_spans_enabled', lambda: False)
         monkeypatch.setattr(hook, '_state_ttl_seconds', lambda: 1)
-        monkeypatch.setattr(hook.time, 'time_ns', lambda: 100)
+        monkeypatch.setattr(time, 'time_ns', lambda: 100)
         exporter = InMemorySpanExporter()
         sdk = TracerProvider(id_generator=PersistedIdGenerator())
         sdk.add_span_processor(SimpleSpanProcessor(exporter))

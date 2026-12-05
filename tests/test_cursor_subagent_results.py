@@ -15,6 +15,8 @@ from otel_hooks.capture import CapturePolicy
 from otel_hooks.parsers.cursor import CursorEventAdapter
 from tests import test_release_review as sdk_contracts
 
+import time
+
 
 runtime = sdk_contracts.runtime
 
@@ -98,7 +100,7 @@ def test_nested_children_preserve_parent_sampling_and_tracestate(runtime, monkey
         assert sdk_contracts.by_role(exporter, 'subagent')
         assert all(span.context.trace_state.get('synthetic') == 'retained' for span in spans)
     for child in ('worker', 'leaf'):
-        binding = hook._cursor_subagent_bindings().read(child, hook.time.time_ns())
+        binding = hook._cursor_subagent_bindings().read(child, time.time_ns())
         assert binding['parent_trace_flags'] == flags
         assert binding['parent_tracestate'] == 'synthetic=retained'
 
@@ -133,7 +135,7 @@ def test_binding_uses_actual_sdk_launch_context(runtime, monkeypatch, sample_lau
         send('child', 'postToolUse', 40, tool_name='Shell', tool_use_id='shell')
         send('root', 'postToolUse', 50, tool_name='Subagent', tool_use_id='launch', tool_output=result('child'))
         send('root', 'sessionEnd', 60)
-        binding = hook._cursor_subagent_bindings().read('child', hook.time.time_ns())
+        binding = hook._cursor_subagent_bindings().read('child', time.time_ns())
         assert binding['parent_trace_flags'] == ('01' if sample_launch else '00')
         assert 'launch=actual' in binding['parent_tracestate']
         children = [span for span in exporter.get_finished_spans()

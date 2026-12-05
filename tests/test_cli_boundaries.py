@@ -11,6 +11,8 @@ from click.testing import CliRunner
 
 from otel_hooks import cli as hook_cli
 
+from otel_hooks.capture import CapturePolicy
+
 
 def isolated_environment(tmp_path):
     env = {
@@ -97,7 +99,7 @@ runpy.run_path(script, run_name="__main__")
 def test_doctor_uses_current_runtime_policy_and_source(monkeypatch, tmp_path):
     from tests.runtime_support import app as otel_hook
 
-    monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", otel_hook.CapturePolicy())
+    monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", CapturePolicy())
     monkeypatch.setattr(otel_hook, "_CLI_HOOK_SOURCE", None)
     monkeypatch.setattr(otel_hook, "_CLI_HOOK_EVENT", None)
     for name in ("_HOOK_DIR", "_STATE_DIR", "_SESSION_DIR", "_BATCH_DIR", "_LOCK_DIR",

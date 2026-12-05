@@ -15,6 +15,9 @@ from tests.runtime_support import app as otel_hook
 from otel_hooks import cli as hook_cli
 from otel_hooks import bootstrap
 
+from otel_hooks.events import _COPILOT_EVENTS
+from otel_hooks.redaction import mask_text
+
 
 def test_windows_home_and_venv_layout(monkeypatch, tmp_path):
     import sysconfig
@@ -89,7 +92,7 @@ def test_doctor_detects_powershell_only_copilot_hooks(monkeypatch, tmp_path):
     # Unconfigured exporters may report degraded health independently of hooks.
     assert result.exit_code in (0, 1), result.output
     registration = json.loads(result.output)["registrations"][0]
-    assert registration["enabled_events"] == sorted(otel_hook._COPILOT_EVENTS)
+    assert registration["enabled_events"] == sorted(_COPILOT_EVENTS)
 
 
 def test_windows_skips_unix_process_probe_and_reads_utf8(monkeypatch):
@@ -155,10 +158,10 @@ def test_posix_executable_is_shell_quoted(monkeypatch):
 
 @pytest.mark.parametrize("path", [r"C:\Users\Fixture User\repo\file.py", "C:/Users/Fixture User/repo/file.py"])
 def test_windows_username_masking(path):
-    assert "Fixture" not in otel_hook._mask_text(path)
-    assert "User/" not in otel_hook._mask_text(path)
-    assert "User\\" not in otel_hook._mask_text(path)
-    assert "[REDACTED]" in otel_hook._mask_text(path)
+    assert "Fixture" not in mask_text(path)
+    assert "User/" not in mask_text(path)
+    assert "User\\" not in mask_text(path)
+    assert "[REDACTED]" in mask_text(path)
 
 
 def test_cli_entrypoint_handles_legacy_output_encoding():

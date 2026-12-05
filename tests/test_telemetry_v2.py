@@ -20,6 +20,10 @@ from otel_hooks.streaming import plan
 from otel_hooks.telemetry import usage_attributes
 from otel_hooks.timing import PersistedIdGenerator, boundaries
 
+from otel_hooks.lifecycle import BufferedEventDecision
+from otel_hooks.parsers.claude import ClaudeEventAdapter
+from otel_hooks.parsers.cursor import CursorEventAdapter
+
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
@@ -332,7 +336,7 @@ def test_default_capture_preserves_openai_usage_details_in_otlp(runtime, monkeyp
                **({'usage': details} if nested else details), 'prompt': 'private content'}
     permitted = policy.filter(payload)
     assert 'prompt' not in permitted
-    data = hook.CursorEventAdapter(capture_policy=policy).parse('stop', permitted).to_lifecycle_data()
+    data = CursorEventAdapter(capture_policy=policy).parse('stop', permitted).to_lifecycle_data()
     with tracer.start_as_current_span('callback') as span:
         hook._populate_span(span, 'Stop', data, 'cursor')
     encoded = encode_spans(exporter.get_finished_spans())
@@ -443,7 +447,7 @@ def test_emitted_operations_follow_pinned_registry_and_terminal_status(runtime, 
     ]
     for index, (event, payload) in enumerate(events):
         permitted = policy.filter({'session_id': 's', 'conversation_id': 'conversation', **payload})
-        data = hook.ClaudeEventAdapter(capture_policy=policy).parse(event, permitted).to_lifecycle_data()
+        data = ClaudeEventAdapter(capture_policy=policy).parse(event, permitted).to_lifecycle_data()
         data.update(_hook_event_time_ns=100 + index * 10, _hook_observed_time_ns=100 + index * 10)
         if streaming:
             assert hook._emit_streaming_event(tracer, 's', event, data, 'claude', 'g')
@@ -642,7 +646,7 @@ def test_unicode_original_facts_and_bounded_preview(runtime, monkeypatch):
     policy = CapturePolicy(mode='full', max_string_length=10)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     original = 'é' * 100
-    data = hook.ClaudeEventAdapter(capture_policy=policy).parse('UserPromptSubmit', {'prompt': original}).to_lifecycle_data()
+    data = ClaudeEventAdapter(capture_policy=policy).parse('UserPromptSubmit', {'prompt': original}).to_lifecycle_data()
     with tracer.start_as_current_span('hook') as span:
         hook._populate_span(span, 'UserPromptSubmit', data, 'claude')
     assert span.attributes['o11y.client.prompt.bytes'] == 200
@@ -673,7 +677,7 @@ def test_oversized_log_body_omission_happens_before_persistence(tmp_path, monkey
     monkeypatch.setattr(hook, '_batch_enabled', lambda: True)
     def buffer(key, event, data, ide, **kwargs):
         captured.append(data)
-        return hook.BufferedEventDecision('g', data)
+        return BufferedEventDecision('g', data)
     monkeypatch.setattr(hook, '_buffer_session_event', buffer)
     monkeypatch.setattr(hook, '_detect_ide', lambda data: 'claude')
     monkeypatch.setattr(hook, '_emit_stdout_response', lambda *args: None)
@@ -874,7 +878,7 @@ def test_small_preview_limit_never_shortens_identity_or_fingerprint(runtime, mon
     tracer, _ = runtime
     policy = CapturePolicy(mode='full', max_string_length=3)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
-    data = hook.ClaudeEventAdapter(capture_policy=policy).parse('PreToolUse', {
+    data = ClaudeEventAdapter(capture_policy=policy).parse('PreToolUse', {
         'session_id': 'session-long', 'tool_use_id': 'invocation-long', 'tool_input': {'command': 'abcdef'},
     }).to_lifecycle_data()
     data['_hook_event_id'] = 'callback-long'
@@ -937,8 +941,8 @@ def test_exporter_initialization_failure_preserves_passive_response(runtime, mon
 def test_original_unicode_payload_facts_survive_metadata_only_capture(runtime, monkeypatch):
     tracer, _ = runtime
     original = {'tool_input': {'command': 'é'}}
-    observed = hook.ClaudeEventAdapter().parse('PreToolUse', original).to_lifecycle_data()
-    filtered = hook.ClaudeEventAdapter().parse('PreToolUse', CapturePolicy().filter(original)).to_lifecycle_data()
+    observed = ClaudeEventAdapter().parse('PreToolUse', original).to_lifecycle_data()
+    filtered = ClaudeEventAdapter().parse('PreToolUse', CapturePolicy().filter(original)).to_lifecycle_data()
     filtered['_payload_facts'] = observed['_payload_facts']
     assert 'tool_input' not in filtered
     with tracer.start_as_current_span('metadata') as span:

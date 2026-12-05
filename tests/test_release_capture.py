@@ -12,6 +12,9 @@ from tests.runtime_support import app as hook
 from otel_hooks.capture import CapturePolicy, bound_runtime_payload
 from otel_hooks.parsers.common import _mask_text
 
+from otel_hooks import enrichment
+from otel_hooks.parsers.copilot import CopilotEventAdapter
+
 
 @pytest.fixture
 def runtime(monkeypatch, tmp_path):
@@ -49,7 +52,7 @@ def test_runtime_budget_never_changes_semantic_identity_into_a_prefix():
         assert key not in data or data[key] == value
     provider = TracerProvider()
     with provider.get_tracer('test').start_as_current_span('callback') as span:
-        hook.enrichment.populate_span(span, 'PreToolUse', data, 'claude', capture_policy=policy)
+        enrichment.populate_span(span, 'PreToolUse', data, 'claude', capture_policy=policy)
     for key, value in {'gen_ai.request.model': 'claude-sonnet-4', 'gen_ai.provider.name': 'anthropic',
                        'gen_ai.tool.name': 'lookup', 'gen_ai.agent.name': 'planner'}.items():
         assert key not in span.attributes or span.attributes[key] == value
@@ -175,7 +178,7 @@ def test_masking_keeps_serialized_copilot_arguments_parseable():
     policy = CapturePolicy(mode='full', mask=True)
     payload = {'toolArgs': json.dumps({'apiKey': 'tiny', 'command': 'git status'}), 'toolName': 'shell'}
     selected = policy.filter(payload)
-    data = hook.CopilotEventAdapter(capture_policy=policy).parse('preToolUse', selected).to_lifecycle_data()
+    data = CopilotEventAdapter(capture_policy=policy).parse('preToolUse', selected).to_lifecycle_data()
     assert data['tool_input'] == {'apiKey': '[REDACTED]', 'command': 'git status'}
 
 

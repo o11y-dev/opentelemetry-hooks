@@ -9,6 +9,8 @@ from tests.runtime_support import app as hook
 from otel_hooks import enrichment, lifecycle
 from otel_hooks.capture import CapturePolicy
 
+from otel_hooks.payloads import hash_text
+
 
 @pytest.fixture
 def mcp_runtime(monkeypatch):
@@ -105,7 +107,7 @@ def test_cursor_correlation_preserves_duration_identity_and_raw_logs(mcp_runtime
     assert post["o11y.client.tool_use_id"] == "call-1"
     assert post["o11y.client.mcp.duration_ms"] == 1979.0
     assert post["o11y.client.status"] == "success"
-    assert post["o11y.client.mcp.output.sha256"] == hook._hash_text('{"result": "found"}')
+    assert post["o11y.client.mcp.output.sha256"] == hash_text('{"result": "found"}')
     if buffered:
         assert {attrs["o11y.client.mcp_server"] for attrs in emitted} == {"real-server"}
     assert [call.args[0].msg for call in mcp_runtime.handle.call_args_list] == [data for _, data in expected_raw]
@@ -128,5 +130,5 @@ def test_invocation_merge_preserves_callback_identity_and_failure(mcp_runtime):
     assert attrs["o11y.client.mcp_tool"] == "query__all"
     assert attrs["o11y.client.mcp.duration_ms"] == 0
     assert attrs["o11y.client.status"] == "error"
-    assert attrs["o11y.client.error.sha256"] == hook._hash_text("failed")
+    assert attrs["o11y.client.error.sha256"] == hash_text("failed")
     assert "mcp_status" not in data

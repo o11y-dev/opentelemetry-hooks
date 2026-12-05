@@ -17,6 +17,15 @@ from otel_hooks import enrichment
 from otel_hooks import workspace
 from otel_hooks import cli as hook_cli
 
+from otel_hooks.capture import CapturePolicy
+from otel_hooks.identity import _get_event_name
+from otel_hooks.parsers.claude import ClaudeEventAdapter
+from otel_hooks.parsers.codex import CodexEventAdapter
+from otel_hooks.parsers.common import _normalize_input_data
+from otel_hooks.parsers.cursor import CursorEventAdapter
+from otel_hooks.parsers.windsurf import WindsurfEventAdapter
+from otel_hooks.payloads import stringify
+
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "contracts"
 
@@ -62,8 +71,8 @@ def test_sanitized_provider_contract_fixture(fixture_path, monkeypatch):
     fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
     adapter = otel_hook._event_adapter_for(fixture["provider"])
     for case in fixture["cases"]:
-        data = otel_hook._normalize_input_data(case["raw"])
-        original = otel_hook._get_event_name(data)
+        data = _normalize_input_data(case["raw"])
+        original = _get_event_name(data)
         canonical = adapter.normalize(original, None, data)
         expected = case["expected"]
         assert canonical.provider == fixture["provider"]
@@ -98,7 +107,7 @@ def test_capability_manifest_matches_provider_adapters():
 def test_conversation_content_is_hash_only_by_default(monkeypatch):
     monkeypatch.delenv("IDE_OTEL_CAPTURE_TEXT", raising=False)
     monkeypatch.delenv("IDE_OTEL_CAPTURE_CONVERSATION_CONTENT", raising=False)
-    event = otel_hook.CodexEventAdapter().normalize(
+    event = CodexEventAdapter().normalize(
         "UserPromptSubmit",
         "UserPromptSubmit",
         {"session_id": "session-1", "prompt": "synthetic prompt"},
@@ -116,9 +125,9 @@ def test_conversation_content_is_hash_only_by_default(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["selected_content", "full"])
 def test_conversation_content_uses_explicit_policy(monkeypatch, mode):
-    policy = otel_hook.CapturePolicy(mode=mode)
+    policy = CapturePolicy(mode=mode)
     monkeypatch.setattr(otel_hook, "_CAPTURE_POLICY", policy)
-    event = otel_hook.ClaudeEventAdapter(capture_policy=policy).normalize(
+    event = ClaudeEventAdapter(capture_policy=policy).normalize(
         "Stop", "Stop", {"session_id": "session-1", "last_assistant_message": "fixture response"},
     )
     span = RecordingSpan()
@@ -148,7 +157,7 @@ def test_duplicate_prompt_and_concurrent_subagents_are_handled_independently(iso
     session_id = "lifecycle-session"
     otel_hook._create_session_context(session_id, {"session_id": session_id}, "claude")
     prompt_payload = {"session_id": session_id, "prompt": "same prompt"}
-    adapter = otel_hook.ClaudeEventAdapter()
+    adapter = ClaudeEventAdapter()
     prompt = adapter.normalize("UserPromptSubmit", "UserPromptSubmit", prompt_payload)
     prompt_data = prompt.to_lifecycle_data()
     first_prompt = otel_hook._buffer_session_event(session_id, prompt.event_name, prompt_data, "claude")
@@ -194,7 +203,7 @@ def test_duplicate_prompt_and_concurrent_subagents_are_handled_independently(iso
 def test_provider_subagent_callback_id_is_idempotent(isolated_state):
     session_id = "provider-subagent-session"
     otel_hook._create_session_context(session_id, {"session_id": session_id}, "claude")
-    event = otel_hook.ClaudeEventAdapter().normalize(
+    event = ClaudeEventAdapter().normalize(
         "SubagentStart",
         "SubagentStart",
         {
@@ -213,7 +222,7 @@ def test_provider_subagent_callback_id_is_idempotent(isolated_state):
 def test_error_and_compaction_callbacks_use_bounded_deduplication(isolated_state):
     session_id = "dedupe-session"
     otel_hook._create_session_context(session_id, {"session_id": session_id}, "claude")
-    adapter = otel_hook.ClaudeEventAdapter()
+    adapter = ClaudeEventAdapter()
     prompt = adapter.normalize(
         "UserPromptSubmit",
         "UserPromptSubmit",
@@ -272,7 +281,7 @@ def test_native_context_attributes_require_valid_ids():
 
 
 def test_adapter_separates_upstream_and_native_trace_contracts():
-    adapter = otel_hook.CursorEventAdapter()
+    adapter = CursorEventAdapter()
     upstream = adapter.normalize(
         "sessionStart",
         None,
@@ -307,12 +316,12 @@ def test_cursor_duration_unit_normalization_does_not_leak_to_windsurf():
         "tool_name": "reflect_context",
         "duration": 1979,
     }
-    cursor = otel_hook.CursorEventAdapter().normalize(
+    cursor = CursorEventAdapter().normalize(
         "afterMCPExecution",
         None,
         payload,
     )
-    windsurf = otel_hook.WindsurfEventAdapter().normalize(
+    windsurf = WindsurfEventAdapter().normalize(
         "afterMCPExecution",
         None,
         payload,
@@ -454,7 +463,7 @@ def test_delivery_health_sanitizes_endpoint_and_error(monkeypatch, isolated_stat
 def test_claude_batch_and_compaction_content_not_persisted(monkeypatch, isolated_state, name, fields):
     for flag in ("CAPTURE_TEXT", "CAPTURE_CONVERSATION_CONTENT", "CAPTURE_TOOL_INPUT_CONTENT"):
         monkeypatch.setenv(f"IDE_OTEL_{flag}", "false")
-    event = otel_hook.ClaudeEventAdapter().normalize(name, None, {"session_id": "fixture", **fields})
+    event = ClaudeEventAdapter().normalize(name, None, {"session_id": "fixture", **fields})
     data = event.to_lifecycle_data()
     decision = otel_hook._buffer_session_event("fixture", name, data, "claude")
     persisted = otel_hook._load_batch_events(decision.generation_key)[0]["data"]
@@ -463,7 +472,7 @@ def test_claude_batch_and_compaction_content_not_persisted(monkeypatch, isolated
         call = persisted["tool_calls"][0]
         assert call["tool_use_id"] == "fixture-call"
         for key in ("tool_input", "tool_response"):
-            text = otel_hook._stringify(fields["tool_calls"][0][key])
+            text = stringify(fields["tool_calls"][0][key])
             assert call[f"{key}_length"] == len(text)
             assert call[f"{key}_sha256"] == hashlib.sha256(text.encode()).hexdigest()
     else:
@@ -474,9 +483,9 @@ def test_claude_batch_and_compaction_content_not_persisted(monkeypatch, isolated
 
 
 def test_claude_batch_capture_is_explicit_masked_and_bounded():
-    policy = otel_hook.CapturePolicy(mode="full", mask=True, max_string_length=32)
+    policy = CapturePolicy(mode="full", mask=True, max_string_length=32)
     original = "fixture@example.test " + "x" * 100
-    event = otel_hook.ClaudeEventAdapter(capture_policy=policy).normalize("PostToolBatch", None, {
+    event = ClaudeEventAdapter(capture_policy=policy).normalize("PostToolBatch", None, {
         "tool_calls": [{"tool_response": original}],
     })
     call = event.to_lifecycle_data()["tool_calls"][0]
@@ -488,8 +497,8 @@ def test_claude_batch_capture_is_explicit_masked_and_bounded():
 
 @pytest.mark.parametrize("name,field", [("PreCompact", "custom_instructions"), ("PostCompact", "compact_summary")])
 def test_compaction_content_can_be_enabled(monkeypatch, name, field):
-    policy = otel_hook.CapturePolicy(mode="full")
-    event = otel_hook.ClaudeEventAdapter(capture_policy=policy).normalize(name, None, {field: "fixture content"})
+    policy = CapturePolicy(mode="full")
+    event = ClaudeEventAdapter(capture_policy=policy).normalize(name, None, {field: "fixture content"})
     assert event.conversation[0].text == "fixture content"
 
 

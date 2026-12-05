@@ -11,10 +11,16 @@ from otel_hooks import identity
 from otel_hooks import cli as hook_cli
 from tests.test_contracts import isolated_state, RecordingSpan  # noqa: F401
 
+from otel_hooks.capture import CapturePolicy
+from otel_hooks.events import _COPILOT_EVENTS, _GENERATION_END_EVENTS
+from otel_hooks.identity import _get_event_name
+from otel_hooks.runtime.application import _SESSION_END_EVENTS
+from otel_hooks.runtime.responses import GovernanceResponse
+
 
 @pytest.fixture(autouse=True)
 def default_content_privacy(monkeypatch):
-    monkeypatch.setattr(hook, "_CAPTURE_POLICY", hook.CapturePolicy())
+    monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
     monkeypatch.delenv("IDE_OTEL_CAPTURE_TEXT", raising=False)
     monkeypatch.delenv("IDE_OTEL_CAPTURE_CONVERSATION_CONTENT", raising=False)
 
@@ -93,7 +99,7 @@ def test_new_content_facts_are_private_by_default(monkeypatch, provider, name, p
 
 
 def test_new_response_text_capture_opt_in(monkeypatch):
-    monkeypatch.setattr(hook, "_CAPTURE_POLICY", hook.CapturePolicy(mode="full"))
+    monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy(mode="full"))
     item = event("cursor", "afterAgentResponse", text="fixture response")
     span = RecordingSpan()
     enrichment._apply_conversation_attributes(span, item.event_name, item.to_lifecycle_data(), capture_policy=hook._CAPTURE_POLICY)
@@ -124,7 +130,7 @@ def test_native_windsurf_identity_and_fields(monkeypatch):
     monkeypatch.setattr(hook, "_CLI_HOOK_EVENT", None)
     raw = {"agent_action_name": "pre_user_prompt", "trajectory_id": "trajectory", "execution_id": "turn",
            "tool_info": {"user_prompt": "private prompt"}}
-    item = event("windsurf", hook._get_event_name(raw), **raw)
+    item = event("windsurf", _get_event_name(raw), **raw)
     assert (item.session_id, item.generation_id, item.event_name) == ("trajectory", "turn", "UserPromptSubmit")
     assert "private" not in json.dumps(item.to_lifecycle_data())
     assert identity._resolve_client_name("windsurf", item.to_lifecycle_data()) == "windsurf"
@@ -142,7 +148,7 @@ def test_terminal_callbacks_close_current_generation(provider, name, expected):
     prompt = event(provider, "UserPromptSubmit", session_id="terminal", prompt="fixture")
     start = hook._buffer_session_event("terminal", prompt.event_name, prompt.to_lifecycle_data(), provider)
     end = event(provider, name, session_id="terminal", error="rate_limit" if name == "StopFailure" else None)
-    assert end.event_name in hook._GENERATION_END_EVENTS
+    assert end.event_name in _GENERATION_END_EVENTS
     decision = hook._buffer_generation_end("terminal", end.event_name, end.to_lifecycle_data(), provider)
     assert decision.generation_key == start.generation_key
     assert decision.data["status"] == expected
@@ -161,7 +167,7 @@ def test_cursor_permission_hooks_return_valid_observer_response(monkeypatch, nam
     item = event("cursor", name, conversation_id="fixture")
     assert json.loads(hook._stdout_response(item.event_name, "cursor", item.to_lifecycle_data())) == {"permission": "allow"}
     # Internal governance must not turn an explicit denial into approval.
-    denial = hook.GovernanceResponse(continue_=False, stop_reason="fixture policy")
+    denial = GovernanceResponse(continue_=False, stop_reason="fixture policy")
     assert json.loads(hook._stdout_response(item.event_name, "cursor", {}, denial)) == {
         "permission": "deny", "user_message": "fixture policy",
     }
@@ -170,7 +176,7 @@ def test_cursor_permission_hooks_return_valid_observer_response(monkeypatch, nam
 def test_permission_reply_is_observation_not_generation_end():
     item = event("opencode", "PermissionReplied", session_id="fixture", event_id="p1",
                  permission_request_id="p1", permission_response="reject")
-    assert item.event_name not in hook._GENERATION_END_EVENTS | hook._SESSION_END_EVENTS
+    assert item.event_name not in _GENERATION_END_EVENTS | _SESSION_END_EVENTS
     assert item.to_lifecycle_data()["permission_response"] == "reject"
 
 
@@ -253,7 +259,7 @@ def test_shell_copilot_registration_survives_clean_and_upgrade(tmp_path, legacy_
         result = _run_setup(hook_dir, args=args, env=env)
         assert result.returncode == 0, result.stderr
         hooks = json.loads(path.read_text())["hooks"]
-        assert set(hooks) == set(hook._COPILOT_EVENTS)
+        assert set(hooks) == set(_COPILOT_EVENTS)
         assert all(len(entries) == 1 for entries in hooks.values())
         if index == 0 and legacy_command:
             for entries in hooks.values():

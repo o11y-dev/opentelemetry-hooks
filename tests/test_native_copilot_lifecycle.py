@@ -16,6 +16,8 @@ from otel_hooks.session_ownership import NativeSessionOwners
 from otel_hooks.serialization import CallbackLogTimeMixin, get_logging_handler
 from tests import test_release_review as sdk_contracts
 
+import time
+
 
 runtime = sdk_contracts.runtime
 by_role = sdk_contracts.by_role
@@ -48,7 +50,7 @@ def copilot(runtime, monkeypatch, capsys):
     def send(event, timestamp, session=ROOT, **fields):
         now = 1_000_000_000 + timestamp * 1_000_000
         payload = {'sessionId': session, 'timestamp': now // 1_000_000, **fields}
-        monkeypatch.setattr(hook.time, 'time_ns', lambda: now)
+        monkeypatch.setattr(time, 'time_ns', lambda: now)
         monkeypatch.setattr(hook, '_CLI_HOOK_EVENT', event)
         monkeypatch.setattr(hook, '_load_input', lambda: payload)
         assert hook.main() == 0
