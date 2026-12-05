@@ -15,6 +15,23 @@ def application(tmp_path, name, **environment):
     })
 
 
+def test_reused_application_does_not_inherit_prior_configuration_aliases(tmp_path, monkeypatch):
+    current = application(tmp_path, 'reused')
+    config = {'capture': {'mode': 'full'}, 'logs': {'enabled': True}}
+    policies = []
+    def observe():
+        current._apply_config_env(config)
+        policies.append(current.context.settings.capture_policy)
+        return 0
+    monkeypatch.setattr(current, 'main', observe)
+    assert current.run(HookInvocation(source='claude')) == 0
+    config.update(capture={'mode': 'metadata_only'}, logs={'enabled': False})
+    assert current.run(HookInvocation(source='cursor')) == 0
+    assert policies[0].logs_enabled
+    assert not policies[1].logs_enabled
+    assert current.context.invocation.source == 'cursor'
+
+
 def test_configuration_is_local_to_each_application(tmp_path, monkeypatch):
     monkeypatch.delenv('IDE_OTEL_ENABLE_LOGS', raising=False)
     first = application(tmp_path, 'first')

@@ -124,6 +124,7 @@ from enrichment_connectors import (
 )
 
 from ..model_identity import ModelIdentityResolver
+from ..identity import ClientIdentityResolver
 from .store import FileSessionStore, StoreSettings, BatchSnapshot, batch_record_key, execution_owner, execution_signature
 from ..transitions import (AllocatedIds, RoutingPolicy, prepare_event, remember_generation, new_generation, active_generation, batch_generation)
 from .emission import TelemetryRuntime, ExportSnapshot, SpanRecord, SpanLink, _FileSpanExporter as FileSpanExporter
@@ -166,6 +167,7 @@ class RuntimeApplication:
         self.source_file = source_file or default_source_file()
         self.context = context or RuntimeContext.create(self.source_file, environment, clock=clock)
         self.environment = dict(self.context.settings.environment)
+        self._input_environment = dict(self.environment)
         self.clock = self.context.clock
         self.telemetry_factory = telemetry_factory or TelemetryRuntime
         self._resolve_repository_context = _resolve_repository_context
@@ -333,6 +335,13 @@ class RuntimeApplication:
         return decision or BufferedEventDecision(None, data)
 
     @property
+    def identity(self):
+        if getattr(self, '_identity_environment', None) != self.environment:
+            self._identity = ClientIdentityResolver(self.environment)
+            self._identity_environment = dict(self.environment)
+        return self._identity
+
+    @property
     def models(self):
         configured = self.getenv('CLAUDE_MODEL') or self.getenv('ANTHROPIC_MODEL')
         key = (id(self._CAPTURE_POLICY), configured)
@@ -345,6 +354,7 @@ class RuntimeApplication:
         return self.context.id_source()
 
     def run(self, invocation=None):
+        self.environment = dict(self._input_environment)
         self.context = replace(self.context, invocation=invocation or HookInvocation())
         return self.main()
 
@@ -1218,7 +1228,7 @@ class RuntimeApplication:
         ctx.update(repository_context)
         ctx["repository_context_resolved"] = bool(repository_context.get("repo_root"))
 
-        agent_engine = _resolved_agent_engine(data, ide=ide)
+        agent_engine = _resolved_agent_engine(data, ide=ide, identity_resolver=self.identity)
         if agent_engine and agent_engine != ide:
             ctx["agent_engine"] = agent_engine
             ctx["agent_engine_confirmed"] = True
@@ -1675,10 +1685,7 @@ class RuntimeApplication:
                                        tracestate=tracestate, attribute_limit=limit)
         view.set_attributes(self._initial_span_attributes(role, event_name, data, batch_model, session_ctx=session_ctx))
         view.set_attributes(before_attributes or {})
-        enrichment.populate_span(view, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model,
-            capture_policy=self._CAPTURE_POLICY, attach_os_attributes=self._ATTACH_OS_ATTRIBUTES_PER_SPAN and not scope_only,
-            span_role=role, preview_limit=self.context.settings.text_preview_max_chars,
-            configured_model=self.models.configured_model)
+        enrichment.populate_span(view, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model, capture_policy=self._CAPTURE_POLICY, attach_os_attributes=self._ATTACH_OS_ATTRIBUTES_PER_SPAN and (not scope_only), span_role=role, preview_limit=self.context.settings.text_preview_max_chars, configured_model=self.models.configured_model, identity_resolver=self.identity)
         self._apply_operation_status(view, event_name, data)
         view.set_attribute('o11y.span.role', role)
         view.set_attributes(after_attributes or {})
@@ -2091,12 +2098,7 @@ class RuntimeApplication:
     def _populate_span(self, span, event_name: str, data: dict, ide: str, session_ctx: Optional[dict] = None, batch_model: Optional[str] = None, *, span_role: str = 'callback') -> None:
         """Enrich the active span, emit its correlated hook log, then set status."""
         _runtime = self
-        enrichment.populate_span(
-            span, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model,
-            capture_policy=_runtime._CAPTURE_POLICY, attach_os_attributes=_runtime._ATTACH_OS_ATTRIBUTES_PER_SPAN,
-            span_role=span_role, preview_limit=self.context.settings.text_preview_max_chars,
-            configured_model=self.models.configured_model,
-        )
+        enrichment.populate_span(span, event_name, data, ide, session_ctx=session_ctx, batch_model=batch_model, capture_policy=_runtime._CAPTURE_POLICY, attach_os_attributes=_runtime._ATTACH_OS_ATTRIBUTES_PER_SPAN, span_role=span_role, preview_limit=self.context.settings.text_preview_max_chars, configured_model=self.models.configured_model, identity_resolver=self.identity)
         _runtime._emit_event_log(event_name, data)
         _runtime._apply_operation_status(span, event_name, data)
 
@@ -2216,7 +2218,7 @@ class RuntimeApplication:
             _set_if_present(gen_span, "gen_ai.conversation.id", first_event_data.get('conversation_id') or
                             (session_ctx or {}).get('conversation_id') or _session_key(first_event_data) or (session_ctx or {}).get("session_id"))
             _apply_memory_summary_attrs(gen_span, "o11y.client.memory", memory_summary)
-            _set_client_identity_attributes(gen_span, ide, data=first_event_data, session_ctx=session_ctx)
+            _set_client_identity_attributes(gen_span, ide, data=first_event_data, session_ctx=session_ctx, identity_resolver=self.identity)
             _apply_enrichment_attributes(gen_span, first_event_data, session_ctx=session_ctx)
             _runtime._log_with_span(_runtime._LOGGER, logging.INFO, gen_span, "Generation span: gen_key=%s events=%d", gen_key, len(batch))
 
@@ -2374,7 +2376,7 @@ class RuntimeApplication:
             "o11y.client.agent_id_source",
             session_ctx.get("root_agent_id_source"),
         )
-        _set_client_identity_attributes(session_span, ide, data=first_event_data, session_ctx=session_ctx)
+        _set_client_identity_attributes(session_span, ide, data=first_event_data, session_ctx=session_ctx, identity_resolver=self.identity)
         session_span.set_attribute("o11y.client.generation_count", session_ctx.get("generation_count", 0))
         session_span.set_attribute("o11y.client.session.duration_ms", (end_ns - start_ns) // 1_000_000)
         reason = session_ctx.get('end_reason')
@@ -2668,11 +2670,7 @@ class RuntimeApplication:
         # (for example Claude transcript_path alongside a shared turn_id). Persist
         # only the canonical identity, never the omitted source value. Incoming
         # private fields cannot supply this runtime-owned observation.
-        observed_engine = _resolved_agent_engine(
-            {**{key: value for key, value in original_data.items() if not key.startswith('_')},
-             '_hook_original_event': raw_event},
-            initial_session_ctx, ide=ide,
-        )
+        observed_engine = _resolved_agent_engine({**{key: value for key, value in original_data.items() if not key.startswith('_')}, '_hook_original_event': raw_event}, initial_session_ctx, ide=ide, identity_resolver=self.identity)
         data['_hook_observed_agent_engine'] = observed_engine or ide
         # Pure parsing can retain identity and length/hash facts from omitted
         # conversation content, without persisting that content.
@@ -2754,7 +2752,7 @@ class RuntimeApplication:
         if sk and event_name in _SESSION_START_EVENTS and not closed_observation:
             session_ctx, start_observation = _runtime._observe_session_start(sk, data, ide, expected_context=observation_owner)
             closed_observation = bool(getattr(start_observation, 'data', {}).get('_hook_closed_observation'))
-        agent_engine = _resolved_agent_engine(data, session_ctx, ide=ide)
+        agent_engine = _resolved_agent_engine(data, session_ctx, ide=ide, identity_resolver=self.identity)
         model = _first_present(data, ("request_model", "model", "model_name"))
         if sk and not closed_observation:
             def update_observations(latest: dict) -> None:
@@ -2822,7 +2820,7 @@ class RuntimeApplication:
         try:
             initialized = _runtime._init_tracing(
                 ide,
-                client_name=_resolve_client_name(ide, data=data, agent_engine=agent_engine, session_ctx=session_ctx),
+                client_name=_resolve_client_name(ide, data=data, agent_engine=agent_engine, session_ctx=session_ctx, identity_resolver=self.identity),
                 resource_attributes=_runtime._collect_repository_attributes(data, session_ctx=session_ctx),
             )
         except Exception as exc:
