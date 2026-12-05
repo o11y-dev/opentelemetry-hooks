@@ -44,6 +44,21 @@ def test_snapshot_explicit_home_keeps_public_path_normalization(tmp_path):
     assert context.paths.hook_dir == os.path.abspath('relative/home')
 
 
+def test_reused_application_rechecks_incomplete_background_dependencies(tmp_path, monkeypatch):
+    app = RuntimeApplication(environment={'IDE_OTEL_HOOK_HOME': str(tmp_path / 'home')})
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    calls = []
+    monkeypatch.setattr(bootstrap, 'runtime_has_otel_dependencies', lambda: False)
+    monkeypatch.setattr(bootstrap, 'auto_provision_venv', lambda *args: calls.append(args))
+    site = Path(bootstrap.venv_site_packages_path(app._VENV_DIR))
+    app._bootstrap()
+    assert str(site) not in sys.path
+    site.mkdir(parents=True)
+    app._bootstrap()
+    assert str(site) in sys.path
+    assert len(calls) == 2
+
+
 def test_buffered_metadata_callbacks_do_not_import_sdk_or_provision(tmp_path):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps({'capture': {'mode': 'metadata_only'}}))

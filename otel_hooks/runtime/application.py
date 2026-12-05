@@ -360,7 +360,7 @@ class RuntimeApplication:
         return self.main()
 
     def _bootstrap(self):
-        if self._RUNTIME_HAS_OTEL_DEPENDENCIES is not None:
+        if self._RUNTIME_HAS_OTEL_DEPENDENCIES is True:
             return
         self._RUNTIME_HAS_OTEL_DEPENDENCIES = bootstrap.runtime_has_otel_dependencies()
         if not self._RUNTIME_HAS_OTEL_DEPENDENCIES:
