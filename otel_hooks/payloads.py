@@ -3,6 +3,13 @@ import hashlib
 import json
 
 
+def first_present(data: dict, keys: tuple):
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return None
+
+
 def stringify(value) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=True)

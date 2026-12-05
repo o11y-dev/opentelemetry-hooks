@@ -21,11 +21,7 @@ def _safe_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _first_present(data: dict, keys: tuple):
-    for key in keys:
-        if key in data and data[key] is not None:
-            return data[key]
-    return None
+_first_present = payloads.first_present
 
 
 def _normalize_input_data(data: dict) -> dict:

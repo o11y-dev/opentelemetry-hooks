@@ -4,7 +4,7 @@ import subprocess
 import urllib.parse
 from typing import Optional, Tuple
 
-from .parsers.common import _first_present, _hash_text
+from .payloads import first_present as _first_present, hash_text as _hash_text
 
 
 _REPO_MARKERS = (".git", ".github", ".cursor", ".claude", ".gemini", ".codex", ".opencode", ".windsurf")

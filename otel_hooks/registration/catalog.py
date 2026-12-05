@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
-from ..parsers.events import _CODEX_EVENTS, _COPILOT_EVENTS, _WINDSURF_EVENT_ALIASES, _ANTIGRAVITY_NATIVE_EVENTS
+from ..events import _CODEX_EVENTS, _COPILOT_EVENTS, _WINDSURF_EVENT_ALIASES, _ANTIGRAVITY_NATIVE_EVENTS
 
 _CURSOR_EVENTS = [
     "sessionStart",
