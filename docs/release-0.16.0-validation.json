@@ -142,7 +142,7 @@
     "packaging_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
   },
   "native_canaries": {
-    "supported_cases_passed": 53,
+    "supported_cases_passed": 54,
     "optional_log_compatibility_checked_separately": true,
     "matrix_scope": [
       "metadata_only",
@@ -162,8 +162,8 @@
       {
         "adapter": "claude",
         "version": "2.1.336",
-        "status": "native_validation_incomplete",
-        "supported_cases_passed": 10,
+        "status": "passed",
+        "supported_cases_passed": 11,
         "source_commit": "4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18",
         "sdk_version": "1.46.0",
         "attempted_profiles": 11,
@@ -182,9 +182,18 @@
           "unavailable_and_rejecting_receiver_recovery",
           "all_committed_retry_ids_times_models_and_parents"
         ],
-        "limits": [
-          "Deep native subagent delegation remains unverified; completed sibling and background work were verified."
-        ]
+        "supplemental_native_validation": {
+          "source_commit": "c88c47a80f9d19e4dce92f3aed7da84a839754d1",
+          "sdk_version": "1.46.0",
+          "verified": [
+            "metadata_only_spans_without_optional_logging_package",
+            "synchronous_child_and_grandchild_completion",
+            "matched_native_child_ids_and_tool_results",
+            "three_level_trace_ancestry",
+            "natural_completion"
+          ],
+          "unique_supported_cases_added": 1
+        }
       },
       {
         "adapter": "codex",
@@ -249,7 +258,7 @@
         "adapter": "cursor",
         "status": "native_validation_incomplete",
         "version": "2026.12.02-8b70b6c",
-        "source_commit": "6d84b947913e0a4447ea1f20f2279e180ca58259",
+        "source_commit": "c88c47a80f9d19e4dce92f3aed7da84a839754d1",
         "sdk_version": "1.46.0",
         "supported_cases_passed": 0,
         "limits": [
@@ -258,10 +267,11 @@
         "candidate_replay_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9",
         "auto_model_attribution": {
           "status": "passed",
-          "native_observations": 7,
-          "callback_matches": 7,
-          "generation_matches": 7,
-          "hook_log_count": 0
+          "native_observations": 8,
+          "callback_matches": 8,
+          "generation_matches": 8,
+          "hook_log_count": 0,
+          "source_commit": "c88c47a80f9d19e4dce92f3aed7da84a839754d1"
         },
         "verified": [
           "resolved_auto_model_on_callback_and_generation_spans",
@@ -284,7 +294,7 @@
     "Routing placeholders do not identify the served model. Native model coverage depends on the callbacks exposed by the harness.",
     "Foreground Cursor child completion may be inferred from an exact successful native child-tool result and is marked native_tool_result; a background launch does not prove completion.",
     "Late child delegation context preserves already committed trace identity and adds a delegation link instead of changing parentage.",
-    "Current Claude native evidence verifies completed sibling and background subagents, but does not establish deep nested delegation."
+    "Native Claude nesting is verified for a root, child and grandchild; deeper delegation is outside this validation."
   ],
   "publication_verification": {
     "merged": false,

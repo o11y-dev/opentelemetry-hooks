@@ -42,11 +42,14 @@ optional `logs` extra supplies the separate logging bridge where required;
 ## Native coverage
 
 Native results apply only to the listed source revisions and harness versions.
-Claude checks use `4d540ec` and SDK 1.46.0. Codex, Copilot, Gemini, OpenCode and
+Claude capture and recovery checks use `4d540ec` and SDK 1.46.0. Metadata-only
+capture and native root, child and grandchild completion were also verified at
+[`c88c47a`](https://github.com/o11y-dev/opentelemetry-hooks/commit/c88c47a80f9d19e4dce92f3aed7da84a839754d1)
+with SDK 1.46.0. Codex, Copilot, Gemini, OpenCode and
 Antigravity checks use
 [`bc5903f`](https://github.com/o11y-dev/opentelemetry-hooks/commit/bc5903fc533d9795a93a6e0a69216db3249cc676)
 and SDK 1.45.3. Cursor Auto model observations use
-[`6d84b94`](https://github.com/o11y-dev/opentelemetry-hooks/commit/6d84b947913e0a4447ea1f20f2279e180ca58259)
+[`c88c47a`](https://github.com/o11y-dev/opentelemetry-hooks/commit/c88c47a80f9d19e4dce92f3aed7da84a839754d1)
 and SDK 1.46.0; candidate recorded callback replay uses `e0a9e9a`. Current
 automated candidate checks are recorded separately above. Unverified native
 obligations are excluded from passed-case counts.
@@ -57,13 +60,13 @@ generations, receiver failures and stable retries.
 
 | Adapter | Native version | Verification |
 |---|---|---|
-| Claude | 2.1.336 | Ten profiles passed: capture controls, optional logs, background completion, long tools and receiver recovery. Sibling completion was verified separately; deep nested delegation remains unverified |
+| Claude | 2.1.336 | Eleven profile requirements passed across the listed revisions: capture controls, optional logs, background completion, long tools, receiver recovery and native root-to-child-to-grandchild ancestry |
 | Codex | 0.174.0 | All 12 cases passed, including nested ancestry and resumed recovery |
 | Copilot | 1.0.120 | All 12 cases passed, including late children and resumed recovery |
 | Gemini | 0.72.0 | All ten supported cases passed, including repeated session-end observations in one trace |
 | OpenCode | 1.19.6 | Two native turns and session deletion passed; session-end delivery and complete ancestry verified |
 | Antigravity | 1.5.24 | All eight supported cases passed |
-| Cursor | 2026.12.02-8b70b6c | Auto model attribution verified on seven callback and seven generation spans with logs off; complete native end-to-end validation remains incomplete |
+| Cursor | 2026.12.02-8b70b6c | Auto model attribution verified on eight callback and eight generation spans with logs off; complete native end-to-end validation remains incomplete |
 | Windsurf | — | Outside this native validation scope |
 
 Gemini 0.72.0 does not expose the nested or asynchronous local-agent contracts
@@ -87,8 +90,8 @@ not guarantee complete model, token, billing or transcript data.
 
 ## Publication verification
 
-Release readiness remains incomplete while native Cursor completion and Claude
-deep nested delegation are unverified.
+Release readiness remains incomplete while Cursor native completion and its
+validation matrix remain unverified.
 The PR remains unmerged and 0.16.0 remains unpublished. After validation and
 merge, verify GitHub/PyPI artifacts and repeat installation, the 0.15.0 upgrade
 and rollback through the owning package manager against the published package.
