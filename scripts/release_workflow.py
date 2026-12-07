@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -75,8 +76,9 @@ def verify_release_tag(
 
 def verify_release_readiness(
     repository: str, ref: str, commit: str, *, api: Callable[[str], dict[str, Any]] | None = None,
+    root: Path | None = None,
 ) -> int:
-    """Require the current default-branch head and its complete latest push CI."""
+    """Require validated native source and the default branch's complete push CI."""
     prefix = _release_repository_prefix(repository, commit)
     fetch = api or _github_json
     branch = fetch(prefix).get("default_branch")
@@ -90,6 +92,7 @@ def verify_release_readiness(
             raise ValueError("Release commit is not the current default branch head")
 
     require_current_head()
+    _verify_native_validation(ROOT if root is None else root)
     query = urlencode({"head_sha": commit, "event": "push", "branch": branch, "per_page": 100})
     response = fetch(f"{prefix}/actions/workflows/ci.yml/runs?{query}")
     runs = response.get("workflow_runs")
@@ -114,6 +117,44 @@ def verify_release_readiness(
             raise ValueError(f"Required CI job {name} has not succeeded")
     require_current_head()
     return run_id
+
+
+def _native_runtime_fingerprint(root: Path) -> str:
+    """Hash native runtime paths and LF-normalized source without Git history."""
+    package = root / "otel_hooks"
+    files = {root / name for name in (
+        "otel_hook.py", "enrichment_connectors.py", "otel_hooks/__init__.py", "plugin/opencode.ts",
+    )}
+    try:
+        if any(path.is_symlink() for path in (*files, package, root / "plugin", *package.rglob("*"))):
+            raise ValueError("Native runtime source must not contain symbolic links")
+        files.update(package.rglob("*.py"))
+        digest = hashlib.sha256(b"otel-hooks-native-runtime-v1\0")
+        for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+            digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
+    except OSError as exc:
+        raise ValueError("Unable to read native runtime source") from exc
+    return digest.hexdigest()
+
+
+def _verify_native_validation(root: Path) -> None:
+    version = read_project_version(root / "pyproject.toml")
+    path = root / "docs" / f"release-{version}-validation.json"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"Native validation record for {version} is missing or invalid") from exc
+    if not isinstance(record, dict) or record.get("candidate_version") != version:
+        raise ValueError(f"Native validation record does not match candidate {version}")
+    native = record.get("native_canaries")
+    if not isinstance(native, dict) or native.get("native_matrix_complete") is not True:
+        raise ValueError(f"Native validation for {version} is incomplete")
+    expected = native.get("runtime_source_sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Native runtime fingerprint is missing or invalid")
+    if expected != _native_runtime_fingerprint(root):
+        raise ValueError("Native runtime fingerprint does not match the validated source")
 
 
 def _validate_semver(version: str) -> str:
@@ -233,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     readiness.add_argument("--ref", required=True)
     readiness.add_argument("--commit", required=True)
 
+    subparsers.add_parser("native-fingerprint")
+
     tag = subparsers.add_parser("verify-tag")
     tag.add_argument("--repository", required=True)
     tag.add_argument("--version", required=True)
@@ -253,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "verify-readiness":
             run_id = verify_release_readiness(args.repository, args.ref, args.commit)
             print(f"Release prerequisites verified against CI run {run_id}")
+            return 0
+
+        if args.command == "native-fingerprint":
+            print(_native_runtime_fingerprint(ROOT))
             return 0
 
         if args.command == "verify-tag":

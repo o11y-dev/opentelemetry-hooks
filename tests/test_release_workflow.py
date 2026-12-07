@@ -1,4 +1,5 @@
 import re
+import json
 from contextlib import redirect_stderr
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
@@ -20,6 +21,36 @@ def _load_script(name: str):
 
 release_workflow = _load_script("release_workflow")
 bump_version = _load_script("bump_version")
+
+
+def write_native_record(root, *, version="0.16.0", complete=True):
+    path = root / "docs" / f"release-{version}-validation.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({
+        "candidate_version": version,
+        "release_ready": False,
+        "publication_verification": {"merged": False, "published": False},
+        "native_canaries": {
+            "native_matrix_complete": complete,
+            "runtime_source_sha256": release_workflow._native_runtime_fingerprint(root),
+        },
+    }))
+    return path
+
+
+@pytest.fixture(autouse=True)
+def native_candidate(tmp_path, monkeypatch):
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('[project]\nversion = "0.16.0"\n')
+    for name in ("otel_hook.py", "enrichment_connectors.py", "otel_hooks/__init__.py",
+                 "otel_hooks/runtime/worker.py", "plugin/opencode.ts"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// native fixture\n" if name.endswith(".ts") else "# native fixture\n")
+    write_native_record(root)
+    monkeypatch.setattr(release_workflow, "ROOT", root)
+    return root
 
 
 def test_parse_semantic_release_output_ignores_already_released_version():
@@ -336,6 +367,140 @@ def test_release_readiness_requires_all_six_successful_jobs_without_mutation():
 def test_release_readiness_accepts_repository_default_branch_name():
     assert release_workflow.verify_release_readiness(
         RELEASE_REPO, 'refs/heads/trunk', RELEASE_SHA, api=release_api(branch='trunk')) == 42
+
+
+def test_native_completion_does_not_require_post_publication_results(native_candidate):
+    record = json.loads((native_candidate / 'docs/release-0.16.0-validation.json').read_text())
+    assert record['release_ready'] is False
+    assert record['publication_verification'] == {'merged': False, 'published': False}
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api(), root=native_candidate) == 42
+
+
+@pytest.mark.parametrize('complete', [False, None, 1, 'true', {}, []])
+def test_native_validation_rejects_incomplete_or_non_boolean_matrix(native_candidate, complete):
+    path = write_native_record(native_candidate, complete=complete)
+    record = json.loads(path.read_text())
+    record['native_canaries'].pop('runtime_source_sha256')
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('contents', [None, 'not JSON', 'null', '[]', '{}'])
+def test_native_validation_record_is_required_and_must_be_valid(native_candidate, contents):
+    path = native_candidate / 'docs/release-0.16.0-validation.json'
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents)
+    with pytest.raises(ValueError, match='Native validation record'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+def test_native_validation_record_must_match_the_candidate_version(native_candidate):
+    path = native_candidate / 'docs/release-0.16.0-validation.json'
+    record = json.loads(path.read_text())
+    record['candidate_version'] = '0.15.0'
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='does not match candidate 0.16.0'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('native', [None, {}, {'runtime_source_sha256': 'a' * 64}])
+def test_native_validation_requires_an_explicit_matrix_result(native_candidate, native):
+    path = native_candidate / 'docs/release-0.16.0-validation.json'
+    record = json.loads(path.read_text())
+    record['native_canaries'] = native
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('fingerprint', [None, '', True, 'not hex', 'A' * 64])
+def test_native_completion_requires_a_valid_runtime_fingerprint(native_candidate, fingerprint):
+    path = native_candidate / 'docs/release-0.16.0-validation.json'
+    record = json.loads(path.read_text())
+    record['native_canaries']['runtime_source_sha256'] = fingerprint
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native runtime fingerprint.*missing or invalid'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('name', ['otel_hook.py', 'enrichment_connectors.py',
+                                 'otel_hooks/runtime/worker.py', 'plugin/opencode.ts'])
+def test_native_validation_rejects_changed_runtime_source(native_candidate, name):
+    path = native_candidate / name
+    path.write_bytes(path.read_bytes() + b'\n# changed\n')
+    with pytest.raises(ValueError, match='fingerprint does not match'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+def test_native_validation_rejects_new_runtime_modules(native_candidate):
+    (native_candidate / 'otel_hooks/new_module.py').write_text('# new runtime source\n')
+    with pytest.raises(ValueError, match='fingerprint does not match'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+def test_native_validation_rejects_missing_runtime_entrypoint(native_candidate):
+    (native_candidate / 'otel_hook.py').unlink()
+    with pytest.raises(ValueError, match='Unable to read native runtime source'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+def test_native_validation_ignores_validation_release_helper_and_test_only_changes(native_candidate):
+    for name in ('docs/release-0.16.0-validation.md', 'scripts/release_workflow.py',
+                 'tests/test_release_workflow.py'):
+        path = native_candidate / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('# release verification\n')
+    path = native_candidate / 'docs/release-0.16.0-validation.json'
+    record = json.loads(path.read_text())
+    record['validation_notes'] = 'Updated verification record'
+    path.write_text(json.dumps(record))
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api()) == 42
+
+
+def test_native_runtime_fingerprint_normalizes_checkout_line_endings(native_candidate):
+    for path in native_candidate.rglob('*'):
+        if path.suffix in ('.py', '.ts'):
+            path.write_bytes(path.read_bytes().replace(b'\n', b'\r\n'))
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api()) == 42
+
+
+def test_future_version_uses_its_own_native_validation_record(native_candidate):
+    write_native_record(native_candidate, complete=False)
+    (native_candidate / 'pyproject.toml').write_text('[project]\nversion = "0.17.0"\n')
+    write_native_record(native_candidate, version='0.17.0')
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api()) == 42
+
+
+def test_future_version_does_not_reuse_an_older_validation_record(native_candidate):
+    (native_candidate / 'pyproject.toml').write_text('[project]\nversion = "0.17.0"\n')
+    with pytest.raises(ValueError, match='record for 0.17.0 is missing or invalid'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+def test_native_fingerprint_command_is_read_only_and_needs_no_github(native_candidate, monkeypatch, capsys):
+    record_path = native_candidate / 'docs/release-0.16.0-validation.json'
+    original = record_path.read_bytes()
+    expected = json.loads(original)['native_canaries']['runtime_source_sha256']
+    monkeypatch.setattr(release_workflow.subprocess, 'run', Mock(side_effect=AssertionError('No GitHub client')))
+    assert release_workflow.main(['native-fingerprint']) == 0
+    assert capsys.readouterr().out == expected + '\n'
+    assert record_path.read_bytes() == original
 
 
 @pytest.mark.parametrize('ref', ['refs/heads/feature', 'refs/tags/v0.16.0', 'main'])

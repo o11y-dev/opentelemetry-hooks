@@ -99,3 +99,18 @@ For rollback, stop the canary, preserve policy-specific queues/quarantine for
 investigation, restore the prior package and configuration, rerun setup, and
 verify delivery. Do not copy records between schema/policy queues or
 assume rollback deletes previously exported data.
+
+## Release publication checks
+
+Release verification requires the current default-branch head, all six successful
+push CI jobs, and `docs/release-{version}-validation.json` matching the version in
+`pyproject.toml`. The record must contain
+`native_canaries.native_matrix_complete: true` and a matching
+`native_canaries.runtime_source_sha256` after the native matrix is complete.
+Generate the fingerprint with `python scripts/release_workflow.py native-fingerprint`.
+It hashes the runtime entrypoints, `otel_hooks` Python sources and OpenCode plugin,
+normalizing checkout line endings. Runtime changes invalidate that attestation;
+validation documents, release helpers and test-only changes do not.
+
+Each version needs its own validation record. Overall release readiness and
+published-artifact checks remain separate from this pre-publication gate.
