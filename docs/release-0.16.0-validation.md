@@ -8,13 +8,18 @@ facts and stable replay identities are preserved. See the
 
 ## Candidate verification
 
-Candidate source: [`bf7933b`](https://github.com/o11y-dev/opentelemetry-hooks/commit/bf7933bce66ec6fc33b8e695822bad2af4a62f75).
+Candidate runtime source: [`b283b36`](https://github.com/o11y-dev/opentelemetry-hooks/commit/b283b3624c0bef608da7c538ae0bdf04e6dd2b5c).
+Installed-package and replay checks use synthetic callbacks unless native execution
+is explicitly identified. Earlier checks retain their source revisions below and
+in the machine-readable record.
 
 | Verification | Result |
 |---|---|
-| Python suite with OpenTelemetry SDK 1.46.1 | 1,618 passed; three platform skips |
+| Python suite with OpenTelemetry SDK 1.46.1 | 1,665 passed; three platform skips |
 | Lint and Bun contracts | Passed; four Bun tests |
-| SDK compatibility | 852 targeted checks passed on SDK 1.46.0; focused identity, isolation and delivery checks also passed on 1.45.3 |
+| Release publication policy | 148 focused checks passed; Cursor-only advisory scope, other native statuses, fingerprint, CI, source and tag gates verified |
+| Cursor Task compatibility | 179 focused checks passed on each of SDK 1.45.3, 1.46.0 and 1.46.1; strict result schema, masking, tool names and ownership preserved |
+| Installed Task delivery | Twelve authenticated schema 3 spans and eight typed logs; ancestry, original facts, masking and nanosecond timestamps passed |
 | Runtime replay parity | All 48 cases across eight adapters, three capture modes and both delivery modes matched responses, state and telemetry: 501 spans and 192 logs |
 | Model and delivery regressions | Passed on SDK 1.45.3, 1.46.0 and 1.46.1: operation identity, child correlation, durable callbacks, provider isolation and stable retries |
 | Captured native callback replay | Passed on installed SDK 1.46.0: recorded ancestry, an original tool-input hash and resolved model attribution |
@@ -23,14 +28,16 @@ Candidate source: [`bf7933b`](https://github.com/o11y-dev/opentelemetry-hooks/co
 | Packaged runtime and installed assets | Source hashes matched: 58 Python/TypeScript assets, 55 runtime files and 96 packaged source assets |
 | Installed 0.15.0 upgrade matrix | All 15 scenarios passed |
 | Fresh installation, upgrade and rollback | Passed; configuration and unrelated registrations preserved |
-| Span-only install without the optional logging package | Passed on SDK 1.46.0: eight authenticated schema 3 spans, no logs |
+| Span-only install without the optional logging package | Passed on SDK 1.46.0: twelve authenticated schema 3 spans, no logs; metadata-only defaults and model attributes verified |
 | Hash-locked managed Linux bundle | Offline installation passed on SDK 1.45.1; eight schema 3 spans and no logs |
-| [PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47537770468) | All six jobs passed |
-| [Push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47537765725) | All six jobs passed |
+| [PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47970596226) | All six jobs passed |
+| [Push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47970540138) | All six jobs passed |
 
-Runtime replay, installed-package and recorded-callback checks use
+Earlier runtime replay, upgrade/rollback and recorded-callback checks use
 [`e0a9e9a`](https://github.com/o11y-dev/opentelemetry-hooks/commit/e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9).
-Runtime code is identical in the candidate.
+The candidate also includes strict Cursor Task result handling, checked separately
+above. Earlier SDK compatibility checks at `bf7933b` passed 852 targeted checks on
+SDK 1.46.0.
 
 Runtime checks at
 [`4d540ec`](https://github.com/o11y-dev/opentelemetry-hooks/commit/4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18)
@@ -90,8 +97,11 @@ not guarantee complete model, token, billing or transcript data.
 
 ## Publication verification
 
-Release readiness remains incomplete while Cursor native completion and its
-validation matrix remain unverified.
-The PR remains unmerged and 0.16.0 remains unpublished. After validation and
-merge, verify GitHub/PyPI artifacts and repeat installation, the 0.15.0 upgrade
-and rollback through the owning package manager against the published package.
+For 0.16.0, Cursor's native canary is advisory. Its complete native matrix remains
+unverified and excluded from passed-case counts. Publication still requires the
+matching runtime fingerprint, successful native status for the other required
+adapters, current default-branch CI and matching release tags.
+
+Published-artifact verification remains pending. Verify GitHub/PyPI artifacts and
+repeat installation, the 0.15.0 upgrade and rollback through the owning package
+manager against the published package before claiming those checks passed.

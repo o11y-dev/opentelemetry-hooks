@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify default branch and complete source CI
+      - name: Verify default branch, native coverage policy and complete source CI
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
@@ -88,7 +88,7 @@ jobs:
       - name: Install build tools
         run: python -m pip install build twine python-semantic-release
 
-      - name: Recheck default branch and complete source CI
+      - name: Recheck default branch, native coverage policy and complete source CI
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}

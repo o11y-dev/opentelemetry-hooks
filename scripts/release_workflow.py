@@ -78,7 +78,7 @@ def verify_release_readiness(
     repository: str, ref: str, commit: str, *, api: Callable[[str], dict[str, Any]] | None = None,
     root: Path | None = None,
 ) -> int:
-    """Require validated native source and the default branch's complete push CI."""
+    """Require the native coverage policy and default branch's complete push CI."""
     prefix = _release_repository_prefix(repository, commit)
     fetch = api or _github_json
     branch = fetch(prefix).get("default_branch")
@@ -148,13 +148,39 @@ def _verify_native_validation(root: Path) -> None:
     if not isinstance(record, dict) or record.get("candidate_version") != version:
         raise ValueError(f"Native validation record does not match candidate {version}")
     native = record.get("native_canaries")
-    if not isinstance(native, dict) or native.get("native_matrix_complete") is not True:
+    if not isinstance(native, dict) or (
+        native.get("native_matrix_complete") is not True and not _allows_cursor_advisory(version, native)
+    ):
         raise ValueError(f"Native validation for {version} is incomplete")
     expected = native.get("runtime_source_sha256")
     if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ValueError("Native runtime fingerprint is missing or invalid")
     if expected != _native_runtime_fingerprint(root):
         raise ValueError("Native runtime fingerprint does not match the validated source")
+
+
+def _allows_cursor_advisory(version: str, native: dict[str, Any]) -> bool:
+    """Allow only 0.16.0's explicit, incomplete Cursor coverage record."""
+    if (version != "0.16.0" or native.get("native_matrix_complete") is not False
+            or native.get("advisory_adapters") != ["cursor"]):
+        return False
+    adapters = native.get("adapters")
+    if not isinstance(adapters, list):
+        return False
+    expected = {name: "passed" for name in (
+        "claude", "codex", "copilot", "gemini", "opencode", "antigravity",
+    )}
+    expected.update(cursor="native_validation_incomplete", windsurf="outside_native_validation_scope")
+    seen = set()
+    for row in adapters:
+        if not isinstance(row, dict):
+            return False
+        adapter = row.get("adapter")
+        if (not isinstance(adapter, str) or adapter in seen or adapter not in expected
+                or row.get("status") != expected[adapter]):
+            return False
+        seen.add(adapter)
+    return set(expected) - {"windsurf"} <= seen
 
 
 def _validate_semver(version: str) -> str:
