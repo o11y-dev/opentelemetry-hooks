@@ -38,6 +38,20 @@ def write_native_record(root, *, version="0.16.0", complete=True):
     return path
 
 
+def write_cursor_advisory_record(root, *, version="0.16.0"):
+    path = write_native_record(root, version=version, complete=False)
+    record = json.loads(path.read_text())
+    record['native_canaries'].update({
+        'advisory_adapters': ['cursor'],
+        'adapters': [
+            {'adapter': name, 'status': 'passed'}
+            for name in ('claude', 'codex', 'copilot', 'gemini', 'opencode', 'antigravity')
+        ] + [{'adapter': 'cursor', 'status': 'native_validation_incomplete'}],
+    })
+    path.write_text(json.dumps(record))
+    return path
+
+
 @pytest.fixture(autouse=True)
 def native_candidate(tmp_path, monkeypatch):
     root = tmp_path / "candidate"
@@ -384,6 +398,113 @@ def test_native_validation_rejects_incomplete_or_non_boolean_matrix(native_candi
     record['native_canaries'].pop('runtime_source_sha256')
     path.write_text(json.dumps(record))
     with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('include_windsurf', [False, True])
+def test_release_016_accepts_explicit_cursor_advisory_without_claiming_complete_coverage(
+    native_candidate, include_windsurf,
+):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    if include_windsurf:
+        record['native_canaries']['adapters'].append({
+            'adapter': 'windsurf', 'status': 'outside_native_validation_scope',
+        })
+        path.write_text(json.dumps(record))
+    original = path.read_bytes()
+    assert release_workflow.verify_release_readiness(
+        RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api()) == 42
+    assert path.read_bytes() == original
+    assert json.loads(original)['native_canaries']['native_matrix_complete'] is False
+
+
+@pytest.mark.parametrize('version', ['0.15.0', '0.16.1', '0.17.0'])
+def test_cursor_advisory_is_exclusive_to_release_016(native_candidate, version):
+    (native_candidate / 'pyproject.toml').write_text(f'[project]\nversion = "{version}"\n')
+    write_cursor_advisory_record(native_candidate, version=version)
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('advisory', [None, [], ['claude'], ['cursor', 'claude'],
+                                    ['cursor', 'cursor'], 'cursor', True])
+def test_cursor_advisory_requires_its_exact_explicit_declaration(native_candidate, advisory):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    record['native_canaries']['advisory_adapters'] = advisory
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('complete', [None, 0, 1, 'false', [], {}])
+def test_cursor_advisory_requires_explicit_false_matrix(native_candidate, complete):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    record['native_canaries']['native_matrix_complete'] = complete
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('adapter', ['claude', 'codex', 'copilot', 'gemini',
+                                   'opencode', 'antigravity', 'cursor'])
+@pytest.mark.parametrize('change', ['missing', 'duplicate', 'wrong_status'])
+def test_cursor_advisory_requires_exact_complete_rows_for_the_other_adapters(
+    native_candidate, adapter, change,
+):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    rows = record['native_canaries']['adapters']
+    row = next(row for row in rows if row['adapter'] == adapter)
+    if change == 'missing':
+        rows.remove(row)
+    elif change == 'duplicate':
+        rows.append(row.copy())
+    else:
+        row['status'] = 'passed' if adapter == 'cursor' else 'native_validation_incomplete'
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('rows', [None, {}, 'cursor', True])
+def test_cursor_advisory_requires_an_adapter_list(native_candidate, rows):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    record['native_canaries']['adapters'] = rows
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('row', [None, {}, 'cursor', {'adapter': []},
+                               {'adapter': 'unknown', 'status': 'passed'},
+                               {'adapter': 'windsurf', 'status': 'passed'}])
+def test_cursor_advisory_rejects_malformed_or_additional_unvalidated_adapter_rows(native_candidate, row):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    record['native_canaries']['adapters'].append(row)
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native validation.*incomplete'):
+        release_workflow.verify_release_readiness(
+            RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
+
+
+@pytest.mark.parametrize('fingerprint', [None, 'f' * 64])
+def test_cursor_advisory_still_requires_the_matching_runtime_fingerprint(native_candidate, fingerprint):
+    path = write_cursor_advisory_record(native_candidate)
+    record = json.loads(path.read_text())
+    record['native_canaries']['runtime_source_sha256'] = fingerprint
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Native runtime fingerprint'):
         release_workflow.verify_release_readiness(
             RELEASE_REPO, 'refs/heads/main', RELEASE_SHA, api=release_api())
 

@@ -104,9 +104,12 @@ assume rollback deletes previously exported data.
 
 Release verification requires the current default-branch head, all six successful
 push CI jobs, and `docs/release-{version}-validation.json` matching the version in
-`pyproject.toml`. The record must contain
-`native_canaries.native_matrix_complete: true` and a matching
-`native_canaries.runtime_source_sha256` after the native matrix is complete.
+`pyproject.toml`. The record must contain a matching
+`native_canaries.runtime_source_sha256` and normally requires
+`native_canaries.native_matrix_complete: true`.
+For 0.16.0 only, `native_canaries.advisory_adapters: ["cursor"]` permits Cursor's
+native matrix to remain explicitly incomplete. All other required native adapter
+statuses must pass; CI, source, fingerprint and tag checks remain mandatory.
 Generate the fingerprint with `python scripts/release_workflow.py native-fingerprint`.
 It hashes the runtime entrypoints, `otel_hooks` Python sources and OpenCode plugin,
 normalizing checkout line endings. Runtime changes invalidate that attestation;

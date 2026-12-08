@@ -50,16 +50,17 @@ def unique(exporter):
 @pytest.mark.parametrize('policy', [CapturePolicy(), CapturePolicy(mode='full'),
                                  CapturePolicy(mode='full', mask=True),
                                  CapturePolicy(mode='full', exclude=('tool_output',))])
-def test_exact_completed_results_deliver_nested_child_sessions(runtime, monkeypatch, policy):
+@pytest.mark.parametrize('tool_name', ['Subagent', 'Task'])
+def test_exact_completed_results_deliver_nested_child_sessions(runtime, monkeypatch, policy, tool_name):
     _, exporter, send, root = cursor(runtime, monkeypatch)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', policy)
     send('root', 'sessionStart', 10)
-    send('root', 'preToolUse', 20, tool_name='Subagent', tool_use_id='root-launch')
-    send('worker', 'preToolUse', 30, tool_name='Subagent', tool_use_id='worker-launch')
+    send('root', 'preToolUse', 20, tool_name=tool_name, tool_use_id='root-launch')
+    send('worker', 'preToolUse', 30, tool_name=tool_name, tool_use_id='worker-launch')
     send('leaf', 'preToolUse', 40, tool_name='Shell', tool_use_id='leaf-shell')
     send('leaf', 'postToolUse', 50, tool_name='Shell', tool_use_id='leaf-shell', tool_output='synthetic result')
-    send('worker', 'postToolUse', 60, tool_name='Subagent', tool_use_id='worker-launch', tool_output=result('leaf'))
-    send('root', 'postToolUse', 70, tool_name='Subagent', tool_use_id='root-launch', tool_output=result('worker'))
+    send('worker', 'postToolUse', 60, tool_name=tool_name, tool_use_id='worker-launch', tool_output=result('leaf'))
+    send('root', 'postToolUse', 70, tool_name=tool_name, tool_use_id='root-launch', tool_output=result('worker'))
     send('root', 'sessionEnd', 80)
     spans = unique(exporter)
     assert len({span.context.trace_id for span in spans.values()}) == 1
@@ -68,6 +69,7 @@ def test_exact_completed_results_deliver_nested_child_sessions(runtime, monkeypa
     children = sdk_contracts.by_role(exporter, 'subagent')
     assert {span.attributes['o11y.client.session_id'] for span in children} == {'worker', 'leaf'}
     tools = {span.attributes['gen_ai.tool.call.id']: span for span in sdk_contracts.by_role(exporter, 'tool')}
+    assert all(tools[key].attributes['gen_ai.tool.name'] == tool_name for key in ('root-launch', 'worker-launch'))
     by_session = {span.attributes['o11y.client.session_id']: span for span in children}
     assert by_session['worker'].parent.span_id == tools['root-launch'].context.span_id
     assert by_session['leaf'].parent.span_id == tools['worker-launch'].context.span_id
@@ -79,6 +81,20 @@ def test_exact_completed_results_deliver_nested_child_sessions(runtime, monkeypa
     assert 'SubagentStart' not in events and 'SubagentStop' not in events
     assert all(hook._load_session_context(session) is None for session in ('root', 'worker', 'leaf'))
     assert not list(root.rglob('*.jsonl')) and not list(root.rglob('*.identity.json'))
+
+
+@pytest.mark.parametrize('tool_name', ['Subagent', 'Task'])
+def test_child_result_cannot_claim_a_different_owned_tool(runtime, monkeypatch, tool_name):
+    _, exporter, send, _ = cursor(runtime, monkeypatch)
+    send('root', 'preToolUse', 10, tool_name='Shell', tool_use_id='launch')
+    send('child', 'preToolUse', 20, tool_name='Shell', tool_use_id='child-shell')
+    send('child', 'postToolUse', 30, tool_name='Shell', tool_use_id='child-shell')
+    send('root', 'postToolUse', 40, tool_name=tool_name, tool_use_id='launch', tool_output=result('child'))
+    invocation, = hook._load_session_context('root')['tool_invocations']
+    assert invocation['tool_name'] == 'Shell' and 'cursor_child_result' not in invocation
+    assert hook._cursor_subagent_bindings().read('child', time.time_ns()) is None
+    send('root', 'sessionEnd', 50)
+    assert not sdk_contracts.by_role(exporter, 'subagent')
 
 
 @pytest.mark.parametrize('flags', ['00', '01'])
@@ -341,28 +357,31 @@ def test_child_failed_export_retries_with_the_same_parent_identity_and_time(runt
     {'tool_output': json.dumps({'agentId': 'child', 'isBackground': False, 'status': 'arbitrary private prose'})},
     {'tool_output': json.dumps({'agentId': 'child', 'isBackground': False, 'status': {}})},
 ])
-def test_parser_requires_the_typed_native_result_contract(fields):
-    data = {'hook_event_name': 'postToolUse', 'tool_name': 'Subagent', 'tool_output': result('child'), **fields}
+@pytest.mark.parametrize('tool_name', ['Subagent', 'Task'])
+def test_parser_requires_the_typed_native_result_contract(fields, tool_name):
+    data = {'hook_event_name': 'postToolUse', 'tool_name': tool_name, 'tool_output': result('child'), **fields}
     event = data.pop('hook_event_name')
     parsed = CursorEventAdapter().parse(event, data).to_lifecycle_data()
     assert '_hook_cursor_child_result' not in parsed
 
 
-def test_parser_omits_recognized_credentials_in_child_identity_and_drops_spoofed_metadata():
+@pytest.mark.parametrize('tool_name', ['Subagent', 'Task'])
+def test_parser_omits_recognized_credentials_in_child_identity_and_drops_spoofed_metadata(tool_name):
     secret = 'ghp_' + 'a' * 36
     adapter = CursorEventAdapter(CapturePolicy(mask=True))
-    parsed = adapter.parse('postToolUse', {'tool_name': 'Subagent', 'tool_output': result(secret)}).to_lifecycle_data()
+    parsed = adapter.parse('postToolUse', {'tool_name': tool_name, 'tool_output': result(secret)}).to_lifecycle_data()
     assert '_hook_cursor_child_result' not in parsed
     parsed = adapter.parse('postToolUse', {'_hook_cursor_child_result': {'session_id': 'forged'}}).to_lifecycle_data()
     assert '_hook_cursor_child_result' not in parsed
 
 
-def test_original_result_reparse_does_not_persist_arbitrary_private_metadata(runtime, monkeypatch):
+@pytest.mark.parametrize('tool_name', ['Subagent', 'Task'])
+def test_original_result_reparse_does_not_persist_arbitrary_private_metadata(runtime, monkeypatch, tool_name):
     _, _, send, root = cursor(runtime, monkeypatch)
     monkeypatch.setattr(hook, '_CAPTURE_POLICY', CapturePolicy(mask=True))
-    send('root', 'preToolUse', 10, tool_name='Subagent', tool_use_id='launch')
+    send('root', 'preToolUse', 10, tool_name=tool_name, tool_use_id='launch')
     secret = 'synthetic-private-value'
-    send('root', 'postToolUse', 20, tool_name='Subagent', tool_use_id='launch',
+    send('root', 'postToolUse', 20, tool_name=tool_name, tool_use_id='launch',
          tool_output=result('child', status='API_KEY=' + secret),
          _hook_cursor_child_result={'session_id': 'forged', 'status': secret})
     persisted = '\n'.join(path.read_text() for path in root.rglob('*.json*'))

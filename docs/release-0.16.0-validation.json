@@ -1,7 +1,7 @@
 {
   "candidate_version": "0.16.0",
   "schema_version": 3,
-  "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75",
+  "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
   "release_ready": false,
   "defaults": {
     "capture_mode": "metadata_only",
@@ -11,9 +11,9 @@
     "python_suite": {
       "sdk_version": "1.46.1",
       "status": "passed",
-      "passed": 1618,
+      "passed": 1665,
       "skipped": 3,
-      "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
+      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c"
     },
     "lint": "passed",
     "bun_contract_tests": {
@@ -33,11 +33,12 @@
     "span_only_install": {
       "sdk_version": "1.46.0",
       "optional_logging_dependency_installed": false,
-      "span_count": 8,
+      "span_count": 12,
       "log_count": 0,
       "schema_version": 3,
       "status": "passed",
-      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+      "synthetic_callbacks": true
     },
     "optional_logs": {
       "sdk_versions": [
@@ -53,16 +54,16 @@
     },
     "ci": {
       "pull_request": {
-        "run_id": 47537770468,
+        "run_id": 47970596226,
         "status": "passed",
         "jobs_passed": 6,
-        "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
+        "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c"
       },
       "push": {
-        "run_id": 47537765725,
+        "run_id": 47970540138,
         "status": "passed",
         "jobs_passed": 6,
-        "source_commit": "bf7933bce66ec6fc33b8e695822bad2af4a62f75"
+        "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c"
       }
     },
     "model_and_delivery_regression": {
@@ -139,7 +140,37 @@
       "status": "passed",
       "passed": 852
     },
-    "packaging_source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+    "packaging_source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+    "cursor_task_compatibility": {
+      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+      "sdk_versions": [
+        "1.45.3",
+        "1.46.0",
+        "1.46.1"
+      ],
+      "status": "passed",
+      "focused_checks_per_sdk": 179,
+      "synthetic_callbacks": true,
+      "native_tool_names_preserved": true,
+      "strict_result_schema_and_ownership_preserved": true
+    },
+    "installed_task_delivery": {
+      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+      "sdk_version": "1.46.0",
+      "status": "passed",
+      "synthetic_callbacks": true,
+      "span_count": 12,
+      "typed_log_count": 8,
+      "schema_version": 3,
+      "ancestry_original_facts_masking_and_timestamps": "passed"
+    },
+    "release_publication_policy": {
+      "status": "passed",
+      "focused_checks": 148,
+      "sdk_version": "1.46.1",
+      "cursor_advisory_version": "0.16.0",
+      "other_required_native_statuses_and_runtime_fingerprint": "required"
+    }
   },
   "native_canaries": {
     "supported_cases_passed": 54,
@@ -284,7 +315,11 @@
       }
     ],
     "coverage_applies_to_listed_source_commits": true,
-    "native_matrix_complete": false
+    "native_matrix_complete": false,
+    "advisory_adapters": [
+      "cursor"
+    ],
+    "runtime_source_sha256": "27980eaca1a1cfb1915f61ab225f23bd81d843873c7bb67040241bc8a51946ec"
   },
   "product_limits": [
     "Masking recognizes supported credential patterns and is best effort; metadata-only capture and explicit exclusions reduce content retention.",

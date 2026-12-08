@@ -31,7 +31,7 @@ class CursorEventAdapter(BaseParser):
             # Cursor's resolved identity is stronger than the selection or
             # client-specific variant; the native fields remain available.
             data["request_model"] = model_id
-        if (event_name == 'PostToolUse' and data.get('tool_name') == 'Subagent'
+        if (event_name == 'PostToolUse' and data.get('tool_name') in ('Subagent', 'Task')
                 and isinstance(data.get('tool_output'), str)):
             try:
                 result = json.loads(data['tool_output'])

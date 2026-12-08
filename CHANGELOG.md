@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.16.0 (2026-12-04)
+## 0.16.0 (2026-12-08)
 
 ### Added
 - Current OTel cache-write and tool identity attributes, an explicit project total-token attribute, and a source-pinned Coralogix/OTel compatibility audit. Standard attributes require no custom extraction mappings; legacy telemetry names are removed.
@@ -30,6 +30,7 @@
 - Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
 
 ### Fixed
+- Recognize Cursor `Task` delegation results alongside `Subagent` when the strict typed result contract matches; preserve native tool names and exact invocation ownership.
 - Preserve valid IPv6 exporter addresses in delivery diagnostics while omitting credentials and rejecting malformed endpoints.
 - Remove owned Windsurf and mixed Claude/Gemini registrations without losing unrelated hooks; preserve configuration permissions during updates.
 - Acknowledge only accepted records from immutable export snapshots, retaining rejected records and newer state for retry.
