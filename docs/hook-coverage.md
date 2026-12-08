@@ -12,7 +12,7 @@ not features proven live in each installed harness version.
 | [Copilot CLI/cloud](https://docs.github.com/en/copilot/reference/hooks-reference) | 6 repo events; native payload event name missing | 14 events with explicit CLI event arguments, normalized toolArgs/toolResult, and user-level CLI installation |
 | [Windsurf / Cascade](https://docs.devin.ai/desktop/cascade/hooks) | 15 Cursor names in settings.json | 11 native events in hooks.json; nested tool_info plus trajectory/execution IDs normalized |
 | [OpenCode](https://opencode.ai/docs/plugins/) | 8 callbacks | 11: session.compacted, permission.asked and permission.replied; fixes idle/error session IDs and message.updated metadata |
-| Antigravity / compatible runners | Manual adapter | Preserved; no verified native registration contract established in this audit |
+| [Antigravity](https://antigravity.google/docs/hooks) | Manual adapter | 6 native events: SessionStart, PreToolUse, PostToolUse, PreInvocation, PostInvocation and Stop; compatible-runner parsing remains available |
 
 OpenCode's session and message payloads were cross-checked against its
 [published SDK types](https://github.com/anomalyco/opencode-sdk-go/blob/main/event.go).
@@ -21,7 +21,39 @@ it does not pretend to capture complete conversations from `message.updated`.
 Permission reply fields follow the [current event schema](https://github.com/anomalyco/opencode/blob/dev/packages/schema/src/v1/permission.ts);
 the bridge also accepts the older SDK's `permissionID` / `response` spelling.
 
+Session idle closes a generation while preserving the persistent conversation.
+The session root closes on an observed `session.deleted` event in the runtime
+that hosts the plugin, or through the documented idle-maintenance fallback.
+
+## Antigravity native hooks
+
+Register Antigravity with `otel-hook setup --agent antigravity`. Global registration
+uses `~/.gemini/config/hooks.json`; project registration uses `.agents/hooks.json`
+with `--no-global`. Setup merges an `opentelemetry-hooks` group and preserves
+other groups. Tool hooks match all tools without changing the harness's permission
+policy.
+
+Native `toolCall.id`, `toolCall.name` and `toolCall.args` identify tool operations;
+`PostToolUse.result` supplies the result when present. `PreInvocation` and
+`PostInvocation` observe model invocations without splitting the generation.
+A `Stop` with `fullyIdle: false` keeps the generation and pending tools open;
+the final idle `Stop` closes the generation. Invocation callbacks remain observations; usage is emitted only when
+provided by the harness.
+
+The native contract has no `SessionEnd` callback. Root sessions use the configured
+idle-maintenance fallback on a later eligible callback, with
+`o11y.timing.basis=maintenance_timeout` and an inferred missing end. No native
+session-end callback is invented. Legacy `Before*` / `After*` compatible-runner
+mappings remain separate from this native contract.
+
 ## Cursor native export and hooks
+
+Typed `Subagent` tool results can link an exact native child session ID to its
+launching tool. A successful foreground result can close the reconstructed
+child invocation with inferred boundaries. Background launch acknowledgments
+establish ownership; completion requires a terminal observation or idle
+maintenance. Already committed child traces keep their identities and use
+delegation links when the relationship arrives later.
 
 [Cursor Enterprise export](https://cursor.com/docs/enterprise/opentelemetry-export)
 provides metrics and logs alongside our hook traces. It is configured separately;
@@ -41,7 +73,7 @@ defines these integration boundaries:
   IDs and have at-most-once delivery. Avoid adding native and hook tool counts.
 
 These are downstream integration inputs, not new callback registrations. Keep
-native-source provenance separate from `gen_ai.client.telemetry_source=hook`.
+native-source provenance separate from `o11y.client.telemetry_source=hook`.
 
 ## Coverage recheck
 
@@ -71,11 +103,11 @@ durations. Earlier exported durations are not rewritten.
 
 - Claude `WorktreeCreate` takes over worktree creation; automatic telemetry setup must not register it. `FileChanged` requires a deliberate file-watcher scope and is also omitted. Permission hooks observe requests without returning approval decisions.
 - Windsurf's transcript callback is understood but not registered: enabling it makes the harness write full transcripts independently of this package's content setting. The ordinary response callback supplies the turn end. The legacy `.windsurf/hooks.json` path remains compatible; an existing active `.devin/hooks.json` takes precedence.
-- Gemini model callbacks can repeat within a turn or per streaming chunk. Nested `llm_request` messages and `llm_response` chunks are omitted from persisted events; this change captures model identity and callback occurrence, not new token totals.
+- Gemini model callbacks can repeat within a turn or per streaming chunk. Canonical events retain model identity and callback occurrence rather than nested `llm_request` messages or `llm_response` chunks. Permitted original payloads in optional logs follow the capture policy; usage attributes require supplied accounting facts.
 - Copilot's cloud agent cannot fire every interactive CLI event. Registering the full CLI vocabulary does not imply cloud notifications or interactive permission prompts.
 - Codex SessionEnd and Interrupt have a three-second maximum. They skip maintenance, bound SDK export waits within a shared two-second budget, and disable SDK exit-time shutdown waits. Remote export uses background processors even when `IDE_OTEL_DISABLE_BATCH=true`. Failed or timed-out trace batches remain for retry; logs are best effort. Large batches or slow local I/O can still exceed the harness deadline.
-- Claude tool-batch inputs/results retain identity, lengths and hashes in the local buffer by default. `IDE_OTEL_CAPTURE_TOOL_INPUT_CONTENT=true` permits bounded previews with existing masking controls. Compaction instructions/summaries follow the conversation-content gate. Previously buffered content is not retroactively scrubbed.
-- New content facts retain hashes and lengths by default; explicit content capture follows existing gates. MessageDisplay records chunk facts and preserves message ID/index/final metadata without replacing rendered text.
+- Claude tool-batch inputs/results retain identity, lengths and hashes by default. Content previews and compaction text require an explicit `capture.mode` and follow path selection, exclusions and masking. Retired content flags do not enable capture. Previously buffered content is not retroactively scrubbed.
+- Content facts retain hashes and lengths by default; explicit content capture follows the capture policy. MessageDisplay records chunk facts and preserves message ID/index/final metadata without replacing rendered text.
 
 ## Upgrading existing installations
 
@@ -87,15 +119,15 @@ in the scope where the old hooks were installed.
 |---|---|---|
 | Windsurf | Cursor-style event names written to `settings.json` | Run `otel-hook setup --agent windsurf` (add `--no-global` for project scope). Setup writes native events to `hooks.json`; it does **not** remove entries from the old `settings.json`. Review that file and remove only obsolete `otel-hook` registrations, preserving other settings. Legacy compatible-runner payload aliases remain accepted. |
 | Gemini CLI | Model callbacks opened/closed turns; agent callbacks appeared as subagents | Rerun Gemini setup for added events. Update queries that relied on those old mappings: `BeforeAgent` / `AfterAgent` now delimit turns and model callbacks remain observations. Historical telemetry is not rewritten; Antigravity retains its separate compatibility mapping. |
-| Copilot | CLI setup was repository-only; native payloads could lack event identity | Use `otel-hook setup --agent copilot --no-global` to upgrade repository hooks, or omit `--no-global` for user-level CLI hooks. Setup adds `--copilot --event <name>`. `bash setup.sh --copilot` and direct Python `setup_copilot()` calls retain their repository default. |
+| Copilot | CLI setup was repository-only; native payloads could lack event identity | Use `otel-hook setup --agent copilot --no-global` to upgrade repository hooks, or omit `--no-global` for user-level CLI hooks. Setup adds `--copilot --event <name>`. `bash setup.sh --copilot` and direct Python `otel_hooks.cli.setup_copilot()` calls retain their repository default. |
 | Codex | No end/interruption registrations; SessionStart matcher omitted compaction | Rerun Codex setup. Managed legacy matchers migrate while unrelated commands remain intact; SessionEnd and Interrupt use three-second timeouts. Stale-session cleanup remains a fallback. |
 | OpenCode | Errors closed the session; idle/message callbacks read incorrect payload fields | Rerun OpenCode setup to replace the installed plugin. Update queries expecting every error to imply SessionEnd; recoverable errors now emit ErrorOccurred. |
 
-The `IDE_OTEL_*` settings, `--agent` option, identity aliases and existing telemetry
-names remain supported. A terminology change alone does not require new keys or
-defaults. Prefer managed source flags for new registrations and the narrower
-`IDE_OTEL_CAPTURE_CONVERSATION_CONTENT` setting for conversation capture; legacy
-source detection and `IDE_OTEL_CAPTURE_TEXT` remain available for compatibility.
+Registration options are separate from the [semantic schema](semantic-conventions.md).
+Schema 3 changes emitted fields and operation names without a compatibility mode.
+Update consumers to standard GenAI fields and project-owned `o11y.*` metadata.
+Use structured capture settings for content selection; retired content switches
+do not restore capture or older telemetry names.
 
 ## Validation and rollout
 

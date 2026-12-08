@@ -1,6 +1,8 @@
 pytest>=7.0
+jsonschema>=4.23
 ruff>=0.4
 click>=8.0
 opentelemetry-sdk
 opentelemetry-exporter-otlp-proto-grpc
 opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-logging>=0.66b0,<0.68

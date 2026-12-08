@@ -1,16 +1,27 @@
 """Regressions based on the first-party contracts linked in docs/hook-coverage.md."""
+from tests.runtime_support import set_invocation
 import json
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-import otel_hook as hook
+from tests.runtime_support import app as hook
+from otel_hooks import enrichment
+from otel_hooks import identity
+from otel_hooks import cli as hook_cli
 from tests.test_contracts import isolated_state, RecordingSpan  # noqa: F401
+
+from otel_hooks.capture import CapturePolicy
+from otel_hooks.events import _COPILOT_EVENTS, _GENERATION_END_EVENTS
+from otel_hooks.identity import _get_event_name
+from otel_hooks.runtime.application import _SESSION_END_EVENTS
+from otel_hooks.runtime.responses import GovernanceResponse
 
 
 @pytest.fixture(autouse=True)
 def default_content_privacy(monkeypatch):
+    monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy())
     monkeypatch.delenv("IDE_OTEL_CAPTURE_TEXT", raising=False)
     monkeypatch.delenv("IDE_OTEL_CAPTURE_CONVERSATION_CONTENT", raising=False)
 
@@ -89,26 +100,26 @@ def test_new_content_facts_are_private_by_default(monkeypatch, provider, name, p
 
 
 def test_new_response_text_capture_opt_in(monkeypatch):
-    monkeypatch.setenv("IDE_OTEL_CAPTURE_CONVERSATION_CONTENT", "true")
+    monkeypatch.setattr(hook, "_CAPTURE_POLICY", CapturePolicy(mode="full"))
     item = event("cursor", "afterAgentResponse", text="fixture response")
     span = RecordingSpan()
-    hook._apply_conversation_attributes(span, item.event_name, item.to_lifecycle_data())
-    assert span.attributes["gen_ai.client.response.text"] == "fixture response"
+    enrichment._apply_conversation_attributes(span, item.event_name, item.to_lifecycle_data(), capture_policy=hook._CAPTURE_POLICY)
+    assert span.attributes["o11y.client.response.text"] == "fixture response"
 
 
 @pytest.mark.usefixtures("isolated_state")
 def test_copilot_payload_without_event_name_uses_registration(monkeypatch):
     monkeypatch.setenv("IDE_OTEL_BATCH_ON_STOP", "true")
-    monkeypatch.setattr(hook, "_load_config", lambda: {})
+    monkeypatch.setattr(hook, "_load_config", lambda: {"capture": {"mode": "full"}})
     monkeypatch.setattr(hook, "_configure_logging", lambda: None)
     monkeypatch.setattr(hook, "_cleanup_state", lambda: None)
     # Restore global CLI selection after CliRunner, as real invocations are separate processes.
-    monkeypatch.setattr(hook, "_CLI_HOOK_EVENT", None)
-    monkeypatch.setattr(hook, "_CLI_HOOK_SOURCE", None)
+    set_invocation(monkeypatch, hook, event=None)
+    set_invocation(monkeypatch, hook, source=None)
     runner = CliRunner()
     for name, payload in [("sessionStart", {}), ("userPromptSubmitted", {"prompt": "fixture"}),
                           ("preToolUse", {"toolName": "bash", "toolArgs": '{"command":"pwd"}'})]:
-        result = runner.invoke(hook.cli, ["--copilot", "--event", name], input=json.dumps({"sessionId": "copilot-fixture", **payload}))
+        result = runner.invoke(hook_cli.cli, ["--copilot", "--event", name], input=json.dumps({"sessionId": "copilot-fixture", **payload}), obj=hook)
         assert result.exit_code == 0, result.output
     ctx = hook._load_session_context("copilot-fixture")
     batch = hook._load_batch_events(ctx["current_generation"])
@@ -117,14 +128,14 @@ def test_copilot_payload_without_event_name_uses_registration(monkeypatch):
 
 
 def test_native_windsurf_identity_and_fields(monkeypatch):
-    monkeypatch.setattr(hook, "_CLI_HOOK_EVENT", None)
+    set_invocation(monkeypatch, hook, event=None)
     raw = {"agent_action_name": "pre_user_prompt", "trajectory_id": "trajectory", "execution_id": "turn",
            "tool_info": {"user_prompt": "private prompt"}}
-    item = event("windsurf", hook._get_event_name(raw), **raw)
+    item = event("windsurf", _get_event_name(raw), **raw)
     assert (item.session_id, item.generation_id, item.event_name) == ("trajectory", "turn", "UserPromptSubmit")
     assert "private" not in json.dumps(item.to_lifecycle_data())
-    assert hook._resolve_client_name("windsurf", item.to_lifecycle_data()) == "windsurf"
-    assert hook._detect_payload_client_name(raw) == "windsurf"
+    assert identity._resolve_client_name("windsurf", item.to_lifecycle_data()) == "windsurf"
+    assert identity._detect_payload_client_name(raw) == "windsurf"
     tool = event("windsurf", "pre_mcp_tool_use", trajectory_id="trajectory", execution_id="turn",
                  tool_info={"mcp_server_name": "fixture", "mcp_tool_name": "lookup", "mcp_tool_arguments": {"id": 1}})
     assert tool.original_tool_name == "lookup"
@@ -138,7 +149,7 @@ def test_terminal_callbacks_close_current_generation(provider, name, expected):
     prompt = event(provider, "UserPromptSubmit", session_id="terminal", prompt="fixture")
     start = hook._buffer_session_event("terminal", prompt.event_name, prompt.to_lifecycle_data(), provider)
     end = event(provider, name, session_id="terminal", error="rate_limit" if name == "StopFailure" else None)
-    assert end.event_name in hook._GENERATION_END_EVENTS
+    assert end.event_name in _GENERATION_END_EVENTS
     decision = hook._buffer_generation_end("terminal", end.event_name, end.to_lifecycle_data(), provider)
     assert decision.generation_key == start.generation_key
     assert decision.data["status"] == expected
@@ -157,7 +168,7 @@ def test_cursor_permission_hooks_return_valid_observer_response(monkeypatch, nam
     item = event("cursor", name, conversation_id="fixture")
     assert json.loads(hook._stdout_response(item.event_name, "cursor", item.to_lifecycle_data())) == {"permission": "allow"}
     # Internal governance must not turn an explicit denial into approval.
-    denial = hook.GovernanceResponse(continue_=False, stop_reason="fixture policy")
+    denial = GovernanceResponse(continue_=False, stop_reason="fixture policy")
     assert json.loads(hook._stdout_response(item.event_name, "cursor", {}, denial)) == {
         "permission": "deny", "user_message": "fixture policy",
     }
@@ -166,7 +177,7 @@ def test_cursor_permission_hooks_return_valid_observer_response(monkeypatch, nam
 def test_permission_reply_is_observation_not_generation_end():
     item = event("opencode", "PermissionReplied", session_id="fixture", event_id="p1",
                  permission_request_id="p1", permission_response="reject")
-    assert item.event_name not in hook._GENERATION_END_EVENTS | hook._SESSION_END_EVENTS
+    assert item.event_name not in _GENERATION_END_EVENTS | _SESSION_END_EVENTS
     assert item.to_lifecycle_data()["permission_response"] == "reject"
 
 
@@ -177,7 +188,7 @@ def test_cursor_conversation_join_preserves_native_identifier_without_inventing_
     item = event("cursor", "beforeSubmitPrompt", conversation_id="conversation-1",
                  generation_id="generation-1", prompt="fixture")
     span = RecordingSpan()
-    hook._apply_genai_semconv(span, item.event_name, item.to_lifecycle_data(), "cursor")
+    enrichment._apply_genai_semconv(span, item.event_name, item.to_lifecycle_data(), "cursor", capture_policy=hook._CAPTURE_POLICY)
     assert span.attributes["gen_ai.conversation.id"] == native_log["cursor.conversation.id"]
     assert item.generation_id != native_log["cursor.request.id"]
     assert item.native.trace_id is None
@@ -185,7 +196,7 @@ def test_cursor_conversation_join_preserves_native_identifier_without_inventing_
 
 @pytest.mark.parametrize("already_registered", [False, True])
 def test_codex_upgrade_preserves_unrelated_matchers(tmp_path, monkeypatch, already_registered):
-    monkeypatch.setattr(hook, "_resolve_hook_cmd", lambda: "otel-hook")
+    monkeypatch.setattr(hook_cli, "_resolve_hook_cmd", lambda: "otel-hook")
     path = tmp_path / ".codex" / "hooks.json"
     path.parent.mkdir()
     entries = [{"matcher": "startup|resume|clear", "hooks": [
@@ -193,9 +204,9 @@ def test_codex_upgrade_preserves_unrelated_matchers(tmp_path, monkeypatch, alrea
     if already_registered:
         entries.append({"matcher": "startup|resume|clear|compact", "hooks": [{"type": "command", "command": "otel-hook"}]})
     path.write_text(json.dumps({"hooks": {"SessionStart": entries}}))
-    hook.setup_codex(global_=False, cwd=str(tmp_path))
+    hook_cli.setup_codex(global_=False, cwd=str(tmp_path))
     first = path.read_text()
-    hook.setup_codex(global_=False, cwd=str(tmp_path))
+    hook_cli.setup_codex(global_=False, cwd=str(tmp_path))
     assert path.read_text() == first
     config = json.loads(first)["hooks"]
     assert config["SessionStart"][0]["hooks"] == [{"type": "command", "command": "echo custom"}]
@@ -206,24 +217,25 @@ def test_codex_upgrade_preserves_unrelated_matchers(tmp_path, monkeypatch, alrea
 
 
 def test_observers_do_not_take_over_worktrees_or_enable_transcripts(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "_resolve_hook_cmd", lambda: "otel-hook")
-    hook.setup_claude(global_=False, cwd=str(tmp_path))
+    monkeypatch.setattr(hook_cli, "_resolve_hook_cmd", lambda: "otel-hook")
+    hook_cli.setup_claude(global_=False, cwd=str(tmp_path))
     config = json.loads((tmp_path / ".claude/settings.json").read_text())["hooks"]
     assert "StopFailure" in config and "InstructionsLoaded" in config
     assert "WorktreeCreate" not in config and "FileChanged" not in config
-    hook.setup_windsurf(global_=False, cwd=str(tmp_path))
+    hook_cli.setup_windsurf(global_=False, cwd=str(tmp_path))
     config = json.loads((tmp_path / ".windsurf/hooks.json").read_text())["hooks"]
     assert "post_cascade_response" in config
     assert "post_cascade_response_with_transcript" not in config
 
 
 def test_windsurf_uses_active_devin_config(tmp_path, monkeypatch):
-    monkeypatch.setattr(hook, "_resolve_hook_cmd", lambda: "otel-hook")
+    monkeypatch.setattr(hook_cli, "_resolve_hook_cmd", lambda: "otel-hook")
     path = tmp_path / ".devin/hooks.json"
     path.parent.mkdir()
     path.write_text(json.dumps({"hooks": {"pre_read_code": [{"command": "echo custom"}]}}))
-    hook.setup_windsurf(global_=False, cwd=str(tmp_path))
-    assert hook._agent_config_paths(False, str(tmp_path))["windsurf"] == str(path)
+    hook_cli.setup_windsurf(global_=False, cwd=str(tmp_path))
+    context = hook_cli._registration_context(False, str(tmp_path))
+    assert hook_cli._agent_config_paths(context)["windsurf"] == str(path)
     assert json.loads(path.read_text())["hooks"]["pre_read_code"][0]["command"] == "echo custom"
     assert not (tmp_path / ".windsurf/hooks.json").exists()
 
@@ -231,7 +243,7 @@ def test_windsurf_uses_active_devin_config(tmp_path, monkeypatch):
 @pytest.mark.parametrize("provider", ["cursor", "claude", "codex", "copilot"])
 def test_packaged_examples_match_setup_contract(provider):
     path = Path(__file__).parents[1] / "examples" / f"{provider}-hooks.example.json"
-    assert set(json.loads(path.read_text())["hooks"]) == set(getattr(hook, f"_{provider.upper()}_EVENTS"))
+    assert set(json.loads(path.read_text())["hooks"]) == set(hook_cli.PROVIDERS[provider].events)
 
 
 @pytest.mark.parametrize("legacy_command", [False, True])
@@ -249,7 +261,7 @@ def test_shell_copilot_registration_survives_clean_and_upgrade(tmp_path, legacy_
         result = _run_setup(hook_dir, args=args, env=env)
         assert result.returncode == 0, result.stderr
         hooks = json.loads(path.read_text())["hooks"]
-        assert set(hooks) == set(hook._COPILOT_EVENTS)
+        assert set(hooks) == set(_COPILOT_EVENTS)
         assert all(len(entries) == 1 for entries in hooks.values())
         if index == 0 and legacy_command:
             for entries in hooks.values():

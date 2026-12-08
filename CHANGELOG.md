@@ -1,5 +1,64 @@
 # Changelog
 
+## Unreleased
+
+## 0.16.0 (2026-12-04)
+
+### Added
+- Current OTel cache-write and tool identity attributes, an explicit project total-token attribute, and a source-pinned Coralogix/OTel compatibility audit. Standard attributes require no custom extraction mappings; legacy telemetry names are removed.
+- Jamf/Intune offline hash-locked deployment, explicit machine/user registration, SDK-independent detection, shared Claude managed telemetry configuration, enforced exporter policy and operator lifecycle documentation.
+- Original observation/event timing, provider-aware inclusive token accounting, UTF-8 payload facts, capture-policy provenance, protected identity/usage mappings and shared canonical/recursive attribute budgets.
+- Optional `logs.max_body_bytes` and bounded `batch.max_export_attempts` with retained policy-local quarantine records.
+- Persisted replay identities, branch-local buffered boundaries, streaming generation/tool/subagent scopes and nanosecond native log correlation with failure severity.
+- Enterprise upgrade/rollback guidance, explicit Reflect integration requirements, and security reporting and community support documentation.
+- Span-only `capture.span_include` allowlist with normalized paths and wildcards, retaining canonical span attributes and full permitted JSON logs. Examples select legacy hook field groups; a Reflect example includes file-path mappings.
+- Structured, unprefixed JSON settings with legacy `IDE_OTEL_*` compatibility; configurable metadata, selected-content and full hook capture across providers.
+- Bounded lowercase recursive span attributes and extraction mappings; optional policy-filtered raw JSON log bodies with trace/span correlation with one record per emitted callback.
+- Capture policy isolation for pending state, managed capture/log precedence, validation, and enterprise setup/configuration documentation.
+- Document uv tool installation and upgrades, and support `setup.sh --reinstall --installer uv` while retaining the pipx default.
+- SDK-independent parser package with a shared `BaseParser`, typed canonical events, a provider registry and separate provider modules. Existing adapter imports remain compatible.
+- Native Windows installed-wheel CI covering parser contracts, UTF-8 input, local session capture and PowerShell/cmd command execution.
+
+### Changed
+- Separate callback preparation, lifecycle transitions, transactional state and SDK delivery behind explicit runtime services while preserving public parser and adapter interfaces.
+- Create parsers and telemetry providers per runtime, with shared registration formats and atomic persistence helpers.
+- Remove obsolete internal SDK and compatibility paths while preserving public parser interfaces, telemetry fields and registration behavior.
+- Index buffered callback timing and terminal matches once per flush, preserving branch/matching semantics while avoiding quadratic scans on long generations. Rebuild the index on every flush/retry; unusual identity values retain the existing equality-based fallback.
+- Adopt semantic schema 3 without backward aliases: reserve `gen_ai.*` for current OTel fields, move hook metadata to `o11y.*`, remove deprecated system/cache/total attributes, and name reconstructed tool/agent invocations with their semantic operation. Validate structured content against pinned upstream JSON schemas and propagate matching terminal failures to invocation spans.
+- Use one capture pipeline for every configuration; metadata-only capture and disabled hook logs are the defaults.
+- Remove separate MCP, shell, tool and conversation log emitters and duplicate tool/metadata flattening. Consumers must migrate old log queries and configure their own attribute mappings.
+- Retire per-content and per-event log switches; capture mode and path selection govern content, while `logs.enabled` controls hook logs.
+
+### Fixed
+- Preserve valid IPv6 exporter addresses in delivery diagnostics while omitting credentials and rejecting malformed endpoints.
+- Remove owned Windsurf and mixed Claude/Gemini registrations without losing unrelated hooks; preserve configuration permissions during updates.
+- Acknowledge only accepted records from immutable export snapshots, retaining rejected records and newer state for retry.
+- Preserve parent sampling and trace state across reconstructed callbacks, child sessions and delegation links.
+- Retry ended sessions during bounded maintenance so resumed tool operations receive fresh scopes after recovery.
+- Retain callbacks without session ownership across exporter failures, including stable identities, timestamps and isolated local files; report pending callback records in doctor.
+- Link explicit Cursor Subagent result identities to child sessions, deliver completed child invocations with inferred boundaries, and preserve background work and committed trace identities.
+- Preserve each operation's model attribution across later observations, nested work and export retries; leave unavailable identity absent.
+- Handle equal Cursor session/generation IDs without lock collisions, correlate dedicated Shell callbacks with their generic invocation, and retain resolved model identity when Auto/default placeholders follow it.
+- Support the optional OpenTelemetry logging bridge after SDK handler removal, preserving typed JSON bodies and nanosecond observation times.
+- Preserve native subagent ownership, resumed-session observations and repeated terminal callbacks across lifecycle transitions; retain immutable retry identities and fence delivery acknowledgments against newer state.
+- Correlate native Codex launches and Gemini tools without conflating concurrent invocations or truncating nested tool durations.
+- Support current Antigravity hook registration, native payloads and passive responses, including tools that continue after a non-idle Stop.
+- Restrict release uploads to validated default-branch source and matching tags; preserve repository branches during release.
+- Deliver OpenCode callbacks through supported Bun Blob input redirection instead of the unsupported stdin method; keep payloads out of command arguments and hook output private.
+- Correlate native Claude subagent starts with a single unclaimed open Agent launch, preserving its owning parent and generation across root completion. Keep explicit parents authoritative and leave ambiguous launches unmatched; retain only launch IDs and provenance in correlation state.
+- Preserve native client identity before capture filtering removes provider evidence, so Claude MessageDisplay callbacks with shared turn IDs remain Claude in metadata-only and excluded-content capture without retaining transcript paths.
+- Keep hook-generated streaming generation IDs separate from provider identity evidence so Claude and Gemini generation spans retain their client identity; preserve native Cursor wrappers and retry identities.
+- Mask recognized assignments inside native tool-error text even when preceded by overlapping prose labels; advance the redaction policy revision to isolate earlier pending candidate queues, which remain preserved for review.
+- Redact recognized credentials consistently in captured previews, recursive source attributes and JSON log bodies when masking is enabled, before truncation or persistence. Cover curl basic authentication, Authorization headers, sensitive assignments/structured fields and AWS/GitHub credentials. Preserve original observation hashes/sizes and valid correlation IDs; isolate old queues by redaction revision. Thanks to @sauravGit for the detailed investigation in #97.
+- Preserve exact model/provider/tool/agent identities under preview limits and retain native Windsurf MCP and Gemini model attribution in metadata-only capture.
+- Use the same effective model/provider for sampling, semantic attributes and inclusive usage accounting, including session/generation/configuration fallback. Suppress incomplete structured tool results after terminal merges.
+- Retain asynchronous subagent scopes across root generation completion, honor nested parent-agent relationships and preserve scope IDs/timestamps across retries and SDK initialization failures. Distinguish observed session ends from maintenance timeouts.
+- Retain OpenAI Responses cache/reasoning usage details and explicit provider aliases through default capture, and emit integer `gen_ai.request.top_k` values.
+- Preserve Cursor subagent/parent relationship IDs, Claude elicitation IDs and failure duration, and OpenCode tool invocation IDs in canonical attributes.
+- Detect PowerShell-only Copilot registrations in `doctor` and retry incomplete bootstrap installs until dependency provisioning succeeds.
+- Use Windows application-data and virtual-environment paths, argv-based dependency bootstrapping, quoted executable paths, Claude exec-form hooks and Copilot PowerShell registrations.
+- Recognize both Copilot shell fields during setup, diagnosis and removal, including user-level removal; mask Windows usernames when text masking is enabled.
+
 ## 0.15.0 (2026-10-12)
 
 ### Added
