@@ -6,16 +6,16 @@ before persistence and export; it is best effort. Schema 3, original size/hash
 facts and stable replay identities are preserved. See the
 [upgrade and rollback checklist](upgrades.md).
 
-## Candidate verification
+## Release verification
 
-Candidate runtime source: [`b283b36`](https://github.com/o11y-dev/opentelemetry-hooks/commit/b283b3624c0bef608da7c538ae0bdf04e6dd2b5c).
+Release source: [`f84f1cf`](https://github.com/o11y-dev/opentelemetry-hooks/commit/f84f1cfbb04743c35e2cfa1eb54f7416524addb6).
 Installed-package and replay checks use synthetic callbacks unless native execution
 is explicitly identified. Earlier checks retain their source revisions below and
 in the machine-readable record.
 
 | Verification | Result |
 |---|---|
-| Python suite with OpenTelemetry SDK 1.46.1 | 1,665 passed; three platform skips |
+| Python suite with OpenTelemetry SDK 1.46.1 | 1,716 passed; three platform skips |
 | Lint and Bun contracts | Passed; four Bun tests |
 | Release publication policy | 148 focused checks passed; Cursor-only advisory scope, other native statuses, fingerprint, CI, source and tag gates verified |
 | Cursor Task compatibility | 179 focused checks passed on each of SDK 1.45.3, 1.46.0 and 1.46.1; strict result schema, masking, tool names and ownership preserved |
@@ -30,14 +30,14 @@ in the machine-readable record.
 | Fresh installation, upgrade and rollback | Passed; configuration and unrelated registrations preserved |
 | Span-only install without the optional logging package | Passed on SDK 1.46.0: twelve authenticated schema 3 spans, no logs; metadata-only defaults and model attributes verified |
 | Hash-locked managed Linux bundle | Offline installation passed on SDK 1.45.1; eight schema 3 spans and no logs |
-| [PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47970596226) | All six jobs passed |
-| [Push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/47970540138) | All six jobs passed |
+| [PR CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/48059334476) | All six jobs passed |
+| [Push CI](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/48059502133) | All six jobs passed |
 
-Earlier runtime replay, upgrade/rollback and recorded-callback checks use
+Runtime replay and recorded-callback checks use
 [`e0a9e9a`](https://github.com/o11y-dev/opentelemetry-hooks/commit/e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9).
-The candidate also includes strict Cursor Task result handling, checked separately
-above. Earlier SDK compatibility checks at `bf7933b` passed 852 targeted checks on
-SDK 1.46.0.
+Cursor Task compatibility checks use `b283b36`; published-package delivery checks
+above use the tagged release. Earlier SDK compatibility checks at `bf7933b` passed
+852 targeted checks on SDK 1.46.0.
 
 Runtime checks at
 [`4d540ec`](https://github.com/o11y-dev/opentelemetry-hooks/commit/4d540ec86ecc1a9edbe5b5401db7100d0dfbbd18)
@@ -102,6 +102,15 @@ unverified and excluded from passed-case counts. Publication still requires the
 matching runtime fingerprint, successful native status for the other required
 adapters, current default-branch CI and matching release tags.
 
-Published-artifact verification remains pending. Verify GitHub/PyPI artifacts and
-repeat installation, the 0.15.0 upgrade and rollback through the owning package
-manager against the published package before claiming those checks passed.
+[v0.16.0](https://github.com/o11y-dev/opentelemetry-hooks/releases/tag/v0.16.0)
+was published from `f84f1cf` by the successful
+[release workflow](https://github.com/o11y-dev/opentelemetry-hooks/actions/runs/48060763832)
+and is available on [PyPI](https://pypi.org/project/opentelemetry-hooks/0.16.0/).
+Both registries' wheels and source archives passed Twine, metadata and tagged-source
+checks; wheel RECORD hashes passed. All 15 installed upgrade scenarios passed
+with authenticated HTTP/gRPC delivery. Fresh installation, the 0.15.0 upgrade and
+rollback through uv passed, preserving configuration and unrelated registrations.
+
+The published package also passed exact-name PyPI installation and SDK 1.46.0
+span-only and optional-log checks listed above. Installed-package delivery checks
+use synthetic callbacks; native coverage remains scoped to the revisions above.

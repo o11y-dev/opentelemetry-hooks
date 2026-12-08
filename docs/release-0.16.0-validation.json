@@ -1,8 +1,8 @@
 {
   "candidate_version": "0.16.0",
   "schema_version": 3,
-  "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
-  "release_ready": false,
+  "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6",
+  "release_ready": true,
   "defaults": {
     "capture_mode": "metadata_only",
     "hook_logs_enabled": false
@@ -11,9 +11,9 @@
     "python_suite": {
       "sdk_version": "1.46.1",
       "status": "passed",
-      "passed": 1665,
+      "passed": 1716,
       "skipped": 3,
-      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c"
+      "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6"
     },
     "lint": "passed",
     "bun_contract_tests": {
@@ -26,7 +26,8 @@
     "installed_upgrade_scenarios": {
       "status": "passed",
       "passed": 15,
-      "source_commit": "e0a9e9ae7fe9ac0accbabd3f10e6c6f6ba424ef9"
+      "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6",
+      "synthetic_callbacks": true
     },
     "fresh_install_upgrade_and_rollback": "passed",
     "config_and_unrelated_registrations_preserved": true,
@@ -37,7 +38,7 @@
       "log_count": 0,
       "schema_version": 3,
       "status": "passed",
-      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+      "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6",
       "synthetic_callbacks": true
     },
     "optional_logs": {
@@ -54,16 +55,16 @@
     },
     "ci": {
       "pull_request": {
-        "run_id": 47970596226,
+        "run_id": 48059334476,
         "status": "passed",
         "jobs_passed": 6,
-        "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c"
+        "source_commit": "dfaf69f8fb9ecadaf826583a8a716723d229a99b"
       },
       "push": {
-        "run_id": 47970540138,
+        "run_id": 48059502133,
         "status": "passed",
         "jobs_passed": 6,
-        "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c"
+        "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6"
       }
     },
     "model_and_delivery_regression": {
@@ -140,7 +141,7 @@
       "status": "passed",
       "passed": 852
     },
-    "packaging_source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+    "packaging_source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6",
     "cursor_task_compatibility": {
       "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
       "sdk_versions": [
@@ -155,7 +156,7 @@
       "strict_result_schema_and_ownership_preserved": true
     },
     "installed_task_delivery": {
-      "source_commit": "b283b3624c0bef608da7c538ae0bdf04e6dd2b5c",
+      "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6",
       "sdk_version": "1.46.0",
       "status": "passed",
       "synthetic_callbacks": true,
@@ -332,10 +333,41 @@
     "Native Claude nesting is verified for a root, child and grandchild; deeper delegation is outside this validation."
   ],
   "publication_verification": {
-    "merged": false,
-    "published": false,
-    "github_and_pypi_artifacts": "pending",
-    "published_installation": "pending",
-    "published_upgrade_and_rollback": "pending"
+    "merged": true,
+    "published": true,
+    "github_and_pypi_artifacts": "passed",
+    "published_installation": "passed",
+    "published_upgrade_and_rollback": "passed",
+    "source_commit": "f84f1cfbb04743c35e2cfa1eb54f7416524addb6",
+    "tag": "v0.16.0",
+    "release_run_id": 48060763832,
+    "github_release_url": "https://github.com/o11y-dev/opentelemetry-hooks/releases/tag/v0.16.0",
+    "pypi_url": "https://pypi.org/project/opentelemetry-hooks/0.16.0/",
+    "artifact_sha256": {
+      "github_wheel": "6ab6fb282a65f18674d7605fb55dae1547fefb1d9e1f9d561714e08dff3223e2",
+      "github_sdist": "2ad2afc7181acbd9a82186eb3bb7544d6e9cf16d13544a980520a2e9024a7b75",
+      "pypi_wheel": "6b8d7562b30b8c7bbf9de76f7f0278a0ced6c372789ab4975bee4c83a90ced77",
+      "pypi_sdist": "e481065cd07e9ea8b0701d3d0777d4d9b0817f8a4aa8d3eb2b1e2a31535ea592"
+    },
+    "registry_name_installation": "passed",
+    "published_sdk_profiles": {
+      "sdk_version": "1.46.0",
+      "synthetic_callbacks": true,
+      "span_only": {
+        "spans": 12,
+        "logs": 0
+      },
+      "optional_logs": {
+        "spans": 12,
+        "typed_logs": 8
+      },
+      "registry_name": {
+        "spans": 12,
+        "logs": 0
+      },
+      "schema_model_ancestry_masking_and_timestamps": "passed"
+    },
+    "published_upgrade_scenarios": 15,
+    "owning_package_manager": "uv"
   }
 }
