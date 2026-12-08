@@ -1001,7 +1001,7 @@ class RuntimeApplication:
     def _register_cursor_subagent_result(self, session_ctx, data, span):
         """Persist the native child relationship independently of its parent's ACK."""
         _runtime = self
-        if (not session_ctx or session_ctx.get('ide') != 'cursor' or data.get('tool_name') != 'Subagent'
+        if (not session_ctx or session_ctx.get('ide') != 'cursor' or not data.get('tool_name')
                 or not isinstance(data.get('_hook_cursor_child_result'), dict)):
             return
         context = span.get_span_context()
@@ -1017,7 +1017,7 @@ class RuntimeApplication:
                 or _runtime._execution_owner(latest) != _runtime._execution_owner(session_ctx) or latest.get('trace_id') != trace_id):
             return
         invocations = [item for item in latest.get('tool_invocations', [])
-                       if item.get('provider') == 'cursor' and item.get('tool_name') == 'Subagent'
+                       if item.get('provider') == 'cursor' and item.get('tool_name') == data['tool_name']
                        and item.get('tool_use_id') == invocation_id
                        and item.get('agent_id') == (data.get('agent_id') or data.get('subagent_id'))]
         if len(invocations) != 1:

@@ -597,7 +597,8 @@ class ToolInvocationCorrelator:
         if (self.ide == "codex" and invocation.get("provider") == "codex"
                 and invocation.get("tool_name") == "spawn_agent" and data.get("_hook_spawned_agent_id")):
             invocation.setdefault("spawned_agent_id", data["_hook_spawned_agent_id"])
-        if (self.ide == 'cursor' and invocation.get('tool_name') == 'Subagent'
+        if (self.ide == 'cursor' and invocation.get('provider') == 'cursor'
+                and data.get('tool_name') and invocation.get('tool_name') == data['tool_name']
                 and isinstance(data.get('_hook_cursor_child_result'), dict)):
             invocation['cursor_child_result'] = {
                 **data['_hook_cursor_child_result'],
