@@ -1,5 +1,10 @@
 # OpenTelemetry Hooks
 
+[![PyPI](https://img.shields.io/pypi/v/opentelemetry-hooks)](https://pypi.org/project/opentelemetry-hooks/)
+[![Release](https://img.shields.io/github/v/release/o11y-dev/opentelemetry-hooks?display_name=tag)](https://github.com/o11y-dev/opentelemetry-hooks/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/o11y-dev/opentelemetry-hooks/ci.yml?branch=main&label=tests)](https://github.com/o11y-dev/opentelemetry-hooks/actions/workflows/ci.yml)
+[![OpenTelemetry GenAI SemConv](https://img.shields.io/badge/OpenTelemetry-GenAI%20SemConv-425CC7?logo=opentelemetry)](https://opentelemetry.io/docs/specs/semconv/gen-ai/)
+
 Collect AI coding-agent hook callbacks as OpenTelemetry spans and optional logs.
 Use one configuration across Cursor, Claude Code, Codex, Gemini CLI, GitHub
 Copilot, Windsurf, OpenCode and Antigravity, then send OTLP to your collector or backend.
