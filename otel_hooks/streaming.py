@@ -143,7 +143,9 @@ def plan(state, event, data, generation_key):
         for scope in list(pending):
             if scope['event'] == 'SubagentStart' and event != 'SessionEnd':
                 continue  # Dedicated SubagentStop can arrive after the child's turn Stop.
-            if event == 'SessionEnd' or branch(scope['data']) == branch(data):
+            if event == 'SessionEnd' or (
+                scope.get('generation_key') == generation_key and branch(scope['data']) == branch(data)
+            ):
                 outbox.append(dict(scope, end=now, basis='timeout' if data.get('_hook_timeout') else 'session_end' if event == 'SessionEnd' else 'generation_end',
                                    missing=True, scope_only=not scope.get('batch_scope')))
                 pending.remove(scope)

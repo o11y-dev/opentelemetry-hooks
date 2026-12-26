@@ -164,7 +164,9 @@ then the next callback in the same session/agent branch. The final callback is a
 instantaneous observation; it does not extend 1 ms beyond the generation. Agent
 and invocation IDs select nested parents. Streaming callback spans represent
 observations; separate generation, tool and subagent scope spans with reliable invocation IDs carry matching
-start/end durations. Async scopes may outlive their enclosing generation. Missing
+start/end durations. A generation end closes unresolved tools only in that
+generation and agent branch. A session end closes all remaining scopes.
+Async scopes may outlive their enclosing generation. Missing
 ends close with explicit inferred reasons; maintenance uses `timeout` and does
 not fabricate callback logs. Observed endpoints are not clipped to fit parents. Unresolved streaming scope
 and generation collections are capped at 128 entries each; overflow closes the

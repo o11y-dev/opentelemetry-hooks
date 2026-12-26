@@ -565,6 +565,29 @@ def test_buffered_retry_preserves_export_ids_times_and_session_parent(runtime, m
     assert spans[0].status.code == 0  # ordinary spans remain UNSET
 
 
+def test_streaming_stop_closes_only_tools_in_its_generation(runtime):
+    _, exporter = runtime
+    hook._create_session_context('s', {'session_id': 's'}, 'claude')
+    events = [
+        ('first', 'PreToolUse', 10, {'tool_use_id': 'a'}),
+        ('second', 'PreToolUse', 20, {'tool_use_id': 'b'}),
+        ('first', 'Stop', 30, {}),
+        ('second', 'PostToolUse', 40, {'tool_use_id': 'b'}),
+        ('second', 'Stop', 50, {}),
+    ]
+    for generation, event, ts, fields in events:
+        data = {'session_id': 's', '_hook_observed_time_ns': ts, **fields}
+        assert hook._emit_streaming_event('s', event, data, 'claude', generation)
+
+    spans = exporter.get_finished_spans()
+    tools = [s for s in spans if s.attributes.get('o11y.span.role') == 'tool']
+    assert [(s.start_time, s.end_time, s.attributes['o11y.timing.basis']) for s in tools] == [
+        (10, 30, 'generation_end'), (20, 40, 'matching_callback'),
+    ]
+    post = next(s for s in spans if s.start_time == 40)
+    assert post.parent.span_id == tools[1].context.span_id
+
+
 def test_streaming_parallel_async_scopes_and_retry(runtime, monkeypatch):
     tracer, exporter = runtime
     hook._create_session_context('s', {'session_id': 's'}, 'claude')

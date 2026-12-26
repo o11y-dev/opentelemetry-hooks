@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- In streaming mode, ending one generation no longer cuts short tool spans in overlapping generations of the same session.
+
 ## 0.16.0 (2026-12-08)
 
 ### Added
